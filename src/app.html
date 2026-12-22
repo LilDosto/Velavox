@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Velavox</title>
+    <meta name="description" content="Velavox — Gizlilik öncelikli, uçtan uca şifreli masaüstü iletişim platformu" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/velavox-logo.png" />
+    <meta name="theme-color" content="#080c12" />
+    <script>
+      (function() {
+        try {
+          var lightThemes = { 'clean-daylight': true, 'arctic-pastel': true };
+          var appTheme = localStorage.getItem('ldchat_app_theme_v1');
+          var appTone = localStorage.getItem('ldchat_app_theme_tone_v1');
+          if (!appTheme) {
+            var rawPrefs = localStorage.getItem('ldchat_settings_prefs_v1');
+            if (rawPrefs) {
+              var parsed = JSON.parse(rawPrefs);
+              if (parsed && typeof parsed.appThemeId === 'string' && parsed.appThemeId) {
+                appTheme = parsed.appThemeId;
+              }
+            }
+          }
+          appTheme = appTheme || 'ld-obsidian';
+          var resolvedTone = appTone || (lightThemes[appTheme] ? 'light' : 'dark');
+          document.documentElement.setAttribute('data-app-theme', appTheme);
+          document.documentElement.setAttribute('data-theme', resolvedTone);
+          var p = localStorage.getItem('veilanon-preset') || 'ld-obsidian';
+          document.documentElement.setAttribute('data-preset', p);
+        } catch (e) {}
+      })();
+    </script>
+    <!-- Security: No external scripts in head -->
+    %sveltekit.head%
+  </head>
+  <body data-sveltekit-preload-data="hover" class="veil-root">
+    <div style="display: contents">%sveltekit.body%</div>
+  </body>
+</html>
