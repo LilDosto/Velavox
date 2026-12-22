@@ -1,6 +1,6 @@
 [package]
 name = "ld-chat"
-version = "1.4.1"
+version = "1.4.2"
 description = "Velavox — Privacy-first, end-to-end encrypted desktop voice and chat app"
 authors = ["LilDosto"]
 license = "AGPL-3.0-or-later"

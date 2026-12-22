@@ -9,27 +9,52 @@
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="apple-touch-icon" href="/velavox-logo.png" />
-    <meta name="theme-color" content="#080c12" />
+    <meta name="theme-color" content="#0c0e1a" />
     <script>
+      var appTheme = 'royal-indigo';
+      var appTone = 'dark';
       (function() {
         try {
           var lightThemes = { 'clean-daylight': true, 'arctic-pastel': true };
-          var appTheme = localStorage.getItem('ldchat_app_theme_v1');
-          var appTone = localStorage.getItem('ldchat_app_theme_tone_v1');
-          if (!appTheme) {
-            var rawPrefs = localStorage.getItem('ldchat_settings_prefs_v1');
-            if (rawPrefs) {
-              var parsed = JSON.parse(rawPrefs);
-              if (parsed && typeof parsed.appThemeId === 'string' && parsed.appThemeId) {
-                appTheme = parsed.appThemeId;
-              }
-            }
+          var appThemeKey = 'ldchat_app_theme_v1';
+          var prefsKey = 'ldchat_settings_prefs_v1';
+          var appThemeMigrationKey = 'ldchat_app_theme_default_migrated_v1';
+          var appThemeUserSelected = localStorage.getItem('ldchat_app_theme_user_selected_v1') === '1';
+          var rawPrefs = localStorage.getItem(prefsKey);
+          var parsed = null;
+          if (rawPrefs) {
+            try { parsed = JSON.parse(rawPrefs); } catch (e) { parsed = null; }
           }
-          appTheme = appTheme || 'ld-obsidian';
+          var storedTheme = parsed && typeof parsed.appThemeId === 'string' && parsed.appThemeId
+            ? parsed.appThemeId
+            : localStorage.getItem(appThemeKey);
+          var appThemeMigrationDone = localStorage.getItem(appThemeMigrationKey) === '1';
+          if (!appThemeMigrationDone) {
+            if (!storedTheme || (storedTheme === 'ld-obsidian' && !appThemeUserSelected)) {
+              storedTheme = 'royal-indigo';
+            }
+            if (parsed && typeof parsed === 'object') {
+              parsed.appThemeId = storedTheme;
+              localStorage.setItem(prefsKey, JSON.stringify(parsed));
+            }
+            localStorage.setItem(appThemeKey, storedTheme);
+            localStorage.setItem(appThemeMigrationKey, '1');
+          }
+          appTheme = storedTheme || localStorage.getItem(appThemeKey) || 'royal-indigo';
+          appTone = localStorage.getItem('ldchat_app_theme_tone_v1');
           var resolvedTone = appTone || (lightThemes[appTheme] ? 'light' : 'dark');
           document.documentElement.setAttribute('data-app-theme', appTheme);
           document.documentElement.setAttribute('data-theme', resolvedTone);
-          var p = localStorage.getItem('veilanon-preset') || 'ld-obsidian';
+          var presetMigrationKey = 'veilanon-preset-default-migrated-v1';
+          var presetUserSelected = localStorage.getItem('veilanon-preset-user-selected-v1') === '1';
+          var presetMigrationDone = localStorage.getItem(presetMigrationKey) === '1';
+          var p = localStorage.getItem('veilanon-preset');
+          if (!presetMigrationDone) {
+            if (!p || (p === 'ld-obsidian' && !presetUserSelected)) p = 'royal-indigo';
+            localStorage.setItem('veilanon-preset', p);
+            localStorage.setItem(presetMigrationKey, '1');
+          }
+          p = p || 'royal-indigo';
           document.documentElement.setAttribute('data-preset', p);
         } catch (e) {}
       })();

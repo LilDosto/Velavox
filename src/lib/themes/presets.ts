@@ -77,7 +77,7 @@ export const THEME_CATEGORIES: Array<{ id: ThemeCategory; label: string }> = [
 ];
 
 export const THEME_CATALOG: ThemePreset[] = [
-  // ── 0. LD OBSIDIAN (Varsayılan LD İmza Teması) ────────────────
+  // ── 0. LD OBSIDIAN (LD İmza Teması) ───────────────────────────
   {
     id: 'ld-obsidian',
     name: 'LD Obsidian',

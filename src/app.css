@@ -16,13 +16,13 @@
   --z-tooltip: 300;
   --z-toast: 400;
 
-  /* Primary brand — Velavox mat zümrüt vurgu rengi */
-  --veil-brand:          #10b981;
-  --veil-brand-hover:    #059669;
-  --veil-brand-active:   #047857;
-  --veil-brand-subtle:   rgba(16, 185, 129, 0.12);
-  --veil-brand-border:   rgba(16, 185, 129, 0.28);
-  --veil-brand-foreground: #050807;
+  /* Primary brand — Royal Indigo */
+  --veil-brand:          #6366f1;
+  --veil-brand-hover:    #818cf8;
+  --veil-brand-active:   #4f46e5;
+  --veil-brand-subtle:   rgba(99, 102, 241, 0.12);
+  --veil-brand-border:   rgba(99, 102, 241, 0.28);
+  --veil-brand-foreground: #ffffff;
 
   /* Status colors */
   --veil-success:        #10b981;
@@ -42,7 +42,7 @@
   --veil-offline:        #4b5563;
 }
 
-/* ── Dark Theme (default — LD Obsidian) ────────────────────── */
+/* ── Dark Theme (default — Royal Indigo) ───────────────────── */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;

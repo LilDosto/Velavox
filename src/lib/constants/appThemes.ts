@@ -1,5 +1,7 @@
 import { THEME_CATALOG, type ThemePreset } from '$lib/themes/presets';
 
+export const DEFAULT_APP_THEME_ID = 'royal-indigo';
+
 export type AppThemeTone = 'dark' | 'light';
 
 export interface AppThemePreset {
@@ -89,7 +91,7 @@ function catalogTheme(
 export const APP_THEMES: AppThemePreset[] = [
   {
     id: 'ld-obsidian',
-    name: 'LD Obsidian (Varsayılan)',
+    name: 'LD Obsidian',
     description: 'Nötr koyu grafit yüzeyler ve mat zümrüt vurgu rengi.',
     tone: 'dark',
     preview: {
@@ -245,8 +247,10 @@ export const APP_THEME_STORAGE_KEY = 'ldchat_app_theme_v1';
 export const APP_THEME_TONE_STORAGE_KEY = 'ldchat_app_theme_tone_v1';
 
 export function getAppTheme(id: string | null | undefined): AppThemePreset {
-  if (!id) return APP_THEMES[0];
-  return APP_THEMES.find((t) => t.id === id) ?? APP_THEMES[0];
+  if (!id) return APP_THEMES.find((t) => t.id === DEFAULT_APP_THEME_ID) ?? APP_THEMES[0];
+  return APP_THEMES.find((t) => t.id === id)
+    ?? APP_THEMES.find((t) => t.id === DEFAULT_APP_THEME_ID)
+    ?? APP_THEMES[0];
 }
 
 export function applyAppTheme(id: string | null | undefined): AppThemePreset {

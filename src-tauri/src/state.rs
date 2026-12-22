@@ -55,7 +55,7 @@ pub struct AppState {
     pub current_presence: Arc<RwLock<String>>,
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -86,6 +86,8 @@ pub struct AppSettings {
     pub accent_color: Option<String>,
     pub amoled_mode: bool,
     pub preset_theme_id: String,
+    /// True only when a user explicitly selected the preset, including the old default.
+    pub preset_theme_user_selected: bool,
     pub custom_theme_name: String,
     pub custom_css: String,
     pub custom_css_enabled: bool,
@@ -334,7 +336,8 @@ impl Default for AppSettings {
             compact_mode: false,
             accent_color: None,
             amoled_mode: false,
-            preset_theme_id: "ld-obsidian".to_string(),
+            preset_theme_id: "royal-indigo".to_string(),
+            preset_theme_user_selected: false,
             custom_theme_name: "Kişisel Tema".to_string(),
             custom_css: String::new(),
             custom_css_enabled: false,
@@ -522,19 +525,26 @@ impl AppSettings {
         if raw.get("noiseSuppressionMode").is_none() && !settings.noise_suppression {
             settings.noise_suppression_mode = NoiseSuppressionMode::Off;
         }
-        // One-time v0 -> v1 migration so upgrades align changed defaults
-        // without overriding any manual toggles saved in v1+.
         let stored_version = raw
             .get("settingsVersion")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
-        if stored_version < CURRENT_SETTINGS_VERSION {
+        if stored_version < 1 {
             if !settings.auto_download_media {
                 settings.auto_download_media = true;
             }
             if settings.noise_suppression_mode == NoiseSuppressionMode::Deepfilternet3 {
                 settings.noise_suppression_mode = NoiseSuppressionMode::Rnnoise;
             }
+        }
+        if stored_version < 2 {
+            if settings.preset_theme_id == "ld-obsidian" && !settings.preset_theme_user_selected {
+                settings.preset_theme_id = "royal-indigo".to_string();
+            } else if settings.preset_theme_id != "ld-obsidian" {
+                settings.preset_theme_user_selected = true;
+            }
+        }
+        if stored_version < CURRENT_SETTINGS_VERSION {
             settings.settings_version = CURRENT_SETTINGS_VERSION;
             let _ = settings.save(data_dir);
         } else {
@@ -666,7 +676,7 @@ mod tests {
     #[test]
     fn app_settings_theme_fields_default_and_roundtrip() {
         let mut settings = AppSettings::default();
-        assert_eq!(settings.preset_theme_id, "ld-obsidian");
+        assert_eq!(settings.preset_theme_id, "royal-indigo");
         assert_eq!(settings.custom_theme_name, "Kişisel Tema");
         assert_eq!(settings.custom_css, "");
         assert!(!settings.custom_css_enabled);
@@ -693,7 +703,7 @@ mod tests {
         let legacy_json = r#"{"notificationPreview":"none","fontSize":16}"#;
         let decoded: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(decoded.font_size, 16);
-        assert_eq!(decoded.preset_theme_id, "ld-obsidian");
+        assert_eq!(decoded.preset_theme_id, "royal-indigo");
         assert_eq!(decoded.custom_theme_name, "Kişisel Tema");
         assert_eq!(decoded.custom_css, "");
         assert!(!decoded.custom_css_enabled);
@@ -708,7 +718,7 @@ mod tests {
         assert!(settings.custom_bg_video.is_empty(), "custom_bg_video should default to empty");
         assert_eq!(settings.custom_bg_opacity, 0.26, "custom_bg_opacity should default to 0.26");
         assert!(!settings.custom_css_enabled, "custom_css_enabled should default to false");
-        assert_eq!(settings.preset_theme_id.as_str(), "ld-obsidian", "preset should default to ld-obsidian");
+        assert_eq!(settings.preset_theme_id.as_str(), "royal-indigo", "preset should default to Royal Indigo");
     }
 
     #[test]
@@ -785,6 +795,48 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_settings_v1_migration_changes_only_unselected_legacy_theme_default() {
+        let root = std::env::temp_dir().join(format!("ldchat_theme_mig_{}", uuid::Uuid::new_v4()));
+        let default_dir = root.join("default");
+        let manual_dir = root.join("manual-default");
+        let custom_dir = root.join("custom");
+        for dir in [&default_dir, &manual_dir, &custom_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut old_default = AppSettings::default();
+        old_default.settings_version = 1;
+        old_default.preset_theme_id = "ld-obsidian".to_string();
+        old_default.preset_theme_user_selected = false;
+        old_default.auto_download_media = false;
+        old_default.noise_suppression_mode = NoiseSuppressionMode::Deepfilternet3;
+        old_default.save(&default_dir).unwrap();
+        let migrated = AppSettings::load(&default_dir).unwrap();
+        assert_eq!(migrated.preset_theme_id, "royal-indigo");
+        assert!(!migrated.auto_download_media, "v2 theme migration must not rerun v0 defaults");
+        assert_eq!(migrated.noise_suppression_mode, NoiseSuppressionMode::Deepfilternet3);
+
+        let mut selected_default = AppSettings::default();
+        selected_default.settings_version = 1;
+        selected_default.preset_theme_id = "ld-obsidian".to_string();
+        selected_default.preset_theme_user_selected = true;
+        selected_default.save(&manual_dir).unwrap();
+        let manual = AppSettings::load(&manual_dir).unwrap();
+        assert_eq!(manual.preset_theme_id, "ld-obsidian");
+        assert!(manual.preset_theme_user_selected);
+
+        let mut selected_custom = AppSettings::default();
+        selected_custom.settings_version = 1;
+        selected_custom.preset_theme_id = "obsidian-cyan".to_string();
+        selected_custom.save(&custom_dir).unwrap();
+        let custom = AppSettings::load(&custom_dir).unwrap();
+        assert_eq!(custom.preset_theme_id, "obsidian-cyan");
+        assert!(custom.preset_theme_user_selected);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,5 +1,12 @@
 import { writable } from 'svelte/store';
-import { applyAppTheme } from '$lib/constants/appThemes';
+import {
+  APP_THEME_STORAGE_KEY,
+  APP_THEME_TONE_STORAGE_KEY,
+  DEFAULT_APP_THEME_ID,
+  applyAppTheme,
+  getAppTheme,
+} from '$lib/constants/appThemes';
+import { resolveThemePreference } from '$lib/utils/themePreferenceMigration';
 
 export type ContentFilterLevel = 'show' | 'blur' | 'block';
 export type SpamFilterMode = 'all' | 'non_friends' | 'none';
@@ -80,6 +87,8 @@ export interface SettingsPrefsState {
 
 const STORAGE_KEY = 'ldchat_settings_prefs_v1';
 export const LEGACY_THEME_MIGRATED_KEY = 'ldchat_legacy_theme_migrated_v1';
+export const APP_THEME_DEFAULT_MIGRATED_KEY = 'ldchat_app_theme_default_migrated_v1';
+export const APP_THEME_USER_SELECTED_KEY = 'ldchat_app_theme_user_selected_v1';
 
 export function scrubLegacyThemeOverrides(force = false): void {
   if (typeof localStorage === 'undefined') return;
@@ -107,7 +116,7 @@ export function scrubLegacyThemeOverrides(force = false): void {
 
 export const DEFAULT_SETTINGS_PREFS: SettingsPrefsState = {
   // App Theme
-  appThemeId: 'ld-obsidian',
+  appThemeId: DEFAULT_APP_THEME_ID,
 
   // Privacy additions
   profileDiscoverability: 'everyone',
@@ -188,9 +197,18 @@ function loadPrefs(): SettingsPrefsState {
   scrubLegacyThemeOverrides();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS_PREFS };
-    const p = JSON.parse(raw) as Partial<SettingsPrefsState>;
+    const p = raw ? JSON.parse(raw) as Partial<SettingsPrefsState> : {};
     const d = DEFAULT_SETTINGS_PREFS;
+    const manualTheme = localStorage.getItem(APP_THEME_USER_SELECTED_KEY) === '1';
+    const themeMigrationDone = localStorage.getItem(APP_THEME_DEFAULT_MIGRATED_KEY) === '1';
+    const storedThemeId = isStr(p.appThemeId, localStorage.getItem(APP_THEME_STORAGE_KEY) || d.appThemeId);
+    const appThemeId = resolveThemePreference(storedThemeId, manualTheme, themeMigrationDone);
+    if (!themeMigrationDone) localStorage.setItem(APP_THEME_DEFAULT_MIGRATED_KEY, '1');
+    if (localStorage.getItem(APP_THEME_STORAGE_KEY) !== appThemeId) {
+      localStorage.setItem(APP_THEME_STORAGE_KEY, appThemeId);
+      localStorage.setItem(APP_THEME_TONE_STORAGE_KEY, getAppTheme(appThemeId).tone);
+    }
+    if (!raw) return { ...d, appThemeId };
 
     const ignoredUsers: IgnoredUserEntry[] = Array.isArray(p.ignoredUsers)
       ? p.ignoredUsers.filter(
@@ -215,8 +233,8 @@ function loadPrefs(): SettingsPrefsState {
         )
       : [];
 
-    return {
-      appThemeId: isStr(p.appThemeId, d.appThemeId),
+    const loaded: SettingsPrefsState = {
+      appThemeId,
       profileDiscoverability: isEnum(p.profileDiscoverability, ['everyone', 'friends', 'nobody'] as const, d.profileDiscoverability),
       profileActivityShare: isBool(p.profileActivityShare, d.profileActivityShare),
       callE2eeEnabled: isBool(p.callE2eeEnabled, d.callE2eeEnabled),
@@ -263,6 +281,8 @@ function loadPrefs(): SettingsPrefsState {
 
       customKeybinds,
     };
+    if (p.appThemeId !== appThemeId) savePrefs(loaded);
+    return loaded;
   } catch {
     return { ...DEFAULT_SETTINGS_PREFS };
   }
@@ -291,6 +311,9 @@ function createSettingsPrefsStore() {
 
     update(patch: Partial<SettingsPrefsState>): void {
       if (patch.appThemeId !== undefined) {
+        try {
+          localStorage.setItem(APP_THEME_USER_SELECTED_KEY, '1');
+        } catch { /* storage unavailable */ }
         scrubLegacyThemeOverrides(true);
         applyAppTheme(patch.appThemeId);
       }

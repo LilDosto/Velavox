@@ -208,7 +208,7 @@
           uiStore.setTheme(s.theme as any);
         }
         if (s.presetThemeId) {
-          uiStore.setPresetTheme(s.presetThemeId);
+          uiStore.setPresetTheme(s.presetThemeId, false, s.presetThemeUserSelected === true);
         }
         if (s.customCss !== undefined) {
           uiStore.setCustomCss(s.customCss);

@@ -55,10 +55,18 @@ pub async fn update_settings(
             .map_err(|_| VeilError::SerializationError)?;
 
         if let (serde_json::Value::Object(ref mut cur_map), serde_json::Value::Object(new_map)) = (&mut current_val, new_settings) {
+            let preset_theme_changed = new_map
+                .get("presetThemeId")
+                .and_then(serde_json::Value::as_str)
+                .map(|requested| cur_map.get("presetThemeId").and_then(serde_json::Value::as_str) != Some(requested))
+                .unwrap_or(false);
             for (k, v) in new_map {
                 if !v.is_null() {
                     cur_map.insert(k, v);
                 }
+            }
+            if preset_theme_changed {
+                cur_map.insert("presetThemeUserSelected".to_string(), serde_json::Value::Bool(true));
             }
         }
 

@@ -170,19 +170,25 @@
     display: inline-flex;
     align-items: center;
     gap: 0;
-    font-size: 11.5px;
-    font-weight: 700;
-    letter-spacing: 0.1em;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 720;
+    letter-spacing: 0.11em;
+    line-height: 1;
     pointer-events: none;
     margin-right: 2px;
   }
 
   .ld-titlebar-brand-main {
-    color: var(--veil-text-primary);
+    color: #eef2ff;
   }
 
   .ld-titlebar-brand-accent {
-    color: #10b981;
+    color: #8fa6ff;
+    background: linear-gradient(110deg, #aebcff 0%, #7b93ff 100%);
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
   }
 
   .ld-titlebar-version {

@@ -5,7 +5,7 @@
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
 
-  const activeThemeId = $derived($settingsPrefs.appThemeId || 'ld-obsidian');
+  const activeThemeId = $derived($settingsPrefs.appThemeId || 'royal-indigo');
   const activeTheme = $derived(getAppTheme(activeThemeId));
 
   function selectTheme(id: string) {

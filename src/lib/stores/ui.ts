@@ -6,6 +6,7 @@ import { spaceStore } from './spaces';
 import { presenceApi } from '$lib/api/tauri';
 import { applyThemeTokensToDom, applyCustomCssNode } from '$lib/utils/theme-apply';
 import { sanitizeCss } from '$lib/utils/css-sanitizer';
+import { DEFAULT_THEME_ID, resolveThemePreference } from '$lib/utils/themePreferenceMigration';
 import {
   nextCallSidebarOverride,
   reconcileCallSidebarOverride,
@@ -89,6 +90,8 @@ interface UiState {
 }
 
 let activeUserId: string | null = null;
+const PRESET_THEME_MIGRATED_KEY = 'veilanon-preset-default-migrated-v1';
+const PRESET_THEME_USER_SELECTED_KEY = 'veilanon-preset-user-selected-v1';
 let timedLoop: ReturnType<typeof setInterval> | null = null;
 function restartTimedLoop(state: UiState) {
   if (timedLoop) { clearInterval(timedLoop); timedLoop = null; }
@@ -120,7 +123,7 @@ function loadShowDmProfile(): boolean {
 function createUiStore() {
   const { subscribe, set, update } = writable<UiState>({
     theme: 'dark',
-    presetThemeId: 'ld-obsidian',
+    presetThemeId: DEFAULT_THEME_ID,
     customThemeName: 'Kişisel Tema',
     customCss: '',
     customCssEnabled: false,
@@ -250,7 +253,17 @@ function createUiStore() {
         return;
       }
       const storedTheme = (localStorage.getItem(userBgKey('veilanon-theme', userId)) || localStorage.getItem('veilanon-theme') || 'dark') as Theme;
-      const storedPreset = localStorage.getItem(userBgKey('veilanon-preset', userId)) || localStorage.getItem('veilanon-preset') || 'ld-obsidian';
+      const userPresetKey = userBgKey('veilanon-preset', userId);
+      const userPreset = localStorage.getItem(userPresetKey);
+      const storedPresetRaw = userPreset || localStorage.getItem('veilanon-preset');
+      const presetMigrationKey = userBgKey(PRESET_THEME_MIGRATED_KEY, userId);
+      const presetSelectedKey = userBgKey(PRESET_THEME_USER_SELECTED_KEY, userId);
+      const presetUserSelected = localStorage.getItem(presetSelectedKey) === '1'
+        || localStorage.getItem(PRESET_THEME_USER_SELECTED_KEY) === '1';
+      const presetMigrationDone = localStorage.getItem(presetMigrationKey) === '1';
+      const storedPreset = resolveThemePreference(storedPresetRaw, presetUserSelected, presetMigrationDone);
+      if (!presetMigrationDone) localStorage.setItem(presetMigrationKey, '1');
+      if (!userPreset || userPreset !== storedPreset) localStorage.setItem(userPresetKey, storedPreset);
       const storedAccent = localStorage.getItem(userBgKey('veilanon-accent', userId)) || localStorage.getItem('veilanon-accent') || null;
       const storedAmoled = (localStorage.getItem(userBgKey('veilanon-amoled', userId)) || localStorage.getItem('veilanon-amoled')) === 'true';
       const storedImage = localStorage.getItem(userBgKey('veilanon-bg-image', userId)) || '';
@@ -325,7 +338,13 @@ function createUiStore() {
       });
     },
 
-    setPresetTheme(presetThemeId: string) {
+    setPresetTheme(presetThemeId: string, userSelected = true, previouslySelected = false) {
+      if (userSelected || previouslySelected) {
+        localStorage.setItem(PRESET_THEME_USER_SELECTED_KEY, '1');
+        if (activeUserId) localStorage.setItem(userBgKey(PRESET_THEME_USER_SELECTED_KEY), '1');
+      }
+      localStorage.setItem(PRESET_THEME_MIGRATED_KEY, '1');
+      if (activeUserId) localStorage.setItem(userBgKey(PRESET_THEME_MIGRATED_KEY), '1');
       update(s => {
         const next = { ...s, presetThemeId };
         localStorage.setItem('veilanon-preset', presetThemeId);
@@ -581,7 +600,16 @@ function createUiStore() {
 
     initTheme() {
       const storedTheme = (localStorage.getItem('veilanon-theme') as Theme) || 'dark';
-      const storedPreset = localStorage.getItem('veilanon-preset') || 'ld-obsidian';
+      const storedPresetRaw = localStorage.getItem('veilanon-preset');
+      const storedPreset = resolveThemePreference(
+        storedPresetRaw,
+        localStorage.getItem(PRESET_THEME_USER_SELECTED_KEY) === '1',
+        localStorage.getItem(PRESET_THEME_MIGRATED_KEY) === '1',
+      );
+      if (localStorage.getItem(PRESET_THEME_MIGRATED_KEY) !== '1') {
+        localStorage.setItem(PRESET_THEME_MIGRATED_KEY, '1');
+      }
+      if (storedPresetRaw !== storedPreset) localStorage.setItem('veilanon-preset', storedPreset);
       const customCss = localStorage.getItem('veilanon-custom-css') || '';
       const customCssEnabled = localStorage.getItem('veilanon-custom-css-enabled') === 'true';
       const customBgImage = activeUserId ? (localStorage.getItem(userBgKey('veilanon-bg-image')) || '') : '';

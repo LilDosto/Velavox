@@ -300,6 +300,7 @@ export interface AppSettings {
   accentColor?: string | null;
   amoledMode?: boolean;
   presetThemeId?: string;
+  presetThemeUserSelected?: boolean;
   customThemeName?: string;
   customCss?: string;
   customCssEnabled?: boolean;

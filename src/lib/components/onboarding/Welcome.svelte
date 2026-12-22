@@ -434,18 +434,23 @@
     display: inline-flex;
     align-items: center;
     gap: 0;
+    font-family: var(--font-sans);
     font-size: 15px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
+    font-weight: 720;
+    letter-spacing: 0.12em;
     line-height: 1;
   }
 
   .ld-brand-ld {
-    color: #f8fafc;
+    color: #eef2ff;
   }
 
   .ld-brand-chat {
-    color: #10b981;
+    color: #8fa6ff;
+    background: linear-gradient(110deg, #aebcff 0%, #7b93ff 100%);
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
   }
 
   .ld-brand-divider {
