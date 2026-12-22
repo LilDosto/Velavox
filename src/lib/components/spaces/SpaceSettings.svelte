@@ -20,6 +20,7 @@
   import { permissionsStore } from '$lib/stores/permissions';
   import { authStore } from '$lib/stores/auth';
   import { copyText } from '$lib/utils/clipboard';
+  import { communityBannerLayout } from '$lib/utils/communityBannerLayout';
   import {
     BOT_PERMISSIONS,
     botErrorMessage,
@@ -36,6 +37,9 @@
     type InstalledBot,
     type MyBot,
   } from '$lib/bots/api';
+
+  let { channelSidebarWidth = 250 }: { channelSidebarWidth?: number } = $props();
+  const bannerLayout = $derived(communityBannerLayout(channelSidebarWidth));
 
   let cropSrc = $state<string | null>(null);
   let iconCropSrc = $state<string | null>(null);
@@ -1093,7 +1097,7 @@
         {#if tab === 'general'}
         <div class="veil-settings-group">
           <div class="veil-settings-group-label">Topluluk Görünümü</div>
-          <div class="veil-space-hero">
+          <div class="veil-space-hero" style="aspect-ratio: {bannerLayout.aspectRatio};">
             {#if space.bannerHash}
               <BannerImage hash={space.bannerHash} alt="" class="veil-space-hero-banner" />
             {:else}
@@ -1940,11 +1944,14 @@
     {#if cropSrc}
       <BannerCropModal
         src={cropSrc}
-        aspectRatio={2.4}
+        aspectRatio={bannerLayout.aspectRatio}
+        exportWidth={bannerLayout.exportWidth}
+        exportHeight={bannerLayout.exportHeight}
         title="Topluluk Bannerını Ayarla"
-        hasAvatarPreview={true}
-        avatarName={space?.name}
-        avatarHash={space?.iconHash}
+        previewMode="community"
+        previewName={space?.name ?? ''}
+        showCommunitySettings={canManageSpace}
+        hasAvatarPreview={false}
         onSave={handleSpaceBannerCropSave}
         onClose={() => { cropSrc = null; }}
       />
@@ -2086,9 +2093,9 @@
     margin-bottom: var(--space-4);
     background: var(--veil-bg-surface);
     width: 100%;
-    aspect-ratio: 2.8 / 1;
-    min-height: 150px;
-    max-height: 200px;
+    height: auto;
+    min-height: 0;
+    max-height: none;
     box-shadow: var(--shadow-sm);
   }
   :global(.veil-space-hero-banner) {

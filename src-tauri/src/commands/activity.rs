@@ -497,6 +497,8 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("fc26.exe", "EA SPORTS FC 26", Some(3405690)),
     ("rocketleague.exe", "Rocket League", Some(252950)),
     ("minecraft.windows.exe", "Minecraft", None),
+    ("back4blood.exe", "Back 4 Blood", Some(924970)),
+    ("back4blood-win64-shipping.exe", "Back 4 Blood", Some(924970)),
     ("eldenring.exe", "Elden Ring", Some(1245620)),
     ("bg3.exe", "Baldur's Gate 3", Some(1086940)),
     ("bg3_dx11.exe", "Baldur's Gate 3", Some(1086940)),
@@ -508,6 +510,9 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("hades.exe", "Hades", Some(1145360)),
     ("hollow_knight.exe", "Hollow Knight", Some(367520)),
 ];
+
+/// Executable-derived names that differ from their canonical game title.
+const GAME_NAME_ALIASES: &[(&str, u32)] = &[("back4blood", 924970)];
 
 /// Helper/launcher/utility processes that must never count as gameplay.
 /// Note: real-game mod runners (`stardewmoddingapi.exe`, `tmodloader.exe`,
@@ -908,11 +913,16 @@ pub(crate) fn extract_steam_appid_from_url(url: &str) -> Option<u32> {
 
 pub(crate) fn known_steam_app_id_by_name(name: &str) -> Option<u32> {
     let lower = normalize_game_name(name);
-    GAMES.iter().find_map(|(_, game_name, app_id)| {
-        (normalize_game_name(game_name) == lower)
-            .then_some(*app_id)
-            .flatten()
-    })
+    GAME_NAME_ALIASES
+        .iter()
+        .find_map(|(alias, app_id)| (normalize_game_name(alias) == lower).then_some(*app_id))
+        .or_else(|| {
+            GAMES.iter().find_map(|(_, game_name, app_id)| {
+                (normalize_game_name(game_name) == lower)
+                    .then_some(*app_id)
+                    .flatten()
+            })
+        })
 }
 
 #[cfg(target_os = "windows")]
@@ -3433,7 +3443,24 @@ mod windows_sources {
             }
         }
 
-        // 4. Known standalone / non-Steam executable map (`GAMES`)
+        // 4. Epic manifests must precede the executable fallback: an Epic build
+        //    can share the same process name as a known Steam game, but retains
+        //    its launcher detail and still receives the canonical Steam AppID.
+        if let Some(manifest) = match_epic_manifest(snapshot, epic) {
+            let key = manifest.first_seen_key();
+            let started_at = *first_seen.entry(key).or_insert(now);
+            return Some(LocalActivity {
+                kind: "playing".to_string(),
+                name: manifest.display_name.clone(),
+                detail: Some("Epic Games".to_string()),
+                image_url: builtin_cover(&manifest.display_name).map(|u| u.to_string()),
+                app_id: super::known_steam_app_id_by_name(&manifest.display_name)
+                    .map(|id| id.to_string()),
+                started_at: Some(started_at),
+            });
+        }
+
+        // 5. Known standalone / non-Steam executable map (`GAMES`)
         if let Some((exe, name, app_id)) = GAMES.iter().find(|(exe, name, app_id)| {
             !super::is_blacklisted_process_exe(exe)
                 && !super::is_blacklisted_activity_game(
@@ -3451,20 +3478,6 @@ mod windows_sources {
                 detail: None,
                 image_url: builtin_cover(name).map(|u| u.to_string()),
                 app_id: app_id.map(|v| v.to_string()),
-                started_at: Some(started_at),
-            });
-        }
-
-        // 5. Epic Games manifests (InstallLocation path match + protected/elevated LaunchExecutable & title fallback)
-        if let Some(manifest) = match_epic_manifest(snapshot, epic) {
-            let key = manifest.first_seen_key();
-            let started_at = *first_seen.entry(key).or_insert(now);
-            return Some(LocalActivity {
-                kind: "playing".to_string(),
-                name: manifest.display_name.clone(),
-                detail: Some("Epic Games".to_string()),
-                image_url: builtin_cover(&manifest.display_name).map(|u| u.to_string()),
-                app_id: super::known_steam_app_id_by_name(&manifest.display_name).map(|id| id.to_string()),
                 started_at: Some(started_at),
             });
         }
@@ -4528,6 +4541,17 @@ mod tests {
     }
 
     #[test]
+    fn back_4_blood_executables_and_compact_name_resolve_to_steam_appid() {
+        for exe in ["back4blood.exe", "back4blood-win64-shipping.exe"] {
+            assert!(GAMES.iter().any(|(mapped_exe, name, app_id)| {
+                *mapped_exe == exe && *name == "Back 4 Blood" && *app_id == Some(924970)
+            }));
+        }
+        assert_eq!(known_steam_app_id_by_name("Back 4 Blood"), Some(924970));
+        assert_eq!(known_steam_app_id_by_name("back4blood"), Some(924970));
+    }
+
+    #[test]
     fn parses_epic_manifest_launch_executable() {
         let json = r#"{"DisplayName":"Fortnite","InstallLocation":"C:\\Games\\Fortnite","LaunchExecutable":"FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"}"#;
         assert_eq!(
@@ -5248,6 +5272,7 @@ mod tests {
                 .expect("Live Back 4 Blood under EGL v2 + EAC empty path must be detected");
             assert_eq!(act.name, "Back 4 Blood");
             assert_eq!(act.detail.as_deref(), Some("Epic Games"));
+            assert_eq!(act.app_id.as_deref(), Some("924970"));
             assert_eq!(act.started_at, Some(5000));
 
             // Also verify nested `Binaries/Win64/*-Win64-Shipping.exe` candidate discovery when

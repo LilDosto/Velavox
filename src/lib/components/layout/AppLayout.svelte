@@ -16,6 +16,7 @@
     resolveCallSidebarVisibility,
   } from '$lib/utils/callSidebarVisibility';
   import { streamerMode } from '$lib/stores/streamerMode';
+  import { COMMUNITY_BANNER_HEIGHT_PX } from '$lib/utils/communityBannerLayout';
   import { initNotificationListeners, syncNotificationUiStateToRust } from '$lib/stores/notifications';
   import Sidebar from './Sidebar.svelte';
   import StreamerBanner from './StreamerBanner.svelte';
@@ -666,7 +667,7 @@
   class:is-resizing={resizingSide !== null}
   class:veil-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
   data-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
-  style="--channel-sidebar-width: {channelSidebarWidth}px; --member-sidebar-width: {memberSidebarWidth}px; --channel-list-width: {channelSidebarWidth}px; --member-list-width: {memberSidebarWidth}px;"
+  style="--channel-sidebar-width: {channelSidebarWidth}px; --member-sidebar-width: {memberSidebarWidth}px; --channel-list-width: {channelSidebarWidth}px; --member-list-width: {memberSidebarWidth}px; --community-banner-height: {COMMUNITY_BANNER_HEIGHT_PX}px;"
 >
   <!-- Space sidebar -->
   <Sidebar />
@@ -807,7 +808,7 @@
   {:else}
     <Modal open title={spaceModalTitle ?? 'Topluluk Ayarları'} size="xl" onClose={closeModal}>
       {#await loadSpaceSettings() then { default: SpaceSettings }}
-        <SpaceSettings />
+        <SpaceSettings channelSidebarWidth={channelSidebarWidth} />
       {/await}
     </Modal>
   {/if}

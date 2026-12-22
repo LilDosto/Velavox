@@ -2192,9 +2192,9 @@
     position: relative;
     display: block;
     width: 100%;
-    height: 135px;
-    min-height: 135px;
-    max-height: 135px;
+    height: var(--community-banner-height, 135px);
+    min-height: var(--community-banner-height, 135px);
+    max-height: var(--community-banner-height, 135px);
     overflow: hidden;
     padding: 0;
     margin: 0;

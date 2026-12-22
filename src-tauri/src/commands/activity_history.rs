@@ -20,6 +20,12 @@ static BACKFILL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PURGE_DONE: AtomicBool = AtomicBool::new(false);
 static LAST_BACKFILL_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 const BACKFILL_COOLDOWN: Duration = Duration::from_secs(600);
+const STALE_GAME_COVER_PREDICATE: &str = "cover_url IS NULL
+    OR cover_url = ''
+    OR cover_url LIKE '%/library_600x900%'
+    OR cover_url LIKE '%/header.jpg%'
+    OR cover_url LIKE '%bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000%'
+    OR cover_url LIKE '%3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e%'";
 
 pub(crate) fn reset_backfill_state() {
     BACKFILL_DONE.store(false, Ordering::SeqCst);
@@ -37,6 +43,23 @@ fn backfill_target_appid(app_id: Option<&str>, cover_url: Option<&str>, name: &s
         .and_then(|v| v.trim().parse::<u32>().ok())
         .or_else(|| cover_url.and_then(super::activity::extract_steam_appid_from_url))
         .or_else(|| super::activity::known_steam_app_id_by_name(name))
+}
+
+fn store_resolved_game_cover(
+    db: &Database,
+    game_key: &str,
+    app_id: u32,
+    cover_url: &str,
+) -> VeilResult<bool> {
+    let changed = db.execute(
+        "UPDATE activity_games SET cover_url = ?1, app_id = ?2 WHERE game_key = ?3",
+        rusqlite::params![cover_url, app_id.to_string(), game_key],
+    )?;
+    Ok(changed > 0)
+}
+
+fn should_skip_completed_backfill(is_done: bool, has_stale_rows: Option<bool>) -> bool {
+    is_done && has_stale_rows != Some(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -684,7 +707,17 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
 /// without an arbitrary `LIMIT 10`, using bounded rate-limiting and cooldowns.
 pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
     if BACKFILL_DONE.load(Ordering::SeqCst) {
-        return;
+        let has_stale_rows = stale_game_cover_rows_exist(state).await;
+        if should_skip_completed_backfill(true, has_stale_rows) {
+            return;
+        }
+
+        // New activity rows can appear after the previous scan completed. Let
+        // those rows run immediately instead of keeping the old done/cooldown state.
+        BACKFILL_DONE.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = LAST_BACKFILL_ATTEMPT.lock() {
+            *guard = None;
+        }
     }
     if let Ok(guard) = LAST_BACKFILL_ATTEMPT.lock() {
         if let Some(at) = *guard {
@@ -702,14 +735,13 @@ pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
             let db = state.db.read().await;
             let _ = ensure_tables(&db);
             db.query_map(
-                "SELECT game_key, name, app_id, cover_url FROM activity_games
-                 WHERE cover_url IS NULL
-                    OR cover_url = ''
-                    OR cover_url LIKE '%/library_600x900%'
-                    OR cover_url LIKE '%/header.jpg%'
-                    OR cover_url LIKE '%bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000%'
-                    OR cover_url LIKE '%3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e%'
-                 LIMIT 50",
+                &format!(
+                    "SELECT game_key, name, app_id, cover_url FROM activity_games
+                     WHERE {STALE_GAME_COVER_PREDICATE}
+                     ORDER BY CASE WHEN cover_url IS NULL OR trim(cover_url) = '' THEN 0 ELSE 1 END,
+                              last_played_at DESC
+                     LIMIT 50"
+                ),
                 [],
                 |row| {
                     Ok((
@@ -782,11 +814,11 @@ pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
                 if let Some(resolved) = super::activity::resolve_steam_cover(target).await {
                     if cover_url.as_deref() != Some(resolved.as_str()) {
                         let db = state.db.read().await;
-                        let _ = db.execute(
-                            "UPDATE activity_games SET cover_url = ?1, app_id = ?2 WHERE game_key = ?3",
-                            rusqlite::params![resolved, target.to_string(), game_key],
-                        );
-                        updated += 1;
+                        if store_resolved_game_cover(&db, &game_key, target, &resolved)
+                            .unwrap_or(false)
+                        {
+                            updated += 1;
+                        }
                     }
                 } else {
                     saw_resolvable_failure = true;
@@ -805,7 +837,7 @@ pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
     if let Ok(mut guard) = LAST_BACKFILL_ATTEMPT.lock() {
         *guard = Some(Instant::now());
     }
-    if rows_were_empty(state).await {
+    if stale_game_cover_rows_exist(state).await == Some(false) {
         BACKFILL_DONE.store(true, Ordering::SeqCst);
     }
     if result > 0 {
@@ -818,24 +850,16 @@ pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
     BACKFILL_IN_FLIGHT.store(false, Ordering::SeqCst);
 }
 
-async fn rows_were_empty(state: &AppState) -> bool {
+async fn stale_game_cover_rows_exist(state: &AppState) -> Option<bool> {
     let db = state.db.read().await;
-    let count: i64 = db
-        .query_map(
-            "SELECT COUNT(*) FROM activity_games
-             WHERE cover_url IS NULL
-                OR cover_url = ''
-                OR cover_url LIKE '%/library_600x900%'
-                OR cover_url LIKE '%/header.jpg%'
-                OR cover_url LIKE '%bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000%'
-                OR cover_url LIKE '%3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e%'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .ok()
-        .and_then(|rows| rows.into_iter().next())
-        .unwrap_or(-1);
-    count == 0
+    db.query_map(
+        &format!("SELECT COUNT(*) FROM activity_games WHERE {STALE_GAME_COVER_PREDICATE}"),
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .ok()
+    .and_then(|rows| rows.into_iter().next())
+    .map(|count| count > 0)
 }
 
 pub(crate) async fn sync_activity_summary_inner(state: &AppState) {
@@ -1159,6 +1183,40 @@ mod tests {
             .unwrap();
         assert_eq!(got_cover, header);
         assert_eq!(got_app, "4001890");
+    }
+
+    #[test]
+    fn backfill_resolves_and_persists_new_back4blood_alias_row() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+        db.execute(
+            "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, cover_url, app_id)
+             VALUES ('name:back4blood', 'back4blood', 164, 1000, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+
+        let target = backfill_target_appid(None, None, "back4blood").unwrap();
+        assert_eq!(target, 924970);
+        let resolved = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/abc/library_capsule_2x.jpg";
+        assert!(store_resolved_game_cover(&db, "name:back4blood", target, resolved).unwrap());
+
+        let summary = summary_snapshot(&db);
+        assert_eq!(summary.recent_games[0].app_id.as_deref(), Some("924970"));
+        assert_eq!(summary.recent_games[0].cover_url.as_deref(), Some(resolved));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn completed_backfill_reopens_when_new_stale_rows_arrive() {
+        assert!(should_skip_completed_backfill(true, Some(false)));
+        assert!(!should_skip_completed_backfill(true, Some(true)));
+        assert!(should_skip_completed_backfill(true, None));
+        assert!(!should_skip_completed_backfill(false, Some(true)));
     }
 
     #[test]
@@ -1826,16 +1884,17 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let name_hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = name_hits.clone();
+        let indie_header = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/12345/header.jpg";
         let mut summary = ActivitySummary {
             recent_games: vec![GameStat {
-                name: "Back 4 Blood".into(),
+                name: "Unknown Indie".into(),
                 total_minutes: 10,
                 last_played_at: 1000,
                 cover_url: None,
                 app_id: None,
             }],
             top_games: vec![GameStat {
-                name: "Back 4 Blood".into(),
+                name: "Unknown Indie".into(),
                 total_minutes: 10,
                 last_played_at: 1000,
                 cover_url: None,
@@ -1851,13 +1910,13 @@ mod tests {
                 let c = hits_clone.clone();
                 async move {
                     c.fetch_add(1, AtomicOrdering::SeqCst);
-                    Some(header.to_string())
+                    Some(indie_header.to_string())
                 }
             },
         ));
         assert_eq!(name_hits.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(summary.recent_games[0].cover_url.as_deref(), Some(header));
-        assert_eq!(summary.top_games[0].cover_url.as_deref(), Some(header));
+        assert_eq!(summary.recent_games[0].cover_url.as_deref(), Some(indie_header));
+        assert_eq!(summary.top_games[0].cover_url.as_deref(), Some(indie_header));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

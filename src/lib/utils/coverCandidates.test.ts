@@ -39,4 +39,12 @@ describe('coverCandidates', () => {
       'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg',
     ]);
   });
+
+  it('keeps the verified Back 4 Blood capsule and a header fallback after history backfill', () => {
+    const capsule = 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/library_600x900_2x.jpg?t=1793901590';
+    expect(coverCandidates(capsule, 'back4blood')).toEqual([
+      capsule,
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg',
+    ]);
+  });
 });

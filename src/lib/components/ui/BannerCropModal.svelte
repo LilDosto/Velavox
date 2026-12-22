@@ -10,6 +10,11 @@
     hasAvatarPreview = true,
     avatarName = 'Kullanıcı',
     avatarHash = null,
+    previewMode = 'profile',
+    previewName = '',
+    showCommunitySettings = true,
+    exportWidth = 1200,
+    exportHeight,
     onSave,
     onClose,
   }: {
@@ -19,6 +24,11 @@
     hasAvatarPreview?: boolean;
     avatarName?: string;
     avatarHash?: string | null;
+    previewMode?: 'profile' | 'community';
+    previewName?: string;
+    showCommunitySettings?: boolean;
+    exportWidth?: number;
+    exportHeight?: number;
     onSave: (croppedDataUrl: string) => void;
     onClose: () => void;
   } = $props();
@@ -163,8 +173,11 @@
     isProcessing = true;
     cropError = false;
     try {
-      const cropWidth = 1200;
-      const cropHeight = Math.round(1200 / aspectRatio);
+      const cropWidth = Math.max(1, Math.round(exportWidth));
+      const cropHeight = Math.max(
+        1,
+        Math.round(exportHeight ?? cropWidth / aspectRatio),
+      );
 
       const canvas = document.createElement('canvas');
       canvas.width = cropWidth;
@@ -304,7 +317,17 @@
           />
         {/if}
 
-        {#if hasAvatarPreview}
+        {#if previewMode === 'community'}
+          <div class="veil-crop-community-header" aria-hidden="true">
+            <span class="veil-crop-community-name">{previewName}</span>
+            <div class="veil-crop-community-actions">
+              <span class="veil-crop-community-action"><Icon name="link" size={16} /></span>
+              {#if showCommunitySettings}
+                <span class="veil-crop-community-action"><Icon name="cog" size={16} /></span>
+              {/if}
+            </div>
+          </div>
+        {:else if hasAvatarPreview}
           <div class="veil-crop-avatar-preview">
             <div class="veil-crop-avatar-circle">
               <Avatar hash={avatarHash} name={avatarName} size="md" />
@@ -518,6 +541,48 @@
     pointer-events: none;
     z-index: var(--z-modal);
   }
+  .veil-crop-community-header {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 3;
+    box-sizing: border-box;
+    height: 48px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #ffffff;
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0) 100%);
+    pointer-events: none;
+  }
+  .veil-crop-community-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    text-overflow: ellipsis;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+    white-space: nowrap;
+  }
+  .veil-crop-community-actions {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 2px;
+  }
+  .veil-crop-community-action {
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    color: #f3f4f6;
+    background: rgba(0, 0, 0, 0.12);
+  }
   .veil-crop-avatar-circle {
     width: 54px;
     height: 54px;
@@ -535,6 +600,7 @@
     position: absolute;
     inset: 0;
     pointer-events: none;
+    z-index: 1;
     border: 1px dashed rgba(255, 255, 255, 0.15);
     background:
       linear-gradient(to right, rgba(255,255,255,0.05) 1px, transparent 1px) 0 0 / 33.33% 100%,
