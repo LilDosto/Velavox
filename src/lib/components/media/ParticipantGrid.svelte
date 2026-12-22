@@ -14,6 +14,7 @@
   import type { Room } from 'livekit-client';
   import { authStore } from '$lib/stores/auth';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaSpeakingStore } from '$lib/stores/mediaLiveState';
   import { uiStore } from '$lib/stores/ui';
   import Icon from '../ui/Icon.svelte';
   import ParticipantTile from './ParticipantTile.svelte';
@@ -109,7 +110,7 @@
         isMicrophoneEnabled: !media.isMuted,
         isCameraEnabled: media.isCameraOn,
         isScreenShareEnabled: media.isScreenSharing,
-        isSpeaking: !media.isMuted && media.isSpeaking,
+        isSpeaking: !media.isMuted && $mediaSpeakingStore.local,
         metadata: JSON.stringify({
           avatarHash: auth.identity.avatarHash,
           accentColor: 'var(--veil-brand)',

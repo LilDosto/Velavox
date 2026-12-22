@@ -22,7 +22,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -138,8 +138,12 @@ fn parse_space_id(s: &str) -> VeilResult<Uuid> {
     Uuid::parse_str(s).map_err(|_| VeilError::InvalidInput("Invalid space ID".into()))
 }
 
-/// Ensure local helper SQLite tables exist (idempotent, zero-migration-file dependency).
+/// Ensure local helper SQLite tables exist (one-shot per Database instance;
+/// already created eagerly by migration `0029_mls_activity_tables_and_perf_indexes`).
 fn ensure_local_mls_tables(db: &Database) -> VeilResult<()> {
+    if db.is_mls_tables_ready() {
+        return Ok(());
+    }
     db.execute(
         "CREATE TABLE IF NOT EXISTS mls_local_key_packages (
             id          TEXT PRIMARY KEY,
@@ -187,6 +191,7 @@ fn ensure_local_mls_tables(db: &Database) -> VeilResult<()> {
         "ALTER TABLE mls_handshake_attempts ADD COLUMN last_request_at INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    db.mark_mls_tables_ready();
     Ok(())
 }
 
@@ -242,13 +247,18 @@ async fn load_session_optional(state: &AppState, channel_id: &Uuid) -> VeilResul
     let Some(blob) = blob else {
         return Ok(None);
     };
-    let payload = B64.decode(blob).map_err(|_| VeilError::SerializationError)?;
-    if payload.len() < 12 {
-        return Err(VeilError::SerializationError);
-    }
-    let split = payload.len() - 12;
-    let plain = crate::crypto::decrypt_aes_gcm(&db_key, &payload[..split], &payload[split..])?;
-    Ok(Some(MlsGroupSession::deserialize(&plain)?))
+    let session = tokio::task::spawn_blocking(move || -> VeilResult<MlsGroupSession> {
+        let payload = B64.decode(blob).map_err(|_| VeilError::SerializationError)?;
+        if payload.len() < 12 {
+            return Err(VeilError::SerializationError);
+        }
+        let split = payload.len() - 12;
+        let plain = crate::crypto::decrypt_aes_gcm(&db_key, &payload[..split], &payload[split..])?;
+        MlsGroupSession::deserialize(&plain)
+    })
+    .await
+    .map_err(|_| VeilError::SerializationError)??;
+    Ok(Some(session))
 }
 
 /// Oturumu DB'den yükle (çöz) veya yoksa hata döndür.
@@ -265,14 +275,19 @@ pub(crate) async fn save_session(
 ) -> VeilResult<()> {
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
     let plain = session.serialize()?;
-    let (ct, nonce) = crate::crypto::encrypt_aes_gcm(&db_key, &plain)?;
-    let mut payload = ct;
-    payload.extend_from_slice(&nonce);
+    let encoded_blob = tokio::task::spawn_blocking(move || -> VeilResult<String> {
+        let (ct, nonce) = crate::crypto::encrypt_aes_gcm(&db_key, &plain)?;
+        let mut payload = ct;
+        payload.extend_from_slice(&nonce);
+        Ok(B64.encode(&payload))
+    })
+    .await
+    .map_err(|_| VeilError::EncryptionError)??;
     let db = state.db.read().await;
     db.execute(
         "INSERT INTO mls_sessions (channel_id, session_blob, updated_at) VALUES (?1, ?2, unixepoch())
          ON CONFLICT(channel_id) DO UPDATE SET session_blob = ?2, updated_at = unixepoch()",
-        rusqlite::params![channel_id.to_string(), B64.encode(&payload)],
+        rusqlite::params![channel_id.to_string(), encoded_blob],
     )?;
     Ok(())
 }
@@ -444,10 +459,8 @@ async fn fetch_remote_commit_epoch(
         channel_id, epoch
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_commits", &filter, None, Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_commits", &filter, None, Some(1))
             .await?
     };
     Ok(rows.first().map(|row| RemoteCommit {
@@ -468,19 +481,17 @@ async fn insert_mls_commit(
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok(());
     }
-    let network = state.network.read().await;
-    network
-        .api
-        .insert(
-            "mls_commits",
-            &serde_json::json!({
-                "channel_id": channel_id.to_string(),
-                "epoch": epoch,
-                "sender_id": sender_id.to_string(),
-                "commit_data": commit_b64,
-            }),
-        )
-        .await
+    let api = state.network.read().await.api_snapshot();
+    api.insert(
+        "mls_commits",
+        &serde_json::json!({
+            "channel_id": channel_id.to_string(),
+            "epoch": epoch,
+            "sender_id": sender_id.to_string(),
+            "commit_data": commit_b64,
+        }),
+    )
+    .await
 }
 
 /// Persist a Welcome locally and upsert it remotely (idempotent on
@@ -521,11 +532,8 @@ async fn upsert_welcome(
     if let Some(kp) = key_package_id {
         row["key_package_id"] = serde_json::Value::String(kp.to_string());
     }
-    let network = state.network.read().await;
-    network
-        .api
-        .upsert("mls_welcomes", &row, "channel_id,user_id")
-        .await
+    let api = state.network.read().await.api_snapshot();
+    api.upsert("mls_welcomes", &row, "channel_id,user_id").await
 }
 
 /// Raw `mls_welcomes` row state for one member: `(epoch, sender_id, encoding)`.
@@ -542,10 +550,8 @@ async fn fetch_welcome_row_raw(
         channel_id, user_id
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
             .await
             .ok()?
     };
@@ -623,22 +629,40 @@ async fn withdraw_welcome(
         "channel_id=eq.{}&user_id=eq.{}&sender_id=eq.{}&epoch=eq.{}",
         channel_id, member_id, sender_id, epoch
     );
-    let network = state.network.read().await;
-    let _ = network.api.delete("mls_welcomes", &filter).await;
+    let api = state.network.read().await.api_snapshot();
+    let _ = api.delete("mls_welcomes", &filter).await;
 }
 
 // ── Decrypted MLS message cache (AES-256-GCM encrypted at rest with db_key) ─
+
+const MLS_CACHE_ENVELOPE_PREFIX: &str = "\x1fmls_ct_v2:";
+
+fn ciphertext_sha256_hex(ciphertext: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, ciphertext.as_bytes());
+    hex::encode(digest.as_ref())
+}
 
 pub(crate) fn cache_decrypted_mls_message(
     db: &Database,
     db_key: &[u8; 32],
     message_id: &Uuid,
+    ciphertext: &str,
     plaintext: &str,
 ) {
     if ensure_local_mls_tables(db).is_err() {
         return;
     }
-    if let Ok((ct, nonce)) = crate::crypto::encrypt_aes_gcm(db_key, plaintext.as_bytes()) {
+    let payload = if ciphertext.is_empty() {
+        plaintext.to_string()
+    } else {
+        format!(
+            "{}{}\x1f{}",
+            MLS_CACHE_ENVELOPE_PREFIX,
+            ciphertext_sha256_hex(ciphertext),
+            plaintext
+        )
+    };
+    if let Ok((ct, nonce)) = crate::crypto::encrypt_aes_gcm(db_key, payload.as_bytes()) {
         let _ = db.execute(
             "INSERT INTO mls_decrypted_cache (message_id, content_cipher, content_nonce, created_at)
              VALUES (?1, ?2, ?3, unixepoch())
@@ -652,6 +676,7 @@ pub(crate) fn load_cached_mls_message(
     db: &Database,
     db_key: &[u8; 32],
     message_id: &Uuid,
+    current_ciphertext: &str,
 ) -> Option<String> {
     let _ = ensure_local_mls_tables(db);
     let row: Option<(String, String)> = db
@@ -665,7 +690,17 @@ pub(crate) fn load_cached_mls_message(
     let ct = B64.decode(ct_b64).ok()?;
     let nonce = B64.decode(nonce_b64).ok()?;
     let plain = crate::crypto::decrypt_aes_gcm(db_key, &ct, &nonce).ok()?;
-    String::from_utf8(plain).ok()
+    let decoded = String::from_utf8(plain).ok()?;
+    if let Some(rest) = decoded.strip_prefix(MLS_CACHE_ENVELOPE_PREFIX) {
+        let (stored_hash, real_plaintext) = rest.split_once('\x1f')?;
+        if !current_ciphertext.is_empty() && stored_hash != ciphertext_sha256_hex(current_ciphertext) {
+            // Ciphertext changed (e.g. message was edited): treat as cache miss
+            // so the new ciphertext is decrypted instead of serving stale text.
+            return None;
+        }
+        return Some(real_plaintext.to_string());
+    }
+    Some(decoded)
 }
 
 // ── Peer DH key resolution ──────────────────────────────────────────────────
@@ -686,10 +721,8 @@ async fn resolve_peer_dh_public(state: &AppState, user_id: &Uuid) -> Option<Stri
     super::auth::ensure_supabase_session(state).await;
     let dev_filter = format!("user_id=eq.{}&select=public_key,signing_public_key", user_id);
     let dev_rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("devices", &dev_filter, Some("created_at.desc"), Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("devices", &dev_filter, Some("created_at.desc"), Some(1))
             .await
             .unwrap_or_default()
     };
@@ -976,10 +1009,8 @@ async fn resolve_channel_context(state: &AppState, channel_id: &Uuid) -> VeilRes
                 channel_id
             );
             let rows = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .select::<serde_json::Value>("channels", &filter, None, Some(1))
+                let api = state.network.read().await.api_snapshot();
+                api.select::<serde_json::Value>("channels", &filter, None, Some(1))
                     .await
                     .unwrap_or_default()
             };
@@ -1027,10 +1058,8 @@ async fn resolve_channel_context(state: &AppState, channel_id: &Uuid) -> VeilRes
             if owner_id_opt.is_none() {
                 let sp_filter = format!("id=eq.{}&select=id,name,owner_id,icon_hash", sid);
                 let sp_rows = {
-                    let network = state.network.read().await;
-                    network
-                        .api
-                        .select::<serde_json::Value>("spaces", &sp_filter, None, Some(1))
+                    let api = state.network.read().await.api_snapshot();
+                    api.select::<serde_json::Value>("spaces", &sp_filter, None, Some(1))
                         .await
                         .unwrap_or_default()
                 };
@@ -1102,10 +1131,8 @@ async fn resolve_channel_members_ex(
         if config::configured("VEILANON_SUPABASE_URL") {
             let filter = format!("space_id=eq.{}&select=user_id", space_id);
             let remote = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .select::<serde_json::Value>("memberships", &filter, None, Some(250))
+                let api = state.network.read().await.api_snapshot();
+                api.select::<serde_json::Value>("memberships", &filter, None, Some(250))
                     .await
             };
             if let Ok(rows) = remote {
@@ -1135,10 +1162,8 @@ async fn resolve_channel_members_ex(
         if config::configured("VEILANON_SUPABASE_URL") {
             let filter = format!("channel_id=eq.{}&select=user_id", channel_id);
             let remote = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .select::<serde_json::Value>("channel_members", &filter, None, Some(100))
+                let api = state.network.read().await.api_snapshot();
+                api.select::<serde_json::Value>("channel_members", &filter, None, Some(100))
                     .await
             };
             if let Ok(rows) = remote {
@@ -1176,20 +1201,73 @@ async fn resolve_channel_members(
 
 // ── Welcome wrap / unwrap helpers ───────────────────────────────────────────
 
+/// Derive a dedicated AES-256-GCM key for outer MLS Welcome envelopes via
+/// HKDF-SHA256, rejecting all-zero low-order X25519 shared secrets.
+fn derive_welcome_wrap_key(shared: &[u8; 32], channel_id: &Uuid) -> VeilResult<[u8; 32]> {
+    use ring::hkdf;
+    if shared.iter().all(|&b| b == 0) {
+        return Err(VeilError::KeyDerivationError);
+    }
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, channel_id.as_bytes());
+    let prk = salt.extract(shared);
+    let mut key = [0u8; 32];
+    prk.expand(&[b"veilanon-mls-welcome-v2"], hkdf::HKDF_SHA256)
+        .map_err(|_| VeilError::KeyDerivationError)?
+        .fill(&mut key)
+        .map_err(|_| VeilError::KeyDerivationError)?;
+    Ok(key)
+}
+
+fn wrap_welcome_bytes_v2(
+    shared: &[u8; 32],
+    channel_id: &Uuid,
+    welcome_bytes: &[u8],
+) -> VeilResult<(String, &'static str)> {
+    let wrap_key = derive_welcome_wrap_key(shared, channel_id)?;
+    let (ct, nonce) =
+        crate::crypto::encrypt_aes_gcm_with_aad(&wrap_key, welcome_bytes, channel_id.as_bytes())?;
+    let mut payload = ct;
+    payload.extend_from_slice(&nonce);
+    Ok((B64.encode(&payload), "dh_v2"))
+}
+
+fn unwrap_welcome_bytes(
+    shared: &[u8; 32],
+    channel_id: &Uuid,
+    encoding: &str,
+    payload: &[u8],
+) -> VeilResult<Vec<u8>> {
+    if payload.len() < 12 || shared.iter().all(|&b| b == 0) {
+        return Err(VeilError::DecryptionError);
+    }
+    let split = payload.len() - 12;
+    if encoding == "dh_v2" {
+        let wrap_key = derive_welcome_wrap_key(shared, channel_id)?;
+        crate::crypto::decrypt_aes_gcm_with_aad(
+            &wrap_key,
+            &payload[..split],
+            &payload[split..],
+            channel_id.as_bytes(),
+        )
+    } else {
+        // Legacy `dh_v1`: raw X25519 shared secret with empty AAD (read compatibility).
+        crate::crypto::decrypt_aes_gcm(shared, &payload[..split], &payload[split..])
+    }
+}
+
 async fn wrap_welcome_for_member(
     state: &AppState,
+    channel_id: &Uuid,
     member_id: &Uuid,
     welcome_bytes: &[u8],
 ) -> VeilResult<(String, &'static str)> {
-    // Try outer X25519(sender_dh, member_dh) AES-256-GCM layer for metadata privacy.
+    // Try outer X25519(sender_dh, member_dh) + HKDF-SHA256 AES-256-GCM layer for metadata privacy.
     if let Some(member_dh) = resolve_peer_dh_public(state, member_id).await {
         let device_opt = state.device_identity.read().await.clone();
         if let Some(device) = device_opt {
             if let Ok(shared) = device.dh_agree(&member_dh) {
-                if let Ok((ct, nonce)) = crate::crypto::encrypt_aes_gcm(&shared, welcome_bytes) {
-                    let mut payload = ct;
-                    payload.extend_from_slice(&nonce);
-                    return Ok((B64.encode(&payload), "dh_v1"));
+                if let Ok(wrapped) = wrap_welcome_bytes_v2(&shared, channel_id, welcome_bytes) {
+                    return Ok(wrapped);
                 }
             }
         }
@@ -1200,6 +1278,7 @@ async fn wrap_welcome_for_member(
 
 async fn unwrap_welcome_record(
     state: &AppState,
+    channel_id: &Uuid,
     record: &WelcomeRecord,
     fallback_owner_id: Option<Uuid>,
 ) -> VeilResult<Vec<u8>> {
@@ -1233,12 +1312,11 @@ async fn unwrap_welcome_record(
         }
     }
 
-    let split = payload.len() - 12;
     for sender_id in candidate_senders {
         if let Some(sender_dh) = resolve_peer_dh_public(state, &sender_id).await {
             if let Ok(shared) = device.dh_agree(&sender_dh) {
                 if let Ok(plain) =
-                    crate::crypto::decrypt_aes_gcm(&shared, &payload[..split], &payload[split..])
+                    unwrap_welcome_bytes(&shared, channel_id, &record.encoding, &payload)
                 {
                     return Ok(plain);
                 }
@@ -1261,10 +1339,8 @@ async fn fetch_welcome_for_user(
             channel_id, user_id
         );
         let rows = {
-            let network = state.network.read().await;
-            network
-                .api
-                .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
+            let api = state.network.read().await.api_snapshot();
+            api.select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
                 .await
                 .unwrap_or_default()
         };
@@ -1325,9 +1401,9 @@ async fn delete_consumed_welcome(state: &AppState, channel_id: &Uuid, user_id: &
         );
     }
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let filter = format!("channel_id=eq.{}&user_id=eq.{}", channel_id, user_id);
-        let _ = network.api.delete("mls_welcomes", &filter).await;
+        let _ = api.delete("mls_welcomes", &filter).await;
     }
 }
 
@@ -1352,7 +1428,7 @@ async fn try_consume_welcome_inner(
         return Ok(WelcomeConsume::NoWelcome);
     };
 
-    let welcome_bytes = match unwrap_welcome_record(state, &welcome_rec, fallback_owner_id).await {
+    let welcome_bytes = match unwrap_welcome_record(state, channel_id, &welcome_rec, fallback_owner_id).await {
         Ok(b) => b,
         Err(e) => {
             warn!("Failed to unwrap MLS Welcome for channel {}: {}", channel_id, e);
@@ -1515,7 +1591,7 @@ async fn publish_add(
 ) -> VeilResult<PublishOutcome> {
     let pre_commit_snapshot = session_snapshot(session)?;
     let (commit_bytes, welcome_bytes, new_epoch) =
-        match session.add_key_package_with_commit(key_package_bytes) {
+        match session.add_key_package_for_member_with_commit(key_package_bytes, &member_id.to_string()) {
             Ok(tuple) => tuple,
             Err(e) => {
                 *session = session_from_snapshot(&pre_commit_snapshot)?;
@@ -1525,7 +1601,7 @@ async fn publish_add(
 
     // Wrap the Welcome before the journal: this only reads the peer's DH key and
     // a failure here means nothing was written yet.
-    let (envelope, encoding) = match wrap_welcome_for_member(state, member_id, &welcome_bytes).await {
+    let (envelope, encoding) = match wrap_welcome_for_member(state, channel_id, member_id, &welcome_bytes).await {
         Ok(tuple) => tuple,
         Err(e) => {
             *session = session_from_snapshot(&pre_commit_snapshot)?;
@@ -2060,10 +2136,8 @@ async fn fetch_welcome_requests(state: &AppState, channel_id: &Uuid) -> Vec<Uuid
         channel_id, WELCOME_REQUEST_ENCODING
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(50))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_welcomes", &filter, None, Some(50))
             .await
             .unwrap_or_default()
     };
@@ -2085,10 +2159,8 @@ async fn welcome_request_pending(state: &AppState, channel_id: &Uuid, user_id: &
         channel_id, user_id, WELCOME_REQUEST_ENCODING
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
             .await
             .unwrap_or_default()
     };
@@ -2175,10 +2247,8 @@ async fn remote_group_exists(state: &AppState, channel_id: &Uuid) -> VeilResult<
 async fn remote_group_exists_once(state: &AppState, channel_id: &Uuid) -> VeilResult<bool> {
     let commit_filter = format!("channel_id=eq.{}&select=epoch", channel_id);
     let commits = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_commits", &commit_filter, None, Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_commits", &commit_filter, None, Some(1))
             .await?
     };
     if !commits.is_empty() {
@@ -2191,10 +2261,8 @@ async fn remote_group_exists_once(state: &AppState, channel_id: &Uuid) -> VeilRe
         channel_id, WELCOME_REQUEST_ENCODING
     );
     let welcomes = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_welcomes", &welcome_filter, None, Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_welcomes", &welcome_filter, None, Some(1))
             .await?
     };
     Ok(!welcomes.is_empty())
@@ -2219,10 +2287,8 @@ async fn detect_self_commit_gap(
         channel_id, local_epoch
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_commits", &filter, Some("epoch.asc"), Some(1))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_commits", &filter, Some("epoch.asc"), Some(1))
             .await
             .unwrap_or_default()
     };
@@ -2595,10 +2661,8 @@ pub(crate) async fn sync_all_inner(state: &AppState) -> VeilResult<Vec<MlsChanne
         super::auth::ensure_supabase_session(state).await;
         let filter = format!("user_id=eq.{}&select=channel_id", identity.id);
         let welcome_rows = {
-            let network = state.network.read().await;
-            network
-                .api
-                .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(100))
+            let api = state.network.read().await.api_snapshot();
+            api.select::<serde_json::Value>("mls_welcomes", &filter, None, Some(100))
                 .await
                 .unwrap_or_default()
         };
@@ -2656,10 +2720,8 @@ async fn log_channel_not_ready(state: &AppState, channel_id: &Uuid) {
                 member
             );
             let rows = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .select::<serde_json::Value>("mls_key_packages", &filter, None, Some(1))
+                let api = state.network.read().await.api_snapshot();
+                api.select::<serde_json::Value>("mls_key_packages", &filter, None, Some(1))
                     .await
                     .unwrap_or_default()
             };
@@ -2716,11 +2778,203 @@ pub(crate) async fn encrypt_channel_message(
     save_session(state, channel_id, &session).await?;
 
     {
+        let ct_b64 = B64.encode(&ct);
         let db = state.db.read().await;
-        cache_decrypted_mls_message(&db, &db_key, message_id, plaintext);
+        cache_decrypted_mls_message(&db, &db_key, message_id, &ct_b64, plaintext);
     }
 
     Ok(ct)
+}
+
+/// Unix timestamp (2026-12-22T00:00:00Z) after which `is_e2ee = true` channels
+/// strictly refuse non-MLS fallback decryption (`derive_channel_message_key`)
+/// to block silent server/MITM downgrade attacks. Genuine historical pre-cutover
+/// rows remain readable for backward compatibility.
+const MLS_STRICT_E2EE_CUTOFF_UNIX: i64 = 1_797_897_600;
+
+/// Revoke a kicked or banned user from every local channel MLS group in
+/// `space_id` (both `is_e2ee` channels and any voice/non-category channel that
+/// has a local MLS session), publishing the Remove Commit with 401 refresh and
+/// 409 conflict retry so the epoch advances and the removed user loses both
+/// future message keys and voice `export_secret` keys.
+pub(crate) async fn revoke_member_from_space_channels(
+    state: &AppState,
+    space_id: &Uuid,
+    target_user_id: &Uuid,
+) {
+    let Some(self_id) = state.get_or_restore_identity().await.map(|id| id.id) else {
+        return;
+    };
+    if *target_user_id == self_id {
+        return;
+    }
+
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(state).await;
+    }
+
+    let channel_ids: Vec<Uuid> = {
+        let db = state.db.read().await;
+        let _ = ensure_local_mls_tables(&db);
+        db.get_channels_for_space(space_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ch| {
+                if ch.channel_type == "category" {
+                    return false;
+                }
+                if ch.is_e2ee {
+                    return true;
+                }
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mls_sessions WHERE channel_id = ?1)",
+                    rusqlite::params![ch.id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n > 0)
+                .unwrap_or(false)
+            })
+            .map(|ch| ch.id)
+            .collect()
+    };
+
+    for channel_id in channel_ids {
+        let lock = channel_lock(channel_id);
+        let _guard = lock.lock().await;
+
+        let Ok(mut session) = load_session(state, &channel_id).await else {
+            continue;
+        };
+
+        let mut revoked_epoch: Option<u64> = None;
+
+        for attempt in 0..MAX_CONCURRENT_ADD_RETRIES {
+            let budget = SyncBudget::start();
+            let _ = recover_pending_publish(state, &channel_id, &self_id, &mut session).await;
+            let _ = apply_pending_commits_inner(state, &channel_id, &mut session, budget).await;
+
+            let Ok(pre_commit_snapshot) = session_snapshot(&session) else {
+                break;
+            };
+            let removed = match session.remove_member_by_identity(&target_user_id.to_string()) {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(
+                        "MLS_REVOKE_FAILED channel={} target={} attempt={} err={}",
+                        channel_id,
+                        target_user_id,
+                        attempt + 1,
+                        e
+                    );
+                    break;
+                }
+            };
+
+            let (commit_bytes, new_epoch) = removed;
+            let commit_b64 = B64.encode(&commit_bytes);
+            if let Err(e) = save_session(state, &channel_id, &session).await {
+                warn!(
+                    "MLS_REVOKE_SAVE_FAILED channel={} target={} epoch={} err={}",
+                    channel_id, target_user_id, new_epoch, e
+                );
+                break;
+            }
+
+            if config::configured("VEILANON_SUPABASE_URL") {
+                let mut publish_res =
+                    insert_mls_commit(state, &channel_id, &self_id, new_epoch, &commit_b64).await;
+                if let Err(ref e) = publish_res {
+                    if matches!(e, VeilError::ServerError { code: 401 } | VeilError::Unauthenticated)
+                        && super::auth::force_refresh_supabase_session(state).await
+                    {
+                        publish_res = insert_mls_commit(
+                            state,
+                            &channel_id,
+                            &self_id,
+                            new_epoch,
+                            &commit_b64,
+                        )
+                        .await;
+                    }
+                }
+                match publish_res {
+                    Ok(()) => {
+                        // Drop any stale Welcome for the evicted user so they cannot rejoin via old row.
+                        let welcome_filter = format!(
+                            "channel_id=eq.{}&user_id=eq.{}",
+                            channel_id, target_user_id
+                        );
+                        let del_res = {
+                            let api = state.network.read().await.api_snapshot();
+                            api.delete("mls_welcomes", &welcome_filter).await
+                        };
+                        if let Err(ref e) = del_res {
+                            if matches!(
+                                e,
+                                VeilError::ServerError { code: 401 } | VeilError::Unauthenticated
+                            ) && super::auth::force_refresh_supabase_session(state).await
+                            {
+                                let api = state.network.read().await.api_snapshot();
+                                let _ = api.delete("mls_welcomes", &welcome_filter).await;
+                            }
+                        }
+                        revoked_epoch = Some(new_epoch);
+                        break;
+                    }
+                    Err(e)
+                        if matches!(
+                            e,
+                            VeilError::ServerError { code: 409 } | VeilError::DuplicateConflict
+                        ) =>
+                    {
+                        warn!(
+                            "MLS_REVOKE_COMMIT_CONFLICT channel={} target={} epoch={} attempt={} action=rollback_retry",
+                            channel_id,
+                            target_user_id,
+                            new_epoch,
+                            attempt + 1
+                        );
+                        if let Ok(rolled) = session_from_snapshot(&pre_commit_snapshot) {
+                            let _ = save_session(state, &channel_id, &rolled).await;
+                            session = rolled;
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "MLS_REVOKE_COMMIT_FAILED channel={} target={} epoch={} err={} action=rollback",
+                            channel_id, target_user_id, new_epoch, e
+                        );
+                        if let Ok(rolled) = session_from_snapshot(&pre_commit_snapshot) {
+                            let _ = save_session(state, &channel_id, &rolled).await;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                revoked_epoch = Some(new_epoch);
+                break;
+            }
+        }
+
+        if let Some(new_epoch) = revoked_epoch {
+            let _ = state.app.emit(
+                "mls:session-updated",
+                serde_json::json!({
+                    "channelId": channel_id.to_string(),
+                    "epoch": new_epoch,
+                    "ready": true,
+                }),
+            );
+            info!(
+                "MLS_MEMBER_REVOKED channel={} target={} epoch={}",
+                channel_id, target_user_id, new_epoch
+            );
+        }
+    }
 }
 
 fn decrypt_uncached_with_session(
@@ -2738,22 +2992,33 @@ fn decrypt_uncached_with_session(
                 if let Ok(plain_bytes) = session.decrypt_message(&ct) {
                     session_dirty = true;
                     if let Ok(plain_str) = String::from_utf8(plain_bytes) {
-                        cache_decrypted_mls_message(db, db_key, &msg.id, &plain_str);
+                        cache_decrypted_mls_message(db, db_key, &msg.id, &msg.ciphertext, &plain_str);
                         results.insert(msg.id, plain_str);
                         continue;
                     }
                 }
             }
-        } else if let (Ok(ct), Ok(nonce)) = (B64.decode(&msg.ciphertext), B64.decode(&msg.iv)) {
-            if let Ok(chan_key) = crate::crypto::derive_channel_message_key(&msg.channel_id, &msg.id) {
-                if let Ok(plain) = crate::crypto::decrypt_aes_gcm(&chan_key, &ct, &nonce) {
-                    if let Ok(plain_str) = String::from_utf8(plain) {
-                        cache_decrypted_mls_message(db, db_key, &msg.id, &plain_str);
-                        results.insert(msg.id, plain_str);
-                        continue;
+        } else if msg.created_at.timestamp() < MLS_STRICT_E2EE_CUTOFF_UNIX {
+            // Bounded backward compatibility strictly for genuine historical pre-cutover
+            // messages created before MLS enforcement.
+            if let (Ok(ct), Ok(nonce)) = (B64.decode(&msg.ciphertext), B64.decode(&msg.iv)) {
+                if let Ok(chan_key) = crate::crypto::derive_channel_message_key(&msg.channel_id, &msg.id) {
+                    if let Ok(plain) = crate::crypto::decrypt_aes_gcm(&chan_key, &ct, &nonce) {
+                        if let Ok(plain_str) = String::from_utf8(plain) {
+                            cache_decrypted_mls_message(db, db_key, &msg.id, &msg.ciphertext, &plain_str);
+                            results.insert(msg.id, plain_str);
+                            continue;
+                        }
                     }
                 }
             }
+        } else {
+            // Fail closed on E2EE channels: never fall back to deterministic public-UUID
+            // encryption when `crypto_meta != Some("mls")`.
+            warn!(
+                "MLS_DOWNGRADE_REJECTED channel={} message={} crypto_meta={:?}",
+                msg.channel_id, msg.id, msg.crypto_meta
+            );
         }
         remaining.push(msg);
     }
@@ -2777,7 +3042,7 @@ pub(crate) async fn decrypt_channel_messages(
     {
         let db = state.db.read().await;
         for msg in messages {
-            if let Some(cached) = load_cached_mls_message(&db, &db_key, &msg.id) {
+            if let Some(cached) = load_cached_mls_message(&db, &db_key, &msg.id, &msg.ciphertext) {
                 results.insert(msg.id, cached);
             } else {
                 uncached.push(msg);
@@ -2786,8 +3051,28 @@ pub(crate) async fn decrypt_channel_messages(
     }
 
     if uncached.is_empty() {
-        // Still ensure handshake state is synced best-effort when opening an empty/cached channel.
-        let _ = sync_channel_with_timeout(state, channel_id).await;
+        // Fast path: every message in this batch is already decrypted in local cache.
+        // Never block channel opens on a network MLS sync; kick off a best-effort
+        // background handshake only if this channel has no local MLS session yet.
+        let has_local_session = {
+            let db = state.db.read().await;
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mls_sessions WHERE channel_id = ?1)",
+                rusqlite::params![channel_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                > 0
+        };
+        if !has_local_session {
+            let bg_app = state.app.clone();
+            let bg_cid = *channel_id;
+            tauri::async_runtime::spawn(async move {
+                if let Some(bg_state) = bg_app.try_state::<AppState>() {
+                    let _ = sync_channel_with_timeout(&bg_state, &bg_cid).await;
+                }
+            });
+        }
         return Ok(results);
     }
 
@@ -2932,10 +3217,8 @@ async fn derive_dm_call_key(state: &AppState, channel_id: &Uuid, self_id: &Uuid)
         super::auth::ensure_supabase_session(state).await;
         let filter = format!("channel_id=eq.{}&select=user_id", channel_id);
         let remote_rows = {
-            let network = state.network.read().await;
-            network
-                .api
-                .select::<serde_json::Value>("channel_members", &filter, None, Some(10))
+            let api = state.network.read().await.api_snapshot();
+            api.select::<serde_json::Value>("channel_members", &filter, None, Some(10))
                 .await
                 .unwrap_or_default()
         };
@@ -3027,15 +3310,15 @@ pub async fn mls_create_key_package(
     let kp_b64 = B64.encode(&kp);
     let signer_b64 = B64.encode(&signer);
 
-    // Also persist locally so automatic Welcome consumption can match it seamlessly.
+    // Security (P0-5): private signing key and HPKE init/leaf storage stay
+    // exclusively inside Rust's encrypted local KeyPackage store — never
+    // returned across IPC to the WebView.
     let kp_id = Uuid::new_v4();
-    let _ = store_local_key_package(&state, &kp_id, &identity.id, &kp_b64, &signer_b64, storage.clone()).await;
+    store_local_key_package(&state, &kp_id, &identity.id, &kp_b64, &signer_b64, storage).await?;
 
     Ok(serde_json::json!({
         "id": kp_id.to_string(),
         "keyPackage": kp_b64,
-        "signerPrivate": signer_b64,
-        "storage": storage,
     }))
 }
 
@@ -3156,68 +3439,19 @@ pub struct MlsJoinInput {
 }
 
 /// Üye: Welcome'ı (yerel veya uzak) alır, çözer, oturuma katılır ve bekleyen Commit'leri uygular.
+/// Security (P0-5): always consumes Welcomes via Rust's encrypted local KeyPackage
+/// store; raw `signer_private` / `storage` payloads from the WebView are ignored.
 #[tauri::command]
 pub async fn mls_consume_welcome(input: MlsJoinInput, state: State<'_, AppState>) -> Result<(), VeilError> {
     let identity = state.get_or_restore_identity().await;
-    let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let _identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let channel_id = parse_channel_id(&input.channel_id)?;
 
-    // If caller did not pass explicit signer_private, use the automatic local KeyPackage store.
-    if input.signer_private.trim().is_empty() {
-        let status = sync_channel_with_timeout(&state, &channel_id).await?;
-        if status.ready {
-            return Ok(());
-        }
-        return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
+    let status = sync_channel_with_timeout(&state, &channel_id).await?;
+    if status.ready {
+        return Ok(());
     }
-
-    let lock = channel_lock(channel_id);
-    let _guard = lock.lock().await;
-
-    let ctx = resolve_channel_context(&state, &channel_id).await?;
-    let owner_id = ctx.and_then(|c| c.owner_id);
-
-    let Some(welcome_rec) = fetch_welcome_for_user(&state, &channel_id, &identity.id).await else {
-        return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
-    };
-
-    let plain = unwrap_welcome_record(&state, &welcome_rec, owner_id).await?;
-
-    let signer_bytes = B64
-        .decode(&input.signer_private)
-        .map_err(|_| VeilError::InvalidInput("Invalid signer key".into()))?;
-    let member_storage = input.storage.as_deref().unwrap_or(&[]);
-    let mut session = MlsGroupSession::join_from_welcome(
-        &plain,
-        &signer_bytes,
-        member_storage,
-        &identity.id.to_string(),
-    )?;
-    save_session(&state, &channel_id, &session).await?;
-    delete_consumed_welcome(&state, &channel_id, &identity.id).await;
-    reset_handshake_attempts(&state, &channel_id).await;
-    // Any journal from before this join describes a group we no longer hold.
-    clear_pending_publish(&state, &channel_id).await;
-
-    let _ = apply_pending_commits_inner(
-        &state,
-        &channel_id,
-        &mut session,
-        SyncBudget::start(),
-    )
-    .await;
-
-    let _ = state.app.emit(
-        "mls:session-updated",
-        serde_json::json!({
-            "channelId": channel_id.to_string(),
-            "epoch": session.epoch(),
-            "ready": true,
-        }),
-    );
-
-    info!("MLS welcome consumed for channel {}", channel_id);
-    Ok(())
+    Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()))
 }
 
 /// Derives the 32-byte LiveKit media E2EE key and returns `(base64_key, mls_epoch)`
@@ -3353,4 +3587,177 @@ pub async fn mls_channel_status(
         consumed_welcome: false,
         status_message: Some(MLS_PENDING_HANDSHAKE_MSG.to_string()),
     })
+}
+
+#[cfg(test)]
+mod phase2_mls_tests {
+    use super::*;
+    use crate::models::message::{Message, MessageStatus, MessageType};
+    use chrono::TimeZone;
+
+    #[test]
+    fn welcome_wrap_v2_roundtrip_and_v1_backward_compat() {
+        let channel_id = Uuid::new_v4();
+        let other_channel_id = Uuid::new_v4();
+        let shared = [0x42u8; 32];
+        let payload = b"mls-welcome-binary-payload";
+
+        let (env_v2, enc_v2) = wrap_welcome_bytes_v2(&shared, &channel_id, payload).unwrap();
+        assert_eq!(enc_v2, "dh_v2");
+        let raw_v2 = B64.decode(&env_v2).unwrap();
+
+        // Correct channel & shared secret unwraps cleanly.
+        assert_eq!(
+            unwrap_welcome_bytes(&shared, &channel_id, "dh_v2", &raw_v2).unwrap(),
+            payload
+        );
+        // Cross-channel replay fails AAD/HKDF binding.
+        assert!(unwrap_welcome_bytes(&shared, &other_channel_id, "dh_v2", &raw_v2).is_err());
+        // All-zero X25519 shared secret is rejected.
+        assert!(wrap_welcome_bytes_v2(&[0u8; 32], &channel_id, payload).is_err());
+        assert!(unwrap_welcome_bytes(&[0u8; 32], &channel_id, "dh_v2", &raw_v2).is_err());
+
+        // Legacy dh_v1 envelopes (raw shared secret, empty AAD) remain readable.
+        let (ct_v1, nonce_v1) = crate::crypto::encrypt_aes_gcm(&shared, payload).unwrap();
+        let mut raw_v1 = ct_v1;
+        raw_v1.extend_from_slice(&nonce_v1);
+        assert_eq!(
+            unwrap_welcome_bytes(&shared, &channel_id, "dh_v1", &raw_v1).unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn e2ee_channel_rejects_post_cutoff_downgrade_but_reads_pre_cutoff_legacy() {
+        let dir = std::env::temp_dir().join(format!("velavox_mls_p04_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        db.run_migrations().unwrap();
+        let db_key = [0x77u8; 32];
+        let channel_id = Uuid::new_v4();
+        let mut session = MlsGroupSession::create(MLS_CIPHERSUITE, "alice").unwrap();
+
+        let make_non_mls = |ts: i64, text: &str| {
+            let id = Uuid::new_v4();
+            let key = crate::crypto::derive_channel_message_key(&channel_id, &id).unwrap();
+            let (ct, nonce) = crate::crypto::encrypt_aes_gcm(&key, text.as_bytes()).unwrap();
+            Message {
+                id,
+                channel_id,
+                sender_id: Uuid::new_v4(),
+                sender_device_id: Uuid::new_v4(),
+                content: None,
+                ciphertext: B64.encode(&ct),
+                iv: B64.encode(&nonce),
+                crypto_meta: None,
+                message_type: MessageType::Text,
+                status: MessageStatus::Sent,
+                reply_to_id: None,
+                pinned: false,
+                reactions: Vec::new(),
+                attachments: Vec::new(),
+                edited_at: None,
+                created_at: chrono::Utc.timestamp_opt(ts, 0).unwrap(),
+                deleted_at: None,
+                disappears_at: None,
+                schema_version: 1,
+            }
+        };
+
+        let forged_new = make_non_mls(MLS_STRICT_E2EE_CUTOFF_UNIX + 60, "forged downgrade");
+        let legacy_old = make_non_mls(MLS_STRICT_E2EE_CUTOFF_UNIX - 3600, "historical legacy");
+
+        let mut uncached = vec![&forged_new, &legacy_old];
+        let mut results = HashMap::new();
+        decrypt_uncached_with_session(&db, &db_key, &mut session, &mut uncached, &mut results);
+
+        assert!(!results.contains_key(&forged_new.id), "post-cutoff non-MLS row must be rejected");
+        assert_eq!(results.get(&legacy_old.id).map(String::as_str), Some("historical legacy"));
+        assert_eq!(uncached.len(), 1);
+        assert_eq!(uncached[0].id, forged_new.id);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b2_mls_decrypted_cache_invalidates_on_edited_ciphertext_and_upsert_remote() {
+        let dir = std::env::temp_dir().join(format!("velavox-b2-mls-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("ldchat.db")).unwrap();
+        db.run_migrations().unwrap();
+
+        let db_key = [0x42u8; 32];
+        let ch_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+
+        db.execute(
+            "INSERT INTO channels (id, name, channel_type, position, created_at) VALUES (?1, 'genel', 'text', 0, unixepoch())",
+            rusqlite::params![ch_id.to_string()],
+        )
+        .unwrap();
+
+        // 1. Ciphertext-bound cache hits on matching ciphertext and misses on edited ciphertext.
+        cache_decrypted_mls_message(&db, &db_key, &msg_id, "ct-original-v1", "hello");
+        assert_eq!(
+            load_cached_mls_message(&db, &db_key, &msg_id, "ct-original-v1").as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            load_cached_mls_message(&db, &db_key, &msg_id, "ct-edited-v2"),
+            None,
+            "edited ciphertext must invalidate cached MLS plaintext"
+        );
+
+        // 2. upsert_remote_message with changed ciphertext also scrubs legacy un-hashed cache rows.
+        let (legacy_ct, legacy_nonce) = crate::crypto::encrypt_aes_gcm(&db_key, b"legacy cached").unwrap();
+        db.execute(
+            "INSERT INTO mls_decrypted_cache (message_id, content_cipher, content_nonce, created_at)
+             VALUES (?1, ?2, ?3, unixepoch())
+             ON CONFLICT(message_id) DO UPDATE SET content_cipher = ?2, content_nonce = ?3",
+            rusqlite::params![msg_id.to_string(), B64.encode(&legacy_ct), B64.encode(&legacy_nonce)],
+        )
+        .unwrap();
+
+        let mut msg = Message {
+            id: msg_id,
+            channel_id: ch_id,
+            sender_id,
+            sender_device_id: Uuid::new_v4(),
+            content: None,
+            ciphertext: "ct-original-v1".to_string(),
+            iv: String::new(),
+            crypto_meta: Some("mls".to_string()),
+            message_type: MessageType::Text,
+            status: MessageStatus::Sent,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: chrono::Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+        };
+        db.upsert_remote_message(&msg).unwrap();
+        assert_eq!(
+            load_cached_mls_message(&db, &db_key, &msg_id, "ct-original-v1").as_deref(),
+            Some("legacy cached")
+        );
+
+        // Remote edit updates ciphertext -> cache row must be deleted immediately.
+        msg.ciphertext = "ct-edited-v2".to_string();
+        msg.edited_at = Some(chrono::Utc::now());
+        db.upsert_remote_message(&msg).unwrap();
+        assert_eq!(
+            load_cached_mls_message(&db, &db_key, &msg_id, "ct-edited-v2"),
+            None,
+            "upsert_remote_message must delete stale mls_decrypted_cache row on ciphertext change"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -168,7 +168,7 @@
   import { friendsStore } from '$lib/stores/friends';
   import { getCachedMembers, memberCacheVersion } from '$lib/stores/memberListCache';
   import ActivityBadges from '../ui/ActivityBadges.svelte';
-  import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
+  import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi, type FriendInfo, type MemberInfo } from '$lib/api/tauri';
   import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
   import { linkGuardStore } from '$lib/stores/linkGuard';
@@ -185,7 +185,7 @@
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
   import { handleEscape } from '$lib/utils/accessibility';
   import { copyText } from '$lib/utils/clipboard';
-  import { openExternalUrl } from '$lib/utils/openExternal';
+  import { sanitizeHexColor } from '$lib/utils/css-sanitizer';
   import { isMentionForMe } from '$lib/utils/mentions';
   import { memberApi } from '$lib/api/tauri';
   import { isDevMode } from '$lib/utils/devMode';
@@ -208,11 +208,22 @@
     fileName?: string | null;
   }
 
-  let { message, grouped = false, isOwn = false, groupStart = false } = $props<{
+  let {
+    message,
+    grouped = false,
+    isOwn = false,
+    groupStart = false,
+    repliedMsg = undefined,
+    authorFriend = undefined,
+    authorMember = undefined,
+  } = $props<{
     message: Message;
     grouped?: boolean;
     isOwn?: boolean;
     groupStart?: boolean;
+    repliedMsg?: Message | null;
+    authorFriend?: FriendInfo | null;
+    authorMember?: MemberInfo | null;
   }>();
 
   const auth = $derived($authStore);
@@ -381,6 +392,7 @@
 
   const repliedMessage = $derived.by(() => {
     if (!message.replyToId) return null;
+    if (repliedMsg !== undefined) return repliedMsg;
     return ($messageStore.byChannel[message.channelId] ?? []).find((m) => m.id === message.replyToId) ?? null;
   });
   const replyAuthor = $derived(repliedMessage ? (repliedMessage.isOwn ? 'Sen' : repliedMessage.senderName || 'Kullanıcı') : '');
@@ -396,6 +408,14 @@
   });
   function scrollToReplied() {
     if (!message.replyToId) return;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('velavox:scroll-to-message', {
+          detail: { channelId: message.channelId, messageId: message.replyToId },
+        }),
+      );
+      return;
+    }
     const el = document.getElementById(`msg-${message.replyToId}`);
     if (!el) return;
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -747,11 +767,15 @@
         isBot: false,
       };
     }
-    const friend = $friendsStore.friends.find((f) => f.userId === message.senderId);
+    const friend = authorFriend !== undefined
+      ? (authorFriend ?? undefined)
+      : $friendsStore.friends.find((f) => f.userId === message.senderId);
     const spaceId = $uiStore.activeSpaceId;
-    const member = spaceId
-      ? getCachedMembers(spaceId)?.find((m) => m.userId === message.senderId)
-      : undefined;
+    const member = authorMember !== undefined
+      ? (authorMember ?? undefined)
+      : spaceId
+        ? getCachedMembers(spaceId)?.find((m) => m.userId === message.senderId)
+        : undefined;
     const visible = friend?.showActivityBadges ?? member?.showActivityBadges ?? message.senderShowActivityBadges ?? true;
     const isBot = Boolean(member?.isBot);
     if (!visible || isBot) {
@@ -920,11 +944,12 @@
   <!-- Message body -->
   <div class="veil-message-body">
     {#if !grouped}
+      {@const safeAuthorColor = sanitizeHexColor(resolvedAuthor.roleColor)}
       <div class="veil-message-header">
         <span
           class="veil-message-author"
-          class:role-colored={!!resolvedAuthor.roleColor}
-          style={resolvedAuthor.roleColor ? `color:${resolvedAuthor.roleColor}` : ''}
+          class:role-colored={!!safeAuthorColor}
+          style={safeAuthorColor ? `color:${safeAuthorColor}` : ''}
           role="button"
           tabindex="0"
           onclick={openUserProfile}
@@ -994,9 +1019,10 @@
 
     <!-- Reply bar -->
     {#if message.replyToId}
+      {@const safeReplyColor = sanitizeHexColor(repliedMessage?.senderRoleColor)}
       <button type="button" class="veil-reply-bar" onclick={scrollToReplied} title="Orijinal mesaja git">
         <span class="veil-reply-arrow">↪</span>
-        <span class="veil-reply-author" style={repliedMessage?.senderRoleColor ? `color:${repliedMessage.senderRoleColor}` : ''}>@{replyAuthor}</span>
+        <span class="veil-reply-author" style={safeReplyColor ? `color:${safeReplyColor}` : ''}>@{replyAuthor}</span>
         <span class="veil-reply-snippet">{replyPreview}</span>
       </button>
     {/if}
@@ -1133,7 +1159,7 @@
                   rel="noreferrer noopener"
                   onclick={(e) => {
                     e.preventDefault();
-                    if (botEmbed.authorUrl) void openExternalUrl(botEmbed.authorUrl);
+                    if (botEmbed.authorUrl) void linkGuardStore.request(botEmbed.authorUrl);
                   }}
                 >{botEmbed.authorName}</a>
               {:else}

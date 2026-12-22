@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore, type Channel } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaSpeakingStore, isRemoteSpeaking } from '$lib/stores/mediaLiveState';
+  import { getCachedMembers, setCachedMembers, memberCacheVersion } from '$lib/stores/memberListCache';
   import { friendsStore } from '$lib/stores/friends';
   import { toastStore, mutedChannelsStore, toggleChannelMute, notificationStore } from '$lib/stores/notifications';
   import { settingsPrefs } from '$lib/stores/settingsPrefs';
@@ -24,6 +26,13 @@
   import { isDevMode } from '$lib/utils/devMode';
   import { computeBannerCollapsed } from './bannerCollapse';
   import ActivityBadges from '../ui/ActivityBadges.svelte';
+  import {
+    VOICE_PRESENCE_HEARTBEAT_MS,
+    VOICE_PRESENCE_TTL_MS,
+    VOICE_ROOM_RECONCILE_GRACE_MS,
+    pruneStaleVoicePresence,
+    reconcileVoicePresenceWithRoom,
+  } from '$lib/utils/voicePresence';
 
   /** Mobile overlay state — controlled by AppLayout */
   let { open = false }: { open?: boolean } = $props();
@@ -87,49 +96,65 @@
     }
   }
 
-  $effect(() => {
-    void memberRefreshTick;
-    const spaceId = currentSpace?.id;
-    if (!spaceId) return;
-    let cancelled = false;
-    void memberApi.list(spaceId).then((rows) => {
-      if (cancelled) return;
-      const map: Record<string, string | null> = {};
-      const byName: Record<string, string | null> = {};
-      const grads: Record<string, string | null> = {};
-      const gradsByName: Record<string, string | null> = {};
-      const badges: Record<string, CachedBadgeInfo> = {};
-      const badgesByName: Record<string, CachedBadgeInfo> = {};
-      for (const m of rows) {
-        const badgeInfo: CachedBadgeInfo = {
-          game: m.totalGameSeconds ?? 0,
-          music: m.totalMusicSeconds ?? 0,
-          gamesCnt: m.uniqueGamesCount ?? 0,
-          artistsCnt: m.uniqueArtistsCount ?? 0,
-          show: m.showActivityBadges ?? true,
-          isBot: Boolean(m.isBot),
-        };
-        map[m.userId] = m.avatarHash ?? null;
-        grads[m.userId] = m.profileGradient ?? null;
-        badges[m.userId] = badgeInfo;
-        if (m.username) {
-          byName[m.username.toLowerCase()] = m.avatarHash ?? null;
-          gradsByName[m.username.toLowerCase()] = m.profileGradient ?? null;
-          badgesByName[m.username.toLowerCase()] = badgeInfo;
-        }
-        if (m.displayName) {
-          byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
-          gradsByName[m.displayName.toLowerCase()] = m.profileGradient ?? null;
-          badgesByName[m.displayName.toLowerCase()] = badgeInfo;
-        }
+  function applyMemberRows(rows: Awaited<ReturnType<typeof memberApi.list>>) {
+    const map: Record<string, string | null> = {};
+    const byName: Record<string, string | null> = {};
+    const grads: Record<string, string | null> = {};
+    const gradsByName: Record<string, string | null> = {};
+    const badges: Record<string, CachedBadgeInfo> = {};
+    const badgesByName: Record<string, CachedBadgeInfo> = {};
+    for (const m of rows) {
+      const badgeInfo: CachedBadgeInfo = {
+        game: m.totalGameSeconds ?? 0,
+        music: m.totalMusicSeconds ?? 0,
+        gamesCnt: m.uniqueGamesCount ?? 0,
+        artistsCnt: m.uniqueArtistsCount ?? 0,
+        show: m.showActivityBadges ?? true,
+        isBot: Boolean(m.isBot),
+      };
+      map[m.userId] = m.avatarHash ?? null;
+      grads[m.userId] = m.profileGradient ?? null;
+      badges[m.userId] = badgeInfo;
+      if (m.username) {
+        byName[m.username.toLowerCase()] = m.avatarHash ?? null;
+        gradsByName[m.username.toLowerCase()] = m.profileGradient ?? null;
+        badgesByName[m.username.toLowerCase()] = badgeInfo;
       }
-      memberAvatars = map;
-      memberAvatarsByName = byName;
-      memberGradients = grads;
-      memberGradientsByName = gradsByName;
-      memberBadges = badges;
-      memberBadgesByName = badgesByName;
-    }).catch(() => {});
+      if (m.displayName) {
+        byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+        gradsByName[m.displayName.toLowerCase()] = m.profileGradient ?? null;
+        badgesByName[m.displayName.toLowerCase()] = badgeInfo;
+      }
+    }
+    memberAvatars = map;
+    memberAvatarsByName = byName;
+    memberGradients = grads;
+    memberGradientsByName = gradsByName;
+    memberBadges = badges;
+    memberBadgesByName = badgesByName;
+  }
+
+  $effect(() => {
+    void $memberCacheVersion;
+    const refreshTick = memberRefreshTick;
+    const spaceId = ui.activeSpaceId;
+    if (!spaceId) return;
+    const cached = getCachedMembers(spaceId);
+    if (cached && refreshTick === 0) {
+      applyMemberRows(cached);
+      return;
+    }
+    if (cached) {
+      applyMemberRows(cached);
+    }
+    let cancelled = false;
+    untrack(() => {
+      void memberApi.list(spaceId).then((rows) => {
+        if (cancelled) return;
+        setCachedMembers(spaceId, rows);
+        applyMemberRows(rows);
+      }).catch(() => {});
+    });
     return () => { cancelled = true; };
   });
 
@@ -150,15 +175,21 @@
     };
   });
 
+  const checkedBannerSpaceIds = new Set<string>();
+
   $effect(() => {
-    const space = currentSpace;
-    if (!space || space.bannerHash) return;
+    const spaceId = ui.activeSpaceId;
+    const bannerHash = currentSpace?.bannerHash ?? null;
+    if (!spaceId || bannerHash || checkedBannerSpaceIds.has(spaceId)) return;
+    checkedBannerSpaceIds.add(spaceId);
     let cancelled = false;
-    void spaceApi.banner(space.id).then((hash: string | null) => {
-      if (cancelled || !hash) return;
-      console.info('[ChannelList] banner hash hydrated for', space.id, hash);
-      spaceStore.setSpaceBanner(space.id, hash);
-    }).catch((error: unknown) => console.warn('[ChannelList] banner lookup failed', space.id, error));
+    untrack(() => {
+      void spaceApi.banner(spaceId).then((hash: string | null) => {
+        if (cancelled || !hash) return;
+        console.info('[ChannelList] banner hash hydrated for', spaceId, hash);
+        spaceStore.setSpaceBanner(spaceId, hash);
+      }).catch((error: unknown) => console.warn('[ChannelList] banner lookup failed', spaceId, error));
+    });
     return () => { cancelled = true; };
   });
   const channels = $derived(
@@ -431,11 +462,8 @@
   let remoteVoiceUsers = $state<Record<string, VoiceUserEntry[]>>({});
 
   // Presence is ephemeral: a client that crashes or loses the network never sends
-  // `leave`. Every in-call client re-announces its state on this heartbeat, and
-  // entries older than the TTL are pruned as ghosts.
-  const VOICE_PRESENCE_HEARTBEAT_MS = 15_000;
-  const VOICE_PRESENCE_TTL_MS = 60_000;
-  let presenceHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  // `leave`. Active voice clients re-announce every 20 s, entries older than
+  // 65 s are pruned as ghosts, and active LiveKit rooms reconcile ghosts immediately.
   let presencePruneTimer: ReturnType<typeof setInterval> | null = null;
 
   /**
@@ -445,6 +473,9 @@
    * space switch asks "who is in voice?" without a dedicated Rust command.
    */
   function broadcastVoiceState(channelId: string) {
+    // Exclude ephemeral VAD `is_speaking` from 20 s heartbeats / query replies
+    // so non-connected viewers never see a speaking ring stuck on for 20 s and
+    // callers inside `$effect` never subscribe to `$mediaSpeakingStore`.
     void invoke('broadcast_voice_state', {
       input: {
         channel_id: channelId,
@@ -452,7 +483,7 @@
         is_deafened: media.isDeafened,
         is_camera_on: media.isCameraOn,
         is_screen_sharing: media.isScreenSharing,
-        is_speaking: media.isSpeaking,
+        is_speaking: false,
       },
     }).catch(() => {});
   }
@@ -468,15 +499,26 @@
   }
 
   function pruneStaleVoiceUsers() {
-    const cutoff = Date.now() - VOICE_PRESENCE_TTL_MS;
-    let changed = false;
-    const next: Record<string, VoiceUserEntry[]> = {};
-    for (const [cid, list] of Object.entries(remoteVoiceUsers)) {
-      const fresh = list.filter((u) => u.lastSeen >= cutoff);
-      if (fresh.length !== list.length) changed = true;
-      if (fresh.length > 0) next[cid] = fresh;
+    const pruned = pruneStaleVoicePresence(remoteVoiceUsers, Date.now(), VOICE_PRESENCE_TTL_MS);
+    if (pruned) remoteVoiceUsers = pruned;
+  }
+
+  function reconcileActiveVoiceRoom() {
+    if (
+      !media.isInCall ||
+      media.callMode !== 'voice_channel' ||
+      media.connectionState !== 'connected' ||
+      !media.channelId
+    ) {
+      return;
     }
-    if (changed) remoteVoiceUsers = next;
+    const liveIds = new Set<string>();
+    for (const p of media.participants) {
+      if (p.id) liveIds.add(p.id);
+      if (p.userId) liveIds.add(p.userId);
+    }
+    const reconciled = reconcileVoicePresenceWithRoom(remoteVoiceUsers, media.channelId, liveIds);
+    if (reconciled) remoteVoiceUsers = reconciled;
   }
 
   onMount(() => {
@@ -548,28 +590,66 @@
       }
     });
 
-    presencePruneTimer = setInterval(() => {
-      if (!destroyed) pruneStaleVoiceUsers();
-    }, VOICE_PRESENCE_HEARTBEAT_MS);
-    presenceHeartbeatTimer = setInterval(() => {
-      if (destroyed) return;
-      // Keep our own entry fresh for peers while connected to a server/group voice channel.
-      if (media.isInCall && media.callMode === 'voice_channel' && media.channelId) {
-        broadcastVoiceState(media.channelId);
+    const onVisibilityChange = () => {
+      if (!destroyed && document.visibilityState === 'visible') {
+        pruneStaleVoiceUsers();
       }
-    }, VOICE_PRESENCE_HEARTBEAT_MS);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    presencePruneTimer = setInterval(() => {
+      if (!destroyed) {
+        pruneStaleVoiceUsers();
+        reconcileActiveVoiceRoom();
+      }
+    }, 15_000);
 
     return () => {
       destroyed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (presencePruneTimer) clearInterval(presencePruneTimer);
-      if (presenceHeartbeatTimer) clearInterval(presenceHeartbeatTimer);
       presencePruneTimer = null;
-      presenceHeartbeatTimer = null;
       clearJoiningSpinner();
       cleanupPointer();
       cleanupMemberDragListeners();
       unlisten.then((fn) => fn()).catch(() => {});
     };
+  });
+
+  // Dedicated 20 s heartbeat timer that ONLY exists while connected to a server
+  // voice channel, fires once immediately on connect, and is guaranteed cleared
+  // on disconnect/unmount.
+  $effect(() => {
+    const active =
+      media.isInCall &&
+      media.callMode === 'voice_channel' &&
+      media.connectionState === 'connected';
+    const cid = media.channelId;
+    if (!active || !cid) return;
+    untrack(() => broadcastVoiceState(cid));
+    const timer = setInterval(() => {
+      broadcastVoiceState(cid);
+    }, VOICE_PRESENCE_HEARTBEAT_MS);
+    return () => clearInterval(timer);
+  });
+
+  // Reconcile cached `remoteVoiceUsers` for our active voice channel against the
+  // authoritative LiveKit participant list (with a post-grace follow-up sweep so
+  // ghosts caught inside the 3.5 s grace window are still evicted cleanly).
+  $effect(() => {
+    const connected =
+      media.isInCall &&
+      media.callMode === 'voice_channel' &&
+      media.connectionState === 'connected';
+    const cid = media.channelId;
+    const participants = media.participants;
+    if (!connected || !cid) return;
+    void participants;
+    untrack(() => reconcileActiveVoiceRoom());
+    const graceSweep = setTimeout(() => {
+      reconcileActiveVoiceRoom();
+    }, VOICE_ROOM_RECONCILE_GRACE_MS + 150);
+    return () => clearTimeout(graceSweep);
   });
 
   // Query voice presence when the active space changes (and again once its voice
@@ -585,7 +665,7 @@
     const key = `${spaceId}:${voiceIds.join(',')}`;
     if (key === presenceRequestKey) return;
     presenceRequestKey = key;
-    requestVoicePresence();
+    untrack(() => requestVoicePresence());
   });
 
   // Also query when we subscribe to a server voice channel, so we learn about peers
@@ -600,7 +680,7 @@
     }
     if (channelId === presenceChannelId) return;
     presenceChannelId = channelId;
-    requestVoicePresence();
+    untrack(() => requestVoicePresence());
   });
 
   // Broadcast local voice state to space members when active in a server/group voice channel
@@ -1768,9 +1848,9 @@
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, p, ch.id)}
                       onclick={(e) => openVoiceProfile(p, e)}
                     >
-                      <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={p.isSpeaking} />
+                      <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={!p.isMuted && isRemoteSpeaking($mediaSpeakingStore, p.id, p.userId, p.name)} />
                       <span class="veil-voice-name-wrap">
-                        <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
+                        <span class="veil-voice-member-name" class:speaking={!p.isMuted && isRemoteSpeaking($mediaSpeakingStore, p.id, p.userId, p.name)}>{p.name}</span>
                         <ActivityBadges
                           totalGameSeconds={pBadges.game}
                           totalMusicSeconds={pBadges.music}
@@ -1820,10 +1900,10 @@
                       name={auth.identity?.displayName || auth.identity?.username || 'Sen'}
                       hash={auth.identity?.avatarHash}
                       size="sm"
-                      speaking={media.isSpeaking}
+                      speaking={!media.isMuted && $mediaSpeakingStore.local}
                     />
                     <span class="veil-voice-name-wrap">
-                      <span class="veil-voice-member-name" class:speaking={media.isSpeaking}>
+                      <span class="veil-voice-member-name" class:speaking={!media.isMuted && $mediaSpeakingStore.local}>
                         {auth.identity?.displayName || auth.identity?.username || 'Sen'}
                       </span>
                       <ActivityBadges

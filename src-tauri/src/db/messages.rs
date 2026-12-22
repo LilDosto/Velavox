@@ -143,6 +143,10 @@ impl Database {
     /// merges (`None` = brand new remote row).
     pub fn upsert_remote_message(&self, msg: &Message) -> VeilResult<RemoteMergeOutcome> {
         let existing = self.get_message(&msg.id)?;
+        let ciphertext_changed = existing
+            .as_ref()
+            .map(|prev| !msg.ciphertext.is_empty() && prev.ciphertext != msg.ciphertext)
+            .unwrap_or(false);
         let local_status = existing.as_ref().map(|m| m.status.clone());
         let changed = match &existing {
             None => true,
@@ -244,6 +248,12 @@ impl Database {
                 stored_content,
             ],
         )?;
+        if ciphertext_changed || msg.deleted_at.is_some() {
+            let _ = self.execute(
+                "DELETE FROM mls_decrypted_cache WHERE message_id = ?1",
+                params![msg.id.to_string()],
+            );
+        }
         Ok(RemoteMergeOutcome { changed: true, local_status })
     }
 
@@ -546,9 +556,10 @@ impl Database {
 
     // ── DM sessions (ratchet state — encrypted at rest) ──────────────────────
 
-    /// Bump whenever the meaning of a persisted `RatchetState` changes. A row
-    /// with a different version is rebuilt from the device keys on load.
-    pub const DM_SESSION_VERSION: i64 = 2;
+    /// Bump whenever the meaning of a persisted `RatchetState` changes.
+    /// v2 rows remain readable for backward compatibility while new sessions
+    /// use v3 (directional initial chains + AAD binding).
+    pub const DM_SESSION_VERSION: i64 = 3;
 
     /// Persist a DM ratchet state, encrypted with the DB key.
     ///
@@ -764,21 +775,6 @@ fn open_ratchet(key: &[u8; 32], stored: &str) -> VeilResult<String> {
 // ── Pending DM messages (peer key missing) ───────────────────────────────
 
 impl Database {
-    #[allow(dead_code)]
-    pub fn insert_pending_dm(
-        &self,
-        id: &Uuid,
-        channel_id: &Uuid,
-        peer_id: &Uuid,
-        content: &str,
-        message_type: &str,
-        reply_to_id: Option<&Uuid>,
-        attachments: &[AttachmentRef],
-        disappears_at: Option<i64>,
-    ) -> VeilResult<()> {
-        self.insert_pending_dm_encrypted(id, channel_id, peer_id, content, message_type, reply_to_id, attachments, disappears_at, None)
-    }
-
     pub fn insert_pending_dm_encrypted(
         &self,
         id: &Uuid,
@@ -791,16 +787,19 @@ impl Database {
         disappears_at: Option<i64>,
         db_key: Option<&[u8; 32]>,
     ) -> VeilResult<()> {
+        let k = db_key.ok_or(VeilError::Unauthenticated)?;
         let attachments_json = serde_json::to_string(attachments)
             .map_err(|_| VeilError::SerializationError)?;
-        let (store_content, cipher, nonce, store_attachments, att_cipher, att_nonce) =
-            if let Some(k) = db_key {
-                let (ct, n) = cipher::encrypt(k, content.as_bytes())?;
-                let (act, an) = cipher::encrypt(k, attachments_json.as_bytes())?;
-                (String::new(), Some(ct), Some(n), "[]".to_string(), Some(act), Some(an))
-            } else {
-                (content.to_string(), None, None, attachments_json, None, None)
-            };
+        let (ct, n) = cipher::encrypt(k, content.as_bytes())?;
+        let (act, an) = cipher::encrypt(k, attachments_json.as_bytes())?;
+        let (store_content, cipher, nonce, store_attachments, att_cipher, att_nonce) = (
+            String::new(),
+            Some(ct),
+            Some(n),
+            "[]".to_string(),
+            Some(act),
+            Some(an),
+        );
         self.execute(
             r#"INSERT INTO pending_dm_messages
                (id, channel_id, peer_id, content, content_cipher, content_nonce, message_type, reply_to_id,
@@ -1013,6 +1012,9 @@ mod tests {
         let db = Database {
             conn: Mutex::new(Connection::open_in_memory().unwrap()),
             link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+            mls_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            activity_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            roles_normalized: std::sync::atomic::AtomicBool::new(false),
         };
         db.run_migrations().unwrap();
         db
@@ -1470,5 +1472,31 @@ mod tests {
         for id in expected_ids {
             assert!(combined.contains(&id), "missing message {id}");
         }
+    }
+
+    #[test]
+    fn insert_pending_dm_encrypted_fails_closed_without_db_key() {
+        let db = test_db();
+        let id = Uuid::new_v4();
+        let channel = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        seed_channel(&db, &channel);
+
+        let err = db.insert_pending_dm_encrypted(
+            &id, &channel, &peer, "top secret", "text", None, &[], None, None,
+        );
+        assert!(
+            matches!(err, Err(VeilError::Unauthenticated)),
+            "insert_pending_dm_encrypted must fail closed without db_key instead of writing plaintext"
+        );
+
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pending_dm_messages WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

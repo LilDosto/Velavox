@@ -105,6 +105,7 @@
   let lastLocalControlAt = 0;
   let applyingRemote = false;
   let activeOpenToken = 0;
+  let watchDestroyed = false;
   let lastHandledPacketRef: WatchTogetherPacket | null = null;
   const hasActiveMedia = $derived(Boolean(streamUrl || (playerModeYoutube && youtubeId)));
 
@@ -260,6 +261,7 @@
         ...(maxHeight ? { maxHeight } : {}),
       });
       if (
+        watchDestroyed ||
         openToken !== activeOpenToken ||
         (announce && (!get(watchTogetherStore).isOpen || get(watchTogetherStore).sessionId !== sessionId))
       ) {
@@ -288,9 +290,10 @@
         });
       }
     } catch (err) {
+      if (watchDestroyed || openToken !== activeOpenToken) return;
       error = humanizeError(err, 'Video açılamadı, bağlantıyı kontrol edip tekrar dene.');
     } finally {
-      if (openToken === activeOpenToken) {
+      if (!watchDestroyed && openToken === activeOpenToken) {
         loading = false;
       }
     }
@@ -323,11 +326,14 @@
       el.muted = deafened;
     }
     if (streamUrl.includes('.m3u8')) {
+      const setupToken = activeOpenToken;
+      const targetStreamUrl = streamUrl;
       void import('hls.js').then(({ default: Hls }) => {
-        if (!Hls.isSupported() || !videoEl) return;
+        if (watchDestroyed || setupToken !== activeOpenToken || !Hls.isSupported() || !videoEl || streamUrl !== targetStreamUrl) return;
         hls?.destroy();
         const instance = new Hls({ lowLatencyMode: true });
         instance.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (watchDestroyed || setupToken !== activeOpenToken || hls !== instance) return;
           const seen = new Set<number>();
           const levels = (instance.levels ?? [])
             .map((lvl, idx) => ({ index: idx, height: Number(lvl?.height ?? 0) }))
@@ -601,6 +607,7 @@
   onMount(() => {
     const onWindowMessage = (event: MessageEvent) => {
       if (event.origin !== 'https://ttmadethat.shop') return;
+      if (ytFrame?.contentWindow && event.source !== ytFrame.contentWindow) return;
       const data = event.data;
       if (!data || data.source !== 'ld-watch') return;
       if (data.type === 'error') {
@@ -645,15 +652,7 @@
     window.addEventListener('keydown', onWindowKeyDown);
     document.addEventListener('mousedown', onDocPointerDown, true);
     const initialWt = get(watchTogetherStore);
-    if (initialWt.isOpen && initialWt.url && isAllowedWatchUrl(initialWt.url)) {
-      const targetSid = initialWt.sessionId;
-      void openUrl(initialWt.url, false, targetSid).then(() => {
-        const latest = get(watchTogetherStore);
-        if (latest.isOpen && latest.sessionId === targetSid) {
-          applyStateFromStore();
-        }
-      });
-    } else if (inCall && !hasActiveMedia) {
+    if (!initialWt.isOpen && inCall && !hasActiveMedia) {
       watchTogetherStore.requestState();
     }
     return () => {
@@ -667,6 +666,8 @@
     };
   });
   onDestroy(() => {
+    watchDestroyed = true;
+    activeOpenToken++;
     clearInterval(heartbeat);
     if (actionNoticeTimer) clearTimeout(actionNoticeTimer);
     if (remoteResetTimer) clearTimeout(remoteResetTimer);

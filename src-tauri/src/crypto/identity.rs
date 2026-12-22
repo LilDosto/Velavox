@@ -108,7 +108,8 @@ impl DeviceIdentity {
         })
     }
 
-    /// Perform X25519 DH with peer's public key — result is used for key derivation
+    /// Perform X25519 DH with peer's public key — result is used for key derivation.
+    /// Rejects low-order / all-zero shared secrets per RFC 7748 §6.1.
     pub fn dh_agree(&self, peer_public_key_hex: &str) -> VeilResult<[u8; 32]> {
         let peer_bytes = hex::decode(peer_public_key_hex).map_err(|_| VeilError::CryptoError)?;
         if peer_bytes.len() != 32 {
@@ -119,7 +120,11 @@ impl DeviceIdentity {
         let peer_public = X25519PublicKey::from(arr);
         let dh_secret = StaticSecret::from(self.dh_private);
         let shared = dh_secret.diffie_hellman(&peer_public);
-        Ok(*shared.as_bytes())
+        let bytes = *shared.as_bytes();
+        if bytes.iter().all(|&b| b == 0) {
+            return Err(VeilError::CryptoError);
+        }
+        Ok(bytes)
     }
 
     /// Sign a message — returns hex-encoded signature

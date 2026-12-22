@@ -8,8 +8,12 @@
   import Avatar from '../ui/Avatar.svelte';
   import BannerImage from '../ui/BannerImage.svelte';
   import Toggle from '../ui/Toggle.svelte';
-  import GifPicker from '../chat/GifPicker.svelte';
   import { giphyUrlForQuality, type GiphyGif } from '$lib/utils/giphy';
+
+  let devGifPickerPromise: Promise<typeof import('../chat/GifPicker.svelte')> | null = null;
+  function loadGifPicker() {
+    return (devGifPickerPromise ??= import('../chat/GifPicker.svelte'));
+  }
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -729,11 +733,13 @@
           </div>
 
           {#if profileGifTarget}
-            <GifPicker
-              quality={profileGifTarget}
-              onSelect={onProfileGifSelected}
-              onClose={() => (profileGifTarget = null)}
-            />
+            {#await loadGifPicker() then { default: GifPicker }}
+              <GifPicker
+                quality={profileGifTarget}
+                onSelect={onProfileGifSelected}
+                onClose={() => (profileGifTarget = null)}
+              />
+            {/await}
           {/if}
 
           <label class="ds-label" for="ds-profile-name">Görünen Ad</label>
@@ -944,12 +950,14 @@
           <span>Dosya Seç</span>
           <input id="ds-bot-avatar" type="file" accept="image/*" onchange={onAvatarFile} />
         </label>
-        <button type="button" class="btn btn-secondary btn-sm" onclick={() => (gifOpen = !gifOpen)}>
+        <button type="button" class="btn btn-secondary btn-sm" data-gif-toggle onclick={() => (gifOpen = !gifOpen)}>
           <Icon name="film" size={13} />
           <span>GIF Seç</span>
         </button>
         {#if gifOpen}
-          <GifPicker quality="avatar" onSelect={onGifSelected} onClose={() => (gifOpen = false)} />
+          {#await loadGifPicker() then { default: GifPicker }}
+            <GifPicker quality="avatar" onSelect={onGifSelected} onClose={() => (gifOpen = false)} />
+          {/await}
         {/if}
       </div>
       <p class="ds-hint">

@@ -130,8 +130,14 @@ function renderToken(token: Token): string {
     case 'image': {
       const href = sanitizeUrl(token.href ?? '');
       if (!href) return escapeHtml(token.alt ?? '');
-      const alt = escapeHtml(token.alt ?? 'gif');
-      return `<img class="veil-chat-image" src="${escapeHtml(href)}" alt="${alt}" loading="lazy" referrerpolicy="no-referrer">`;
+      const alt = escapeHtml(token.alt ?? 'görsel');
+      // Security (P0-9): only auto-render inline <img> for trusted GIF/media
+      // domains (Tenor, Giphy, user-trusted hosts). Arbitrary remote image URLs
+      // render as LinkGuard-protected links to prevent passive viewer IP leaks.
+      if (trustedDomainsStore.isTrusted(href)) {
+        return `<img class="veil-chat-image" src="${escapeHtml(href)}" alt="${alt}" loading="lazy" referrerpolicy="no-referrer">`;
+      }
+      return `<a href="${escapeHtml(href)}" class="veil-markdown-link external" data-external-url="${escapeHtml(href)}" target="_blank" rel="noreferrer noopener">[Görsel: ${alt}]</a>`;
     }
     case 'spoiler':
       return `<span class="veil-spoiler" tabindex="0" data-spoiler>${text}</span>`;

@@ -210,23 +210,26 @@ export interface VoiceState {
   participants: ParticipantInfo[];
 }
 
-export function shouldApplyServerVoiceModeration(
-  voiceState: Pick<VoiceState, 'isInCall' | 'callMode' | 'channelId'>,
-  channelsBySpace: Record<string, Array<{ id: string }>>,
-  spaceId: string | null | undefined,
-): boolean {
-  const sid = typeof spaceId === 'string' ? spaceId.trim() : '';
-  if (!voiceState.isInCall || voiceState.callMode !== 'voice_channel' || !voiceState.channelId || !sid) {
-    return false;
-  }
-  const spaceChannels = channelsBySpace[sid] ?? [];
-  return spaceChannels.some((c) => c.id === voiceState.channelId);
-}
+import { shouldApplyServerVoiceModeration } from '$lib/utils/voiceModeration';
+export { shouldApplyServerVoiceModeration };
+
+import { registerSessionCleanup } from './sessionCleanup';
+import {
+  mediaSpeakingStore,
+  registerMediaStoreBridge,
+  resetMediaLiveState,
+  setLocalSpeaking,
+  syncMediaLiveFlags,
+  setMediaLatencyHint,
+  setRemoteSpeakerIds,
+  updateMediaStats,
+} from './mediaLiveState';
 
 /** Meta passed to room-data subscribers alongside the parsed JSON payload. */
 export interface RoomDataMeta {
   topic: string | null;
   participantSid: string | null;
+  senderIdentity: string | null;
 }
 
 /** Handler registered through `mediaStore.onRoomData`. */
@@ -404,7 +407,7 @@ function createMediaStore() {
   const initialCameraTier = initialTierForPreset(initialCameraQuality);
   const initialViewerDataSaver = loadViewerDataSaverPref();
 
-  const { subscribe, update, set } = writable<VoiceState>({
+  const rawStore = writable<VoiceState>({
     isInCall: false,
     channelId: null,
     roomName: null,
@@ -434,6 +437,18 @@ function createMediaStore() {
     activeNoiseSuppression: 'rnnoise',
     participants: [],
   });
+  const subscribe = rawStore.subscribe;
+  const set = (value: VoiceState) => {
+    rawStore.set(value);
+    syncMediaLiveFlags(value);
+  };
+  const update = (fn: (state: VoiceState) => VoiceState) => {
+    rawStore.update((prev) => {
+      const next = fn(prev);
+      syncMediaLiveFlags(next);
+      return next;
+    });
+  };
 
   let room: Room | null = null;
   let activeKeyProvider: MlsE2eeKeyProvider | null = null;
@@ -475,6 +490,7 @@ function createMediaStore() {
    * ghost room or clobbering the newest session.
    */
   let joinSeq = 0;
+  let latestVoiceIntent: 'join' | 'leave' = 'leave';
   let pendingLeaveCleanup: Promise<void> | null = null;
   /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
   let mutedByUser = false;
@@ -575,6 +591,7 @@ function createMediaStore() {
     const meta: RoomDataMeta = {
       topic: typeof topic === 'string' && topic ? topic : null,
       participantSid: participant?.sid ?? null,
+      senderIdentity: participant?.identity ?? null,
     };
     for (const handler of Array.from(roomDataHandlers)) {
       try {
@@ -1051,9 +1068,7 @@ function createMediaStore() {
 
       // Safety reset: a dead/ended/muted track must never leave the ring lit.
       const onTrackGone = () => {
-        if (get({ subscribe }).isSpeaking) {
-          update((s) => ({ ...s, isSpeaking: false }));
-        }
+        setLocalSpeaking(false);
       };
       mediaStreamTrack.addEventListener('ended', onTrackGone);
       mediaStreamTrack.addEventListener('mute', onTrackGone);
@@ -1108,9 +1123,10 @@ function createMediaStore() {
       localVadTimer = setInterval(() => {
         if (!room || !localAnalyser) return;
         const current = get({ subscribe });
+        const speakingNow = get(mediaSpeakingStore).local;
         if (current.isMuted || current.isDeafened) {
           holdUntil = 0;
-          if (current.isSpeaking) update((s) => ({ ...s, isSpeaking: false }));
+          if (speakingNow) setLocalSpeaking(false);
           return;
         }
         if (localAudioCtx?.state === 'suspended') {
@@ -1121,9 +1137,9 @@ function createMediaStore() {
         const now = Date.now();
         if (level === null) {
           // No usable frames: bail out instead of holding a stale state.
-          if (now - lastFrameAt > 400 && current.isSpeaking) {
+          if (now - lastFrameAt > 400 && speakingNow) {
             holdUntil = 0;
-            update((s) => ({ ...s, isSpeaking: false }));
+            setLocalSpeaking(false);
           }
           return;
         }
@@ -1131,20 +1147,20 @@ function createMediaStore() {
 
         if (level >= ATTACK_DB) {
           holdUntil = now + HOLD_MS;
-          if (!current.isSpeaking) update((s) => ({ ...s, isSpeaking: true }));
+          if (!speakingNow) setLocalSpeaking(true);
           return;
         }
 
         if (level < RELEASE_DB) {
-          if (holdUntil !== 0 && now >= holdUntil && current.isSpeaking) {
+          if (holdUntil !== 0 && now >= holdUntil && speakingNow) {
             holdUntil = 0;
-            update((s) => ({ ...s, isSpeaking: false }));
+            setLocalSpeaking(false);
           }
           return;
         }
 
         // Between release and attack: keep the current state (hysteresis band).
-        if (current.isSpeaking) holdUntil = now + HOLD_MS;
+        if (speakingNow) holdUntil = now + HOLD_MS;
       }, TICK_MS);
     } catch {
       // Local VAD is best-effort
@@ -1170,9 +1186,7 @@ function createMediaStore() {
       void localAudioCtx.close().catch(() => {});
       localAudioCtx = null;
     }
-    if (get({ subscribe }).isSpeaking) {
-      update((s) => ({ ...s, isSpeaking: false }));
-    }
+    setLocalSpeaking(false);
   }
 
   /**
@@ -1186,24 +1200,28 @@ function createMediaStore() {
     speakingWatchdog = setInterval(() => {
       const now = Date.now();
       const state = get({ subscribe });
-      let changed = false;
-      const participants = state.participants.map((p) => {
-        if (!p.isSpeaking) return p;
-        const seen = speakingSeenAt.get(p.id);
-        if (seen !== undefined && now - seen < SPEAKING_TTL_MS) return p;
-        changed = true;
-        return { ...p, isSpeaking: false };
-      });
-      if (changed) update(s => ({ ...s, participants }));
+      const speakingState = get(mediaSpeakingStore);
+      if (speakingState.remoteIds.size > 0) {
+        const nextRemote = new Set<string>();
+        for (const id of speakingState.remoteIds) {
+          const seen = speakingSeenAt.get(id);
+          if (seen !== undefined && now - seen < SPEAKING_TTL_MS) {
+            nextRemote.add(id);
+          }
+        }
+        if (nextRemote.size !== speakingState.remoteIds.size) {
+          setRemoteSpeakerIds(nextRemote);
+        }
+      }
       if (
         !localVadTimer &&
-        state.isSpeaking &&
+        speakingState.local &&
         !state.isMuted &&
         localSpeakingSeenAt > 0 &&
         now - localSpeakingSeenAt > SPEAKING_TTL_MS
       ) {
         localSpeakingSeenAt = 0;
-        update(s => ({ ...s, isSpeaking: false }));
+        setLocalSpeaking(false);
       }
     }, 400);
   }
@@ -1340,18 +1358,27 @@ function createMediaStore() {
   async function enableCamera(preferredDeviceId?: string | null): Promise<LocalTrackPublication> {
     const activeRoom = room;
     if (!activeRoom) throw new Error('Ses odasına bağlı değilsiniz.');
+    const startGen = joinSeq;
     const lp = activeRoom.localParticipant;
+    const isStaleCameraAttempt = () => room !== activeRoom || joinSeq !== startGen;
 
     let deviceId: string | null = preferredDeviceId ?? null;
     if (preferredDeviceId === undefined) {
       try {
         deviceId = (await settingsApi.get()).videoDeviceId ?? null;
       } catch { /* fall back to the default camera */ }
+      if (isStaleCameraAttempt()) {
+        throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+      }
     }
 
     const dropCameraPublication = async () => {
       const pub = lp.getTrackPublication(Track.Source.Camera);
-      if (pub?.track) await lp.unpublishTrack(pub.track).catch(() => {});
+      if (pub?.track) {
+        try { pub.track.stop(); } catch { /* best effort */ }
+        try { pub.track.mediaStreamTrack?.stop(); } catch { /* best effort */ }
+        await lp.unpublishTrack(pub.track).catch(() => {});
+      }
     };
 
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
@@ -1365,6 +1392,10 @@ function createMediaStore() {
       try {
         pub = await lp.setCameraEnabled(true, capOpts, buildCameraPublishOptions(tier, 'h264', lowCap));
       } catch (h264Err) {
+        if (isStaleCameraAttempt()) {
+          await dropCameraPublication();
+          throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+        }
         // Only fall back to VP8 if H.264 publish rejected on an active device;
         // missing/busy hardware errors should trigger the device fallback outside.
         const errName = (h264Err as { name?: string } | null)?.name;
@@ -1375,6 +1406,14 @@ function createMediaStore() {
         pub = await lp.setCameraEnabled(true, capOpts, buildCameraPublishOptions(tier, 'vp8', lowCap));
       }
       pub = pub ?? lp.getTrackPublication(Track.Source.Camera);
+      if (isStaleCameraAttempt()) {
+        if (pub?.track) {
+          try { pub.track.stop(); } catch { /* best effort */ }
+          try { pub.track.mediaStreamTrack?.stop(); } catch { /* best effort */ }
+          await lp.unpublishTrack(pub.track).catch(() => {});
+        }
+        throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+      }
       const msTrack = pub?.track?.mediaStreamTrack;
       if (!pub?.track || msTrack?.readyState !== 'live') {
         throw new Error('Kamera yayını oluştu ama canlı video track yok');
@@ -1464,11 +1503,9 @@ function createMediaStore() {
           updatedAt: now,
         };
 
-        update(s => ({
-          ...s,
-          ...(verifiedRttMs !== null ? { latencyMs: verifiedRttMs } : {}),
-          webrtcStats,
-        }));
+        // Route 2 s WebRTC stats updates exclusively to `mediaStatsStore` so
+        // unrelated UI trees subscribed to `mediaStore` do not re-render every 2 s.
+        updateMediaStats(verifiedRttMs, webrtcStats);
 
         const stNow = get({ subscribe });
 
@@ -2028,6 +2065,7 @@ function createMediaStore() {
         }
       }
     }
+    resetMediaLiveState();
     set({
       isInCall: false,
       channelId: null,
@@ -2140,13 +2178,16 @@ function createMediaStore() {
       let targetRoom: Room | null = null;
       let targetWorker: Worker | null = null;
       let keyProvider: MlsE2eeKeyProvider | null = null;
+      let joinedBackendVoice = false;
       /** True when the E2EE room/key could not even be created (unsupported browser). */
       let e2eeSetupFailed = false;
+      latestVoiceIntent = 'join';
 
       /**
        * Post-await guard: once a newer generation starts, dispose the half-built
        * session (new room + E2EE worker + tracks) instead of leaving a ghost
-       * room/audio behind. Only the latest generation may set `room`.
+       * room/audio behind. If the superseding action was `leaveVoice`, also send
+       * a compensating `leave_voice_channel` so backend presence never stays stuck.
        */
       const abortIfStale = async (): Promise<boolean> => {
         if (seq === joinSeq) return false;
@@ -2156,6 +2197,10 @@ function createMediaStore() {
         if (targetWorker && activeE2eeWorker === targetWorker) activeE2eeWorker = null;
         if (keyProvider && activeKeyProvider === keyProvider) activeKeyProvider = null;
         await disposeRoomSession(staleRoom, targetWorker);
+        if (joinedBackendVoice && latestVoiceIntent === 'leave' && !room) {
+          joinedBackendVoice = false;
+          await invoke('leave_voice_channel').catch(() => {});
+        }
         return true;
       };
 
@@ -2222,6 +2267,7 @@ function createMediaStore() {
           }),
           loadAudioOpts(),
         ]);
+        joinedBackendVoice = true;
         if (await abortIfStale()) return false;
         audioOpts = initialAudioOpts;
 
@@ -2490,32 +2536,49 @@ function createMediaStore() {
         const onActiveSpeakersChanged = (speakers: any[]) => {
           if (room !== r) return;
           const activeSpeakers = speakers || [];
-          const speakerSids = new Set(activeSpeakers.map((sp: any) => sp.sid || sp.identity));
           const now = Date.now();
-          // Local speaking state is owned by the local VAD (post-processing RMS),
-          // so the room-level list never latches it on. Server VAD keeps echoing
-          // the local participant when the mic picks up speaker output.
-          update(state => ({
-            ...state,
-            participants: state.participants.map(p => ({
-              ...p,
-              isSpeaking: !p.isMuted && (speakerSids.has(p.id) || speakerSids.has(p.name)),
-            })),
-          }));
+          const lp = r.localParticipant;
+          const localSid = lp?.sid ?? '';
+          const localIdentity = lp?.identity ?? '';
+          const nextRemoteIds = new Set<string>();
+          for (const sp of activeSpeakers) {
+            const sid = sp?.sid || '';
+            const ident = sp?.identity || '';
+            const name = sp?.name || '';
+            if ((localSid && sid === localSid) || (localIdentity && ident === localIdentity)) {
+              continue;
+            }
+            if (sid) {
+              nextRemoteIds.add(sid);
+              speakingSeenAt.set(sid, now);
+            }
+            if (ident) {
+              nextRemoteIds.add(ident);
+              speakingSeenAt.set(ident, now);
+            }
+            if (name) {
+              nextRemoteIds.add(name);
+              speakingSeenAt.set(name, now);
+            }
+          }
+          // Filter out muted remote participants so muted users never light up.
+          const currentParts = get({ subscribe }).participants;
+          for (const p of currentParts) {
+            if (p.isMuted) {
+              nextRemoteIds.delete(p.id);
+              if (p.userId) nextRemoteIds.delete(p.userId);
+              if (p.name) nextRemoteIds.delete(p.name);
+            }
+          }
+          setRemoteSpeakerIds(nextRemoteIds);
+
           if (!localVadTimer) {
-            const lp = r.localParticipant;
+            const speakerSids = new Set(activeSpeakers.map((sp: any) => sp.sid || sp.identity));
             const isLocalSpeaking = lp
               ? lp.isMicrophoneEnabled && (speakerSids.has(lp.sid) || speakerSids.has(lp.identity))
               : false;
             if (isLocalSpeaking) localSpeakingSeenAt = now;
-            update(state => ({
-              ...state,
-              isSpeaking: state.isMuted ? false : isLocalSpeaking,
-            }));
-          }
-          for (const sp of activeSpeakers) {
-            const key = sp.sid || sp.identity;
-            if (key) speakingSeenAt.set(key, now);
+            setLocalSpeaking(get({ subscribe }).isMuted ? false : isLocalSpeaking);
           }
         };
 
@@ -2576,10 +2639,9 @@ function createMediaStore() {
             p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
               if (room !== r) return;
               if (speaking) speakingSeenAt.set(p.sid, Date.now());
-              update(state => ({
-                ...state,
-                participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
-              }));
+              // Speaking highlights flow through `mediaSpeakingStore` via
+              // ActiveSpeakersChanged — never mutate `mediaStore.participants`
+              // here so unrelated UI trees stay idle during speech.
             });
           }
         };
@@ -2738,10 +2800,13 @@ function createMediaStore() {
               if (room !== r) return;
               if (!e2eeOk) {
                 toastStore.error('Yeniden bağlanma sonrası E2EE doğrulanamadığı için arama sonlandırıldı.');
+                const worker = activeE2eeWorker;
                 room = null;
-                await invoke('leave_voice_channel').catch(() => {});
-                await r.disconnect().catch(() => {});
+                activeE2eeWorker = null;
+                activeKeyProvider = null;
                 resetState();
+                await disposeRoomSession(r, worker);
+                await invoke('leave_voice_channel').catch(() => {});
                 return;
               }
               update(s => ({
@@ -2771,11 +2836,16 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
+            const worker = activeE2eeWorker;
             room = null;
+            activeE2eeWorker = null;
+            activeKeyProvider = null;
             clearDirectCallTimers();
             resetState();
             stopRingSfx();
             playSfx('leave');
+            void disposeRoomSession(r, worker);
+            void invoke('leave_voice_channel').catch(() => {});
           }
         });
 
@@ -2805,12 +2875,17 @@ function createMediaStore() {
           // FAIL CLOSED: no media may ever be published without SFrame E2EE.
           e2eeSetupFailed = true;
           const failMsg = 'Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.';
+          const failedRoom = targetRoom ?? r;
+          const failedWorker = targetWorker ?? activeE2eeWorker;
+          targetRoom = null;
+          targetWorker = null;
+          keyProvider = null;
+          if (room === failedRoom) room = null;
+          if (activeE2eeWorker === failedWorker) activeE2eeWorker = null;
+          activeKeyProvider = null;
+          resetState();
+          await disposeRoomSession(failedRoom, failedWorker);
           await invoke('leave_voice_channel').catch(() => {});
-          await r.disconnect().catch(() => {});
-          if (room === r) {
-            room = null;
-            resetState();
-          }
           throw new Error(failMsg);
         }
 
@@ -2821,6 +2896,7 @@ function createMediaStore() {
           playSfx(isSwitch ? 'userMoved' : 'join');
         };
 
+        setMediaLatencyHint(20);
         update(s => ({
           ...s,
           isInCall: true,
@@ -2833,7 +2909,6 @@ function createMediaStore() {
             : keyProvider || e2eeSetupFailed
               ? 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı'
               : tokenResp.e2eeScope,
-          latencyMs: s.latencyMs ?? 20,
         }));
 
         if (r.remoteParticipants) {
@@ -2958,6 +3033,10 @@ function createMediaStore() {
         if (keyProvider && activeKeyProvider === keyProvider) activeKeyProvider = null;
         resetState({ preserveLocalState: true });
         await disposeRoomSession(failedRoom, targetWorker);
+        if (joinedBackendVoice) {
+          joinedBackendVoice = false;
+          await invoke('leave_voice_channel').catch(() => {});
+        }
         throw err;
       } finally {
         if (seq === joinSeq) isJoining = false;
@@ -3141,6 +3220,7 @@ function createMediaStore() {
     async leaveVoice() {
       // Invalidate every in-flight connect/switch before tearing the room down,
       // so a slow join cannot re-attach after the user already left.
+      latestVoiceIntent = 'leave';
       joinSeq++;
       isJoining = false;
       clearDirectCallTimers();
@@ -3182,6 +3262,7 @@ function createMediaStore() {
       room = null;
       activeE2eeWorker = null;
       activeKeyProvider = null;
+      const prevMode = get({ subscribe }).callMode;
       const resolvedCallMode: CallMode = directCallOpts || forceDirect ? 'direct_call' : 'voice_channel';
       const resolvedDirectPhase: DirectCallPhase =
         resolvedCallMode === 'direct_call' ? (directCallOpts?.initialPhase ?? 'connected') : 'idle';
@@ -3200,15 +3281,21 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      // Overlap old room teardown + `leave_voice_channel` with new token/MLS setup;
-      // `joinVoice` awaits `pendingLeaveCleanup` right before `r.connect()`.
+      // Overlap old room teardown with new token/MLS setup; `joinVoice` awaits
+      // `pendingLeaveCleanup` right before `r.connect()`. When switching between
+      // two server voice channels, skip broadcasting a channel-less `leave_voice_channel`
+      // so a slow disconnect can never scrub the user out of the NEW channel
+      // (peers automatically scrub old channels on `join`/`state`).
+      const shouldBroadcastLeave = !(prevMode === 'voice_channel' && resolvedCallMode === 'voice_channel');
       const prevCleanup = pendingLeaveCleanup;
       const cleanup = (async () => {
         if (prevCleanup) await prevCleanup.catch(() => {});
         await disposeRoomSession(oldRoom, oldWorker);
-        try {
-          await invoke('leave_voice_channel');
-        } catch { /* idempotent */ }
+        if (shouldBroadcastLeave) {
+          try {
+            await invoke('leave_voice_channel');
+          } catch { /* idempotent */ }
+        }
       })();
       pendingLeaveCleanup = cleanup;
       cleanup.finally(() => {
@@ -3681,23 +3768,34 @@ function createMediaStore() {
         // camera, so callers that join with video publish explicitly.
         const previewOn = Boolean(previewStream);
         if (!previewOn) {
+          const previewStartGen = joinSeq;
           try {
             const s = await settingsApi.get().catch(() => null);
+            if (room || joinSeq !== previewStartGen) return;
             const constraints: MediaStreamConstraints = {
               video: s?.videoDeviceId ? { deviceId: { exact: s.videoDeviceId } } : { ...CAMERA_RESOLUTION },
               audio: false,
             };
+            let nextStream: MediaStream;
             try {
-              previewStream = await navigator.mediaDevices.getUserMedia(constraints);
+              nextStream = await navigator.mediaDevices.getUserMedia(constraints);
             } catch (err) {
               // Same stale-device fallback as the in-call publish path.
               if (!s?.videoDeviceId) throw err;
               console.warn('[camera] preview deviceId failed, retrying with default camera:', err);
-              previewStream = await navigator.mediaDevices.getUserMedia({
+              nextStream = await navigator.mediaDevices.getUserMedia({
                 video: { ...CAMERA_RESOLUTION },
                 audio: false,
               });
             }
+            if (room || joinSeq !== previewStartGen) {
+              nextStream.getTracks().forEach(t => t.stop());
+              return;
+            }
+            if (previewStream) {
+              previewStream.getTracks().forEach(t => t.stop());
+            }
+            previewStream = nextStream;
             update(st => ({ ...st, isCameraOn: true }));
           } catch (e) {
             update(st => ({ ...st, isCameraOn: false }));
@@ -3735,13 +3833,23 @@ function createMediaStore() {
     async startScreenShare(options?: ScreenShareOptions) {
       if (!room) return;
       const shareRoom = room;
+      const startGen = joinSeq;
       const lp = room.localParticipant;
       let createdTracks: Awaited<ReturnType<typeof lp.createScreenTracks>> = [];
+      const stopCreatedTracks = async () => {
+        for (const tr of createdTracks) {
+          try { tr.stop(); } catch { /* best effort */ }
+          try { tr.mediaStreamTrack?.stop(); } catch { /* best effort */ }
+          await lp.unpublishTrack(tr).catch(() => {});
+        }
+        createdTracks = [];
+      };
       try {
         // Stop any existing screen share first to prevent duplicate tracks
         if (lp.isScreenShareEnabled) {
           await this.stopScreenShare();
         }
+        if (room !== shareRoom || joinSeq !== startGen) return;
 
         const savedQuality = loadScreenShareQuality();
         const preset = savedQuality.resolution;
@@ -3795,6 +3903,10 @@ function createMediaStore() {
           } else {
             throw constraintErr;
           }
+        }
+        if (room !== shareRoom || joinSeq !== startGen) {
+          await stopCreatedTracks();
+          return;
         }
 
         const videoPublishOpts: TrackPublishOptions = {
@@ -3858,17 +3970,21 @@ function createMediaStore() {
         }
 
         await Promise.all(publishPromises);
+        if (room !== shareRoom || joinSeq !== startGen) {
+          await stopCreatedTracks();
+          return;
+        }
         if (includeAudio) {
           await setScreenAudioSenderBitrate(room, screenShareAudioBitrateForTier('high'));
         }
         syncLocalState();
         playSfx('streamStart');
       } catch (err) {
-        for (const tr of createdTracks) {
-          try { tr.stop(); } catch { /* best effort */ }
+        await stopCreatedTracks();
+        if (room === shareRoom && joinSeq === startGen) {
+          toastStore.error(humanizeError(err, 'Ekran paylaşımı başlatılamadı.'));
+          syncLocalState();
         }
-        toastStore.error(humanizeError(err, 'Ekran paylaşımı başlatılamadı.'));
-        syncLocalState();
       }
     },
 
@@ -3998,11 +4114,14 @@ function createMediaStore() {
       }
       console.error('MLS voice E2EE key rotation failed after retries — disconnecting', lastErr);
       toastStore.error('Uçtan uca şifreleme (E2EE) anahtarı yenilenemediği için arama sonlandırıldı.');
-      await invoke('leave_voice_channel').catch(() => {});
       const active = room;
+      const worker = activeE2eeWorker;
       room = null;
-      if (active) await active.disconnect().catch(() => {});
+      activeE2eeWorker = null;
+      activeKeyProvider = null;
       resetState();
+      await disposeRoomSession(active, worker);
+      await invoke('leave_voice_channel').catch(() => {});
     },
 
     setRemoteDeafened(userId: string, deafened: boolean) {
@@ -4059,3 +4178,8 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 export const mediaStore = createMediaStore();
+
+registerMediaStoreBridge(mediaStore);
+registerSessionCleanup('media', () => {
+  void mediaStore.leaveVoice().catch(() => {});
+});

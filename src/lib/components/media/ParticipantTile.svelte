@@ -14,6 +14,8 @@
     TrackPublication,
   } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaSpeakingStore, isRemoteSpeaking } from '$lib/stores/mediaLiveState';
+  import { getCachedMembers, setCachedMembers, memberCacheVersion } from '$lib/stores/memberListCache';
   import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
@@ -124,8 +126,8 @@
   const isMicOn = $derived(isLocal ? !media.isMuted : remoteMicActive);
   const isSpeaking = $derived(
     isLocal
-      ? (!media.isMuted && media.isSpeaking)
-      : (remoteSpeaking && remoteMicActive)
+      ? (!media.isMuted && $mediaSpeakingStore.local)
+      : ((remoteSpeaking || isRemoteSpeaking($mediaSpeakingStore, participant.sid, participant.identity, participant.name)) && remoteMicActive)
   );
 
   const participantName = $derived(
@@ -135,6 +137,7 @@
   );
 
   $effect(() => {
+    void $memberCacheVersion;
     if (isLocal) return;
     const spaceId = $uiStore.activeSpaceId;
     if (!spaceId) {
@@ -144,9 +147,7 @@
       memberGradientsByName = {};
       return;
     }
-    let cancelled = false;
-    void memberApi.list(spaceId).then((rows) => {
-      if (cancelled) return;
+    const applyRows = (rows: Awaited<ReturnType<typeof memberApi.list>>) => {
       const map: Record<string, string | null> = {};
       const byName: Record<string, string | null> = {};
       const gradMap: Record<string, string | null> = {};
@@ -169,7 +170,20 @@
       memberAvatarsByName = byName;
       memberGradients = gradMap;
       memberGradientsByName = gradByName;
-    }).catch(() => {});
+    };
+    const cached = getCachedMembers(spaceId);
+    if (cached) {
+      applyRows(cached);
+      return;
+    }
+    let cancelled = false;
+    untrack(() => {
+      void memberApi.list(spaceId).then((rows) => {
+        if (cancelled) return;
+        setCachedMembers(spaceId, rows);
+        applyRows(rows);
+      }).catch(() => {});
+    });
     return () => { cancelled = true; };
   });
 

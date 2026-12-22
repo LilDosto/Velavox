@@ -6,7 +6,8 @@
   import { get } from 'svelte/store';
   import { authStore } from '$lib/stores/auth';
   import { spaceStore } from '$lib/stores/spaces';
-  import { shouldApplyServerVoiceModeration } from '$lib/stores/media';
+  import { shouldApplyServerVoiceModeration } from '$lib/utils/voiceModeration';
+  import { mediaCallActiveStore } from '$lib/stores/mediaLiveState';
   import { uiStore } from '$lib/stores/ui';
   import { streamerMode } from '$lib/stores/streamerMode';
   import { privacyShield, isShieldActive, isScreenShareActive } from '$lib/stores/privacyShield';
@@ -60,7 +61,7 @@
     syncHtmlAttr('data-privacy-shield', shieldActive || sm.enabled ? 'true' : null);
     syncHtmlAttr(
       'data-streamer-blur-media',
-      sm.blurMediaAttachments || (screenSharing && shield.blurMediaOnShare) ? 'true' : null
+      (sm.enabled && sm.blurMediaAttachments) || (screenSharing && shield.blurMediaOnShare) ? 'true' : null
     );
   });
 
@@ -196,7 +197,9 @@
 
     try {
       const { settingsApi } = await getTauriApi();
+      if (layoutDestroyed) return;
       const s = await withTimeout(settingsApi.get(), 4000);
+      if (layoutDestroyed) return;
       if (s) {
         pttEnabled = Boolean(s.pushToTalk);
         pttKey = normalizePttKey(s.pushToTalkKey);
@@ -236,9 +239,11 @@
       let registered = false;
       try {
         const { onOpenUrl } = await import('@tauri-apps/plugin-deep-link');
+        if (layoutDestroyed) return;
         // Register without awaiting resolution — the listener attaches synchronously
         // and a stalled plugin promise must not block the splash.
-        void onOpenUrl((urls) => {
+        trackUnlisten(onOpenUrl((urls) => {
+          if (layoutDestroyed) return;
           for (const u of urls) {
             if ($authStore.isAuthenticated) {
               void handleDeepLink(u);
@@ -246,7 +251,7 @@
               localStorage.setItem('veilanon-pending-deeplink', u);
             }
           }
-        }).catch(() => { /* ignore */ });
+        }));
         registered = true;
       } catch { /* fallback to event listener if plugin hook fails */ }
 
@@ -319,6 +324,10 @@
       };
       console.warn = bridge(origWarn, 'warn');
       console.error = bridge(origError, 'error');
+      unlistenHandles.push(() => {
+        console.warn = origWarn;
+        console.error = origError;
+      });
 
       trackUnlisten(listen<string>('tray:set-presence', async (e) => {
         try {
@@ -369,6 +378,7 @@
         if (!myId) return;
 
         if (p.type === 'voice:moderate_member') {
+          if (p._verified !== true) return;
           const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
           const action = typeof p.action === 'string' ? p.action : '';
           const spaceId = typeof p.spaceId === 'string' ? p.spaceId.trim() : '';
@@ -395,6 +405,7 @@
         }
 
         if (p.type !== 'voice:move_member') return;
+        if (p._verified !== true) return;
         const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
         const targetChannelId = typeof p.targetChannelId === 'string' ? p.targetChannelId : '';
         const spaceId = typeof p.spaceId === 'string' ? p.spaceId.trim() : '';
@@ -523,6 +534,11 @@
     }
 
     const onBeforeUnload = () => {
+      if ($mediaCallActiveStore) {
+        try {
+          invoke('leave_voice_channel').catch(() => {});
+        } catch { /* best effort */ }
+      }
       if ($authStore.isAuthenticated) {
         try {
           invoke('presence_update', { status: 'offline' }).catch(() => {});
@@ -535,30 +551,39 @@
     try {
       await authInitPromise;
     } catch { /* initialize keeps running; auth state updates reactively */ }
+    if (layoutDestroyed) return;
     if (splashTimeout) clearTimeout(splashTimeout);
     mounted = true;
 
     // Silent background OTA update check (reuses cached startup settings).
     // The store decides whether to show the banner (skipped/snoozed versions stay quiet).
     if ('__TAURI_INTERNALS__' in window) {
-      void import('$lib/stores/keybinds').then(({ keybindsStore }) => keybindsStore.init()).catch(() => {});
+      void import('$lib/stores/keybinds').then(({ keybindsStore }) => {
+        if (!layoutDestroyed) keybindsStore.init();
+      }).catch(() => {});
       void updaterStore.initVersion();
       updaterTimer = setTimeout(async () => {
+        if (layoutDestroyed) return;
         let shouldCheck = cachedAutoUpdateCheck;
         try {
           if (shouldCheck === null) {
             const { settingsApi } = await getTauriApi();
+            if (layoutDestroyed) return;
             const s = await withTimeout(settingsApi.get(), 3000);
+            if (layoutDestroyed) return;
             shouldCheck = s?.autoUpdateCheck ?? true;
           }
         } catch { /* keep default */ }
+        if (layoutDestroyed) return;
         updaterStore.setAutoCheck(shouldCheck !== false);
         if (shouldCheck !== false && updaterStore.shouldAutoCheck()) {
           await updaterStore.checkForUpdates(true, true);
         }
+        if (layoutDestroyed) return;
         // Re-check periodically while the app stays open (6h).
         if (updaterInterval) clearInterval(updaterInterval);
         updaterInterval = setInterval(() => {
+          if (layoutDestroyed) return;
           if (updaterStore.shouldAutoCheck() && navigator.onLine) {
             void updaterStore.checkForUpdates(true, false, { forceShowBanner: true });
           }

@@ -54,9 +54,13 @@ pub fn derive_key_from_passphrase(
     Ok(DerivedKey(key_bytes))
 }
 
-/// Encrypt data with AES-256-GCM
-/// Returns (ciphertext_with_tag, nonce)
-pub fn encrypt_aes_gcm(key: &[u8; 32], plaintext: &[u8]) -> VeilResult<(Vec<u8>, Vec<u8>)> {
+/// Encrypt data with AES-256-GCM and explicit Additional Authenticated Data (AAD).
+/// Returns `(ciphertext_with_tag, nonce)`.
+pub fn encrypt_aes_gcm_with_aad(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> VeilResult<(Vec<u8>, Vec<u8>)> {
     let rng = ring_rand::SystemRandom::new();
     let mut nonce_bytes = [0u8; 12];
     ring_rand::SecureRandom::fill(&rng, &mut nonce_bytes)
@@ -65,12 +69,12 @@ pub fn encrypt_aes_gcm(key: &[u8; 32], plaintext: &[u8]) -> VeilResult<(Vec<u8>,
     let unbound_key = aead::UnboundKey::new(&aead::AES_256_GCM, key)
         .map_err(|_| VeilError::EncryptionError)?;
     let sealing_key = aead::LessSafeKey::new(unbound_key);
-    
+
     let mut ciphertext = plaintext.to_vec();
     sealing_key
         .seal_in_place_append_tag(
             aead::Nonce::assume_unique_for_key(nonce_bytes),
-            aead::Aad::empty(),
+            aead::Aad::from(aad),
             &mut ciphertext,
         )
         .map_err(|_| VeilError::EncryptionError)?;
@@ -78,8 +82,13 @@ pub fn encrypt_aes_gcm(key: &[u8; 32], plaintext: &[u8]) -> VeilResult<(Vec<u8>,
     Ok((ciphertext, nonce_bytes.to_vec()))
 }
 
-/// Decrypt data with AES-256-GCM
-pub fn decrypt_aes_gcm(key: &[u8; 32], ciphertext: &[u8], nonce: &[u8]) -> VeilResult<Vec<u8>> {
+/// Decrypt data with AES-256-GCM and explicit Additional Authenticated Data (AAD).
+pub fn decrypt_aes_gcm_with_aad(
+    key: &[u8; 32],
+    ciphertext: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+) -> VeilResult<Vec<u8>> {
     if nonce.len() != 12 {
         return Err(VeilError::DecryptionError);
     }
@@ -88,17 +97,28 @@ pub fn decrypt_aes_gcm(key: &[u8; 32], ciphertext: &[u8], nonce: &[u8]) -> VeilR
     let unbound_key = aead::UnboundKey::new(&aead::AES_256_GCM, key)
         .map_err(|_| VeilError::DecryptionError)?;
     let opening_key = aead::LessSafeKey::new(unbound_key);
-    
+
     let mut buf = ciphertext.to_vec();
     let plaintext = opening_key
         .open_in_place(
             aead::Nonce::assume_unique_for_key(nonce_arr),
-            aead::Aad::empty(),
+            aead::Aad::from(aad),
             &mut buf,
         )
         .map_err(|_| VeilError::DecryptionError)?;
 
     Ok(plaintext.to_vec())
+}
+
+/// Encrypt data with AES-256-GCM (empty AAD — kept for backward compatibility).
+/// Returns (ciphertext_with_tag, nonce)
+pub fn encrypt_aes_gcm(key: &[u8; 32], plaintext: &[u8]) -> VeilResult<(Vec<u8>, Vec<u8>)> {
+    encrypt_aes_gcm_with_aad(key, plaintext, b"")
+}
+
+/// Decrypt data with AES-256-GCM (empty AAD — kept for backward compatibility).
+pub fn decrypt_aes_gcm(key: &[u8; 32], ciphertext: &[u8], nonce: &[u8]) -> VeilResult<Vec<u8>> {
+    decrypt_aes_gcm_with_aad(key, ciphertext, nonce, b"")
 }
 
 /// Deterministic per-message key derived from the session DB key.

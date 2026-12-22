@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
+  import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { openExternalUrl } from '$lib/utils/openExternal';
   import Icon, { type IconName } from '$lib/components/ui/Icon.svelte';
   import AppLogo from '$lib/components/ui/AppLogo.svelte';
@@ -51,16 +51,10 @@ import { openExternalUrl } from '$lib/utils/openExternal';
     } catch {
       try {
         const dir = await diagnosticsApi.getLogDirectory();
-        await openPath(dir);
+        await revealItemInDir(dir);
         toastStore.success('Log klasörü açıldı.');
       } catch {
-        try {
-          const dir = await diagnosticsApi.getLogDirectory();
-          await revealItemInDir(dir);
-          toastStore.success('Log klasörü açıldı.');
-        } catch {
-          toastStore.error('Log klasörü açılamadı.');
-        }
+        toastStore.error('Log klasörü açılamadı.');
       }
     }
   }

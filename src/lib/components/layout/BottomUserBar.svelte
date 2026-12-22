@@ -3,6 +3,7 @@
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaStatsStore } from '$lib/stores/mediaLiveState';
   import { callStore } from '$lib/stores/call';
   import { spaceStore } from '$lib/stores/spaces';
   import { friendsStore } from '$lib/stores/friends';
@@ -22,6 +23,7 @@
   const auth = $derived($authStore);
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
+  const mediaStats = $derived($mediaStatsStore);
   const spaces = $derived($spaceStore);
   const friendsState = $derived($friendsStore);
 
@@ -77,8 +79,8 @@
       ? 'yeniden bağlanıyor…'
       : media.connectionState === 'connecting'
         ? 'bağlanıyor…'
-        : media.latencyMs !== null
-          ? `${media.latencyMs} ms`
+        : mediaStats.latencyMs !== null
+          ? `${mediaStats.latencyMs} ms`
           : 'ölçülüyor…'
   );
 
@@ -86,10 +88,10 @@
     media.connectionState !== 'connected' ||
       media.connectionQuality === 'poor' ||
       media.connectionQuality === 'lost' ||
-      (media.latencyMs !== null && media.latencyMs >= 250)
+      (mediaStats.latencyMs !== null && mediaStats.latencyMs >= 250)
       ? 'poor'
-      : (media.latencyMs !== null && media.latencyMs >= 100) ||
-          (media.connectionQuality === 'good' && media.latencyMs !== null && media.latencyMs >= 85)
+      : (mediaStats.latencyMs !== null && mediaStats.latencyMs >= 100) ||
+          (media.connectionQuality === 'good' && mediaStats.latencyMs !== null && mediaStats.latencyMs >= 85)
         ? 'fair'
         : 'good'
   );
@@ -264,8 +266,8 @@
                 </span>
                 <span class="veil-dock-conn-sub">
                   <span class="veil-dock-conn-sub-name">{callSubtitle}</span>
-                  {#if media.connectionState === 'connected' && media.latencyMs !== null}
-                    <span class="veil-dock-ping-inline">· {media.latencyMs} ms</span>
+                  {#if media.connectionState === 'connected' && mediaStats.latencyMs !== null}
+                    <span class="veil-dock-ping-inline">· {mediaStats.latencyMs} ms</span>
                   {/if}
                 </span>
               </span>

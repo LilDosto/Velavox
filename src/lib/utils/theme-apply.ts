@@ -4,7 +4,7 @@
  */
 
 import { getPresetById, type ThemePreset, type ThemeTokens } from '$lib/themes/presets';
-import { sanitizeCss } from './css-sanitizer';
+import { sanitizeCss, sanitizeHexColor, validateMediaUrl } from './css-sanitizer';
 
 export interface ThemeExportData {
   version: number;
@@ -103,13 +103,14 @@ export function applyThemeTokensToDom(
 
   // If user has an explicit accent override, apply it on top (unless the
   // unified data-app-theme system owns palette tokens).
-  if (accentColor && !hasAppTheme) {
-    const fg = getContrastForeground(accentColor);
-    root.style.setProperty('--veil-brand', accentColor);
-    root.style.setProperty('--veil-brand-hover', `color-mix(in srgb, ${accentColor} 88%, black)`);
-    root.style.setProperty('--veil-brand-active', `color-mix(in srgb, ${accentColor} 80%, black)`);
-    root.style.setProperty('--veil-brand-subtle', `color-mix(in srgb, ${accentColor} 12%, transparent)`);
-    root.style.setProperty('--veil-brand-border', `color-mix(in srgb, ${accentColor} 25%, transparent)`);
+  const safeAccent = sanitizeHexColor(accentColor);
+  if (safeAccent && !hasAppTheme) {
+    const fg = getContrastForeground(safeAccent);
+    root.style.setProperty('--veil-brand', safeAccent);
+    root.style.setProperty('--veil-brand-hover', `color-mix(in srgb, ${safeAccent} 88%, black)`);
+    root.style.setProperty('--veil-brand-active', `color-mix(in srgb, ${safeAccent} 80%, black)`);
+    root.style.setProperty('--veil-brand-subtle', `color-mix(in srgb, ${safeAccent} 12%, transparent)`);
+    root.style.setProperty('--veil-brand-border', `color-mix(in srgb, ${safeAccent} 25%, transparent)`);
     root.style.setProperty('--veil-brand-foreground', fg);
   } else {
     root.style.removeProperty('--veil-brand');
@@ -293,6 +294,12 @@ export function importThemeJson(jsonStr: string): { data: ThemeExportData | null
     const customCss = typeof parsed.customCss === 'string' ? parsed.customCss : '';
     const sanitized = sanitizeCss(customCss);
 
+    const rawBgImage = typeof parsed.customBgImage === 'string' ? parsed.customBgImage.trim() : '';
+    const rawBgVideo = typeof parsed.customBgVideo === 'string' ? parsed.customBgVideo.trim() : '';
+    const safeBgImage = rawBgImage && validateMediaUrl(rawBgImage).isValid ? rawBgImage : '';
+    const safeBgVideo = rawBgVideo && validateMediaUrl(rawBgVideo).isValid ? rawBgVideo : '';
+    const safeAccent = sanitizeHexColor(typeof parsed.accentColor === 'string' ? parsed.accentColor : null);
+
     const themeData: ThemeExportData = {
       version: typeof parsed.version === 'number' ? parsed.version : 1,
       id: typeof parsed.id === 'string' ? parsed.id : `imported-${Date.now()}`,
@@ -300,10 +307,10 @@ export function importThemeJson(jsonStr: string): { data: ThemeExportData | null
       presetThemeId: typeof parsed.presetThemeId === 'string' ? parsed.presetThemeId : 'ld-obsidian',
       customCss: sanitized.safe,
       customCssEnabled: parsed.customCssEnabled !== false,
-      customBgImage: typeof parsed.customBgImage === 'string' ? parsed.customBgImage : '',
-      customBgVideo: typeof parsed.customBgVideo === 'string' ? parsed.customBgVideo : '',
+      customBgImage: safeBgImage,
+      customBgVideo: safeBgVideo,
       customBgOpacity: typeof parsed.customBgOpacity === 'number' ? Math.max(0, Math.min(1.0, parsed.customBgOpacity)) : 0.26,
-      accentColor: typeof parsed.accentColor === 'string' ? parsed.accentColor : null,
+      accentColor: safeAccent,
     };
 
     return { data: themeData, error: null };

@@ -5,7 +5,7 @@
 //! cached in memory for 15 minutes.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -89,17 +89,110 @@ pub(crate) fn validate_public_url(url: &Url) -> VeilResult<()> {
         .unwrap_or("")
         .trim_matches(|c| c == '[' || c == ']');
     if host.parse::<IpAddr>().is_err() {
-        if let Some(port) = url.port_or_known_default() {
-            if let Ok(addrs) = (host, port).to_socket_addrs() {
-                for addr in addrs {
-                    if is_forbidden_ip(addr.ip()) {
-                        return Err(VeilError::InvalidInput("Özel ağa çözümlenen URL engellendi".into()));
-                    }
-                }
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| VeilError::InvalidInput("Geçersiz port".into()))?;
+        let addrs: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| VeilError::InvalidInput("URL DNS çözümlemesi başarısız".into()))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(VeilError::InvalidInput("URL DNS çözümlemesi boş döndü".into()));
+        }
+        for addr in addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(VeilError::InvalidInput("Özel ağa çözümlenen URL engellendi".into()));
             }
         }
     }
     Ok(())
+}
+
+/// Resolve and validate every IP for `url`, failing closed on DNS lookup error
+/// or any private/loopback/link-local/metadata address. Returns `(host, addrs)`
+/// suitable for pinning via `reqwest::ClientBuilder::resolve_to_addrs`.
+pub(crate) async fn resolve_and_validate_public_socket_addrs(
+    url: &Url,
+) -> VeilResult<(String, Vec<SocketAddr>)> {
+    validate_public_url_host(url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| VeilError::InvalidInput("Geçersiz URL".into()))?
+        .trim_matches(|c| c == '[' || c == ']');
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| VeilError::InvalidInput("Geçersiz port".into()))?;
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(VeilError::InvalidInput("Özel IP adresi engellendi".into()));
+        }
+        return Ok((host.to_string(), vec![SocketAddr::new(ip, port)]));
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| VeilError::InvalidInput("URL DNS çözümlemesi başarısız".into()))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(VeilError::InvalidInput("URL DNS çözümlemesi boş döndü".into()));
+    }
+    for addr in &addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(VeilError::InvalidInput("Özel ağa çözümlenen URL engellendi".into()));
+        }
+    }
+    Ok((host.to_string(), addrs))
+}
+
+const MAX_PUBLIC_REDIRECTS: usize = 5;
+
+/// Perform an HTTP GET with manual redirect following (`Policy::none()`),
+/// per-hop DNS resolution (fail-closed) + private-IP blocking, and socket IP
+/// pinning (`resolve_to_addrs`) to defeat DNS rebinding / redirect SSRF.
+pub(crate) async fn send_public_get_pinned(
+    initial_url: &str,
+    timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> VeilResult<reqwest::Response> {
+    let mut current_url = Url::parse(initial_url)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz URL".into()))?;
+
+    for hop in 0..=MAX_PUBLIC_REDIRECTS {
+        let (host, addrs) = resolve_and_validate_public_socket_addrs(&current_url).await?;
+        let hop_client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(timeout)
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(VeilError::NetworkError)?;
+
+        let mut req = hop_client.get(current_url.as_str());
+        for (name, val) in extra_headers {
+            req = req.header(*name, *val);
+        }
+        let resp = req.send().await.map_err(VeilError::NetworkError)?;
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_PUBLIC_REDIRECTS {
+                return Err(VeilError::InvalidInput("Çok fazla yönlendirme".into()));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| VeilError::InvalidInput("Geçersiz yönlendirme başlığı".into()))?;
+            current_url = current_url
+                .join(loc)
+                .map_err(|_| VeilError::InvalidInput("Geçersiz yönlendirme adresi".into()))?;
+            continue;
+        }
+        return Ok(resp);
+    }
+
+    Err(VeilError::InvalidInput("Çok fazla yönlendirme".into()))
 }
 
 pub(crate) fn append_bounded_head_chunk(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
@@ -183,22 +276,16 @@ fn cache_put(url: &str, value: &EmbedResult) {
 }
 
 fn client() -> Result<reqwest::Client, VeilError> {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TIMEOUT)
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many redirects")
-            } else if let Err(err) = validate_public_url_host(attempt.url()) {
-                // Non-blocking host/IP check inside redirect policy (avoids blocking tokio worker on DNS).
-                attempt.error(err.to_string())
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(VeilError::NetworkError)
+    static SHARED_EMBED_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(TIMEOUT)
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    Ok(SHARED_EMBED_CLIENT.clone())
 }
 
 fn empty(url: &str, kind: &str) -> EmbedResult {
@@ -242,8 +329,8 @@ fn direct_media(url: &Url) -> Option<&'static str> {
     }
 }
 
-async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
-    let response = client.get(url).send().await.ok()?;
+async fn get_json(_client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
+    let response = send_public_get_pinned(url, TIMEOUT, &[]).await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -320,13 +407,18 @@ fn utf8_prefix(value: &str, max: usize) -> &str {
 
 const OG_CHAIN_TIMEOUT: Duration = Duration::from_secs(7);
 
-async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
-    let mut response = client.get(url)
-        .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
-        .header("Accept", "text/html,application/xhtml+xml")
-        .header("User-Agent", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
-        .timeout(Duration::from_secs(4))
-        .send().await.ok()?;
+async fn og_direct(_client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
+    let mut response = send_public_get_pinned(
+        url,
+        Duration::from_secs(4),
+        &[
+            ("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8"),
+            ("Accept", "text/html,application/xhtml+xml"),
+            ("User-Agent", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"),
+        ],
+    )
+    .await
+    .ok()?;
     if !response.status().is_success() { return None; }
     let content_type = response
         .headers()
@@ -568,12 +660,17 @@ async fn fetch_kick(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> 
         return og_fetch(client, url.as_str()).await;
     }
     let slug = segments[0];
-    let response = client
-        .get(format!("https://kick.com/api/v2/channels/{slug}"))
-        .header("Accept", "application/json")
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(5))
-        .send().await.ok()?;
+    let api_url = format!("https://kick.com/api/v2/channels/{slug}");
+    let response = send_public_get_pinned(
+        &api_url,
+        Duration::from_secs(5),
+        &[
+            ("Accept", "application/json"),
+            ("User-Agent", USER_AGENT),
+        ],
+    )
+    .await
+    .ok()?;
     if !response.status().is_success() { return None; }
     let body: serde_json::Value = response.json().await.ok()?;
     let user = body.get("user");
@@ -828,5 +925,26 @@ mod tests {
             MAX_OG_BYTES
         ));
         assert!(buf.len() < 1024);
+    }
+
+    #[test]
+    fn validate_public_url_fails_closed_on_unresolvable_host() {
+        let u = Url::parse("https://nonexistent.invalid/path").unwrap();
+        assert!(
+            validate_public_url(&u).is_err(),
+            "DNS lookup failures must fail closed instead of allowing outbound requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_public_socket_addrs_blocks_private_and_dns_fail() {
+        let private = Url::parse("http://127.0.0.1:8080/secret").unwrap();
+        assert!(resolve_and_validate_public_socket_addrs(&private).await.is_err());
+
+        let meta = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(resolve_and_validate_public_socket_addrs(&meta).await.is_err());
+
+        let unresolvable = Url::parse("https://does-not-exist.invalid/").unwrap();
+        assert!(resolve_and_validate_public_socket_addrs(&unresolvable).await.is_err());
     }
 }

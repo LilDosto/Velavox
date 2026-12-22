@@ -829,12 +829,6 @@
       {#if description}<p class="ldp-bio"><LinkifiedText text={description} /></p>{/if}
       </div>
 
-      {#if isSelf}
-        <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={activitySummary} /></div>
-      {:else if shownActivitySummary}
-        <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={shownActivitySummary} /></div>
-      {/if}
-
       {#if !isSelf && !isBot}
         <div class="ldp-actions">
           {#if status === 'friends'}
@@ -891,6 +885,12 @@
       {/if}
 
       {#if activeTab === 'overview' || isSelf}
+        {#if isSelf && hasActivityContent(activitySummary)}
+          <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={activitySummary} /></div>
+        {:else if !isSelf && hasActivityContent(shownActivitySummary)}
+          <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={shownActivitySummary} /></div>
+        {/if}
+
         {#if serverRoles.length > 0 || canManageRoles}
           <div class="ldp-section">
             <div class="ldp-section-head">
@@ -1120,22 +1120,68 @@
   .ldp-e2ee { display: inline-flex; color: #52525b; }
   .ldp-username { margin-top: 3px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #8b8b93; }
   .ldp-bio { margin: 9px 0 0; font-size: 12px; line-height: 1.45; color: #b4b4bb; white-space: pre-wrap; }
-  .ldp-actions { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
-  .ldp-btn {
-    height: 32px; padding: 0 12px; border-radius: 8px;
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    border: 1px solid rgba(255,255,255,.09); background: rgba(255,255,255,.04);
-    color: #d4d4d8; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  .ldp-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    width: 100%;
+    min-width: 0;
   }
-  .ldp-btn:hover { background: rgba(255,255,255,.08); }
-  .ldp-btn.primary { flex: 1; background: #10b981; border-color: #10b981; color: #08110d; }
+  .ldp-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.04);
+    color: #d4d4d8;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .ldp-btn :global(svg) { flex-shrink: 0; }
+  .ldp-btn span { overflow: hidden; text-overflow: ellipsis; }
+  .ldp-btn:hover { background: rgba(255, 255, 255, 0.08); }
+  .ldp-btn.primary { background: #10b981; border-color: #10b981; color: #08110d; }
   .ldp-btn.primary:hover { background: #34d399; }
-  .ldp-btn:not(.primary) { flex: 1; }
-  .ldp-more { flex: 0 0 34px !important; width: 34px; padding: 0; font-size: 15px; color: #a1a1aa; }
-  .ldp-tabs { display: flex; gap: 14px; margin-top: 14px; border-bottom: 1px solid rgba(255,255,255,.07); }
+  .ldp-more {
+    flex: 0 0 38px !important;
+    width: 38px;
+    min-width: 38px;
+    padding: 0;
+    font-size: 16px;
+    color: #a1a1aa;
+  }
+  .ldp-tabs {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-top: 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ldp-tabs::-webkit-scrollbar { display: none; }
   .ldp-tab {
-    position: relative; padding: 0 0 8px; border: 0; background: transparent;
-    color: #8b8b93; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    position: relative;
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 0 0 10px;
+    border: 0;
+    background: transparent;
+    color: #8b8b93;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
   }
   .ldp-tab.active { color: #f4f4f5; }
   .ldp-tab.active::after {
@@ -1143,6 +1189,8 @@
     height: 2px; border-radius: 2px; background: #10b981;
   }
   .ldp-tab em { font-style: normal; margin-left: 4px; color: #71717a; font-size: 9.5px; }
+  .ldp-activity-showcase { margin-top: 12px; }
+  .ldp-activity-showcase :global(.activity-showcase) { margin-top: 0; }
   .ldp-section { margin-top: 14px; }
   .ldp-section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; font-size: 10px; font-weight: 700; letter-spacing: .06em; color: #71717a; text-transform: uppercase; }
   .ldp-add-role { width: 20px; height: 20px; border-radius: 5px; border: 1px solid rgba(255,255,255,.09); background: transparent; color: #a1a1aa; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
@@ -1390,6 +1438,13 @@
     color: var(--pf-text);
   }
   .ldp[data-profile-tone] .ldp-meta-row b { color: var(--pf-text); }
+
+  @media (max-width: 420px) {
+    .ldp-content { padding: 10px 14px 16px; }
+    .ldp-actions { gap: 6px; }
+    .ldp-btn { padding: 0 8px; gap: 5px; font-size: 12px; }
+    .ldp-tabs { gap: 10px; }
+  }
 </style>
 
 

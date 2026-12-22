@@ -35,6 +35,99 @@ const SERVICE_NAME: &str = "com.ldchat.desktop";
 const IDENTITY_KEY_ENTRY: &str = "identity_keys";
 const AUTO_UNLOCK_ENTRY: &str = "auto_unlock_passphrase";
 const SALT_FILE: &str = "kdf_salt.bin";
+const AUTO_UNLOCK_FILE: &str = "autounlock.bin";
+/// Magic header identifying a Windows DPAPI-protected auto-unlock fallback blob
+/// (bound to the current OS user credentials, never a hardcoded string).
+const DPAPI_AUTO_UNLOCK_MAGIC: &[u8] = b"VVDPAPI1";
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+
+    if plaintext.is_empty() {
+        return None;
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plaintext.len() as u32,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok.is_err() || output.pbData.is_null() || output.cbData == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
+    let protected = slice.to_vec();
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
+    }
+    Some(protected)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+
+    if blob.is_empty() {
+        return None;
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: blob.len() as u32,
+        pbData: blob.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok.is_err() || output.pbData.is_null() || output.cbData == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
+    let mut plaintext = slice.to_vec();
+    unsafe {
+        std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
+    }
+    if plaintext.is_empty() {
+        plaintext.zeroize();
+        return None;
+    }
+    Some(plaintext)
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(_plaintext: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
+    None
+}
 #[allow(dead_code)] // v1 is read-only; new writes use V2
 const BUNDLE_VERSION_V1: u8 = 1;
 const BUNDLE_VERSION_V2: u8 = 2;
@@ -451,60 +544,138 @@ impl KeyStore {
         }
     }
 
-    /// Save the session passphrase in the OS keychain and encrypted local fallback for instant unlock on startup.
-    pub fn save_auto_unlock(&self, passphrase: &str) -> VeilResult<()> {
-        let _ = Entry::new(&self.service_name, AUTO_UNLOCK_ENTRY)
-            .and_then(|e| e.set_password(passphrase));
+    /// Write a DPAPI-protected `autounlock.bin` fallback (Windows only) and
+    /// verify it decrypts back before committing.
+    fn write_dpapi_auto_unlock(&self, passphrase: &str) -> VeilResult<()> {
+        let protected = dpapi_protect(passphrase.as_bytes()).ok_or(VeilError::EncryptionError)?;
+        // Verify round-trip before overwriting any legacy file.
+        let mut verified = dpapi_unprotect(&protected).ok_or(VeilError::DecryptionError)?;
+        let matches = verified.as_slice() == passphrase.as_bytes();
+        verified.zeroize();
+        if !matches {
+            return Err(VeilError::EncryptionError);
+        }
 
-        let salt = self.get_or_create_salt()?;
-        let derived = crate::crypto::derive_key_from_passphrase(&self.service_name, &salt)?;
-        if derived.0.len() >= 32 {
-            let mut key_arr = [0u8; 32];
-            key_arr.copy_from_slice(&derived.0[..32]);
-            let (ciphertext, nonce) = crate::crypto::encrypt_aes_gcm(&key_arr, passphrase.as_bytes())?;
+        let mut payload = Vec::with_capacity(DPAPI_AUTO_UNLOCK_MAGIC.len() + protected.len());
+        payload.extend_from_slice(DPAPI_AUTO_UNLOCK_MAGIC);
+        payload.extend_from_slice(&protected);
 
-            let mut data = Vec::with_capacity(nonce.len() + ciphertext.len());
-            data.extend_from_slice(&nonce);
-            data.extend_from_slice(&ciphertext);
-
-            let path = self.data_dir.join("autounlock.bin");
-            std::fs::write(path, data)?;
+        let path = self.data_dir.join(AUTO_UNLOCK_FILE);
+        let tmp_path = self.data_dir.join(format!("{AUTO_UNLOCK_FILE}.tmp"));
+        std::fs::write(&tmp_path, &payload)?;
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
         Ok(())
     }
 
-    /// Load the session passphrase from the OS keychain or encrypted fallback.
+    /// Save the session passphrase in the OS keychain (verified read-back).
+    /// Only falls back to a Windows DPAPI-protected disk blob when the OS
+    /// keychain is unavailable — never encrypts with a hardcoded public string.
+    pub fn save_auto_unlock(&self, passphrase: &str) -> VeilResult<()> {
+        let path = self.data_dir.join(AUTO_UNLOCK_FILE);
+        let keychain_verified = Entry::new(&self.service_name, AUTO_UNLOCK_ENTRY)
+            .and_then(|e| {
+                e.set_password(passphrase)?;
+                e.get_password()
+            })
+            .map(|stored| stored == passphrase)
+            .unwrap_or(false);
+
+        if keychain_verified {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Ok(());
+        }
+
+        self.write_dpapi_auto_unlock(passphrase)
+    }
+
+    /// Load the session passphrase from the OS keychain or DPAPI/legacy fallback.
+    /// Legacy hardcoded-key `autounlock.bin` files are transparently migrated
+    /// to OS keychain (or Windows DPAPI) and deleted only after verification.
     pub fn load_auto_unlock(&self) -> Option<String> {
+        let path = self.data_dir.join(AUTO_UNLOCK_FILE);
+
         if let Ok(entry) = Entry::new(&self.service_name, AUTO_UNLOCK_ENTRY) {
             if let Ok(pass) = entry.get_password() {
                 if !pass.is_empty() {
+                    // Keychain is already authoritative: remove any lingering
+                    // legacy hardcoded-key autounlock.bin file.
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     return Some(pass);
                 }
             }
         }
 
-        let path = self.data_dir.join("autounlock.bin");
-        if path.exists() {
-            if let Ok(data) = std::fs::read(&path) {
-                if data.len() > 12 {
-                    let nonce = &data[..12];
-                    let ciphertext = &data[12..];
-                    if let Ok(salt) = self.get_or_create_salt() {
-                        if let Ok(derived) = crate::crypto::derive_key_from_passphrase(&self.service_name, &salt) {
-                            if derived.0.len() >= 32 {
-                                let mut key_arr = [0u8; 32];
-                                key_arr.copy_from_slice(&derived.0[..32]);
-                                if let Ok(plaintext) = crate::crypto::decrypt_aes_gcm(&key_arr, ciphertext, nonce) {
-                                    if let Ok(s) = String::from_utf8(plaintext) {
-                                        return Some(s);
-                                    }
-                                }
+        if !path.exists() {
+            return None;
+        }
+        let data = std::fs::read(&path).ok()?;
+
+        // 1. Modern Windows DPAPI-protected fallback blob.
+        if let Some(dpapi_blob) = data.strip_prefix(DPAPI_AUTO_UNLOCK_MAGIC) {
+            let Some(mut plaintext) = dpapi_unprotect(dpapi_blob) else {
+                // Corrupt or foreign-machine DPAPI blob: clean up so startup doesn't stall repeatedly.
+                let _ = std::fs::remove_file(&path);
+                return None;
+            };
+            let pass = String::from_utf8(plaintext.clone()).ok();
+            plaintext.zeroize();
+            match pass.filter(|s| !s.is_empty()) {
+                Some(p) => {
+                    // Best-effort upgrade into OS keychain when it becomes available.
+                    let migrated = Entry::new(&self.service_name, AUTO_UNLOCK_ENTRY)
+                        .and_then(|e| {
+                            e.set_password(&p)?;
+                            e.get_password()
+                        })
+                        .map(|stored| stored == p)
+                        .unwrap_or(false);
+                    if migrated {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    return Some(p);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+            }
+        }
+
+        // 2. Legacy v1.3.x hardcoded-key autounlock.bin: decrypt once, migrate
+        //    to OS keychain (or DPAPI), verify, and remove legacy ciphertext.
+        if data.len() > 12 {
+            let nonce = &data[..12];
+            let ciphertext = &data[12..];
+            if let Ok(salt) = self.get_or_create_salt() {
+                if let Ok(derived) = crate::crypto::derive_key_from_passphrase(&self.service_name, &salt) {
+                    if derived.0.len() >= 32 {
+                        let mut key_arr = [0u8; 32];
+                        key_arr.copy_from_slice(&derived.0[..32]);
+                        let decrypted = crate::crypto::decrypt_aes_gcm(&key_arr, ciphertext, nonce);
+                        key_arr.zeroize();
+                        if let Ok(mut plaintext) = decrypted {
+                            let pass = String::from_utf8(plaintext.clone()).ok();
+                            plaintext.zeroize();
+                            if let Some(s) = pass.filter(|s| !s.is_empty()) {
+                                // Only delete/replace legacy file after verifying new storage.
+                                let _ = self.save_auto_unlock(&s);
+                                return Some(s);
                             }
                         }
                     }
                 }
             }
         }
+        // Unreadable or corrupt fallback file that failed both DPAPI and legacy decode:
+        // remove it so subsequent boots don't repeatedly try Argon2/DPAPI on garbage bytes.
+        let _ = std::fs::remove_file(&path);
         None
     }
 
@@ -513,7 +684,7 @@ impl KeyStore {
         if let Ok(entry) = Entry::new(&self.service_name, AUTO_UNLOCK_ENTRY) {
             let _ = entry.delete_credential();
         }
-        let path = self.data_dir.join("autounlock.bin");
+        let path = self.data_dir.join(AUTO_UNLOCK_FILE);
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
@@ -529,7 +700,7 @@ impl KeyStore {
                 }
             }
         }
-        let path = self.data_dir.join("autounlock.bin");
+        let path = self.data_dir.join(AUTO_UNLOCK_FILE);
         path.exists()
     }
 }
@@ -664,6 +835,47 @@ mod tests {
         assert!(ks.recover_keys(&code, "brand-new-passphrase").is_err());
 
         entry.delete_credential().ok();
+        cleanup(&ks, &dir);
+    }
+
+    #[test]
+    fn p0_1_auto_unlock_migrates_legacy_file_and_avoids_hardcoded_key_blob() {
+        let dir = temp_dir();
+        let ks = test_keystore(&dir);
+        let secret_pass = "super-secret-velavox-passphrase-2026";
+
+        // 1. Simulate a legacy v1.3.x autounlock.bin encrypted with hardcoded service_name + local salt.
+        let salt = ks.get_or_create_salt().unwrap();
+        let derived = derive_key_from_passphrase(&ks.service_name, &salt).unwrap();
+        let mut key_arr = [0u8; 32];
+        key_arr.copy_from_slice(&derived.0[..32]);
+        let (ct, nonce) = encrypt_aes_gcm(&key_arr, secret_pass.as_bytes()).unwrap();
+        key_arr.zeroize();
+        let mut legacy = Vec::with_capacity(nonce.len() + ct.len());
+        legacy.extend_from_slice(&nonce);
+        legacy.extend_from_slice(&ct);
+        let auto_path = dir.join(AUTO_UNLOCK_FILE);
+        std::fs::write(&auto_path, &legacy).unwrap();
+
+        // 2. Loading must transparently recover the legacy passphrase without breaking auto-login.
+        let loaded = ks.load_auto_unlock().expect("legacy auto-unlock must still load");
+        assert_eq!(loaded, secret_pass);
+
+        // 3. After verified migration, the legacy hardcoded-key file must either be deleted
+        //    (when OS keychain succeeded) or replaced with a DPAPI-prefixed blob (VVDPAPI1).
+        if auto_path.exists() {
+            let migrated = std::fs::read(&auto_path).unwrap();
+            assert!(
+                migrated.starts_with(DPAPI_AUTO_UNLOCK_MAGIC),
+                "remaining autounlock.bin must use Windows DPAPI, never hardcoded service_name key"
+            );
+        }
+
+        // 4. Subsequent load must continue working seamlessly.
+        assert_eq!(ks.load_auto_unlock().as_deref(), Some(secret_pass));
+
+        ks.clear_auto_unlock().ok();
+        assert!(!auto_path.exists());
         cleanup(&ks, &dir);
     }
 }

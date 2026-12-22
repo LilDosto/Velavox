@@ -203,24 +203,30 @@
         const resp = await fetch(url);
         arrayBuf = await resp.arrayBuffer();
       }
-      const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
-      const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0) as ArrayBuffer);
-      if (audioBuffer && audioBuffer.duration > 0 && isFinite(audioBuffer.duration)) {
-        duration = audioBuffer.duration;
-        const channel = audioBuffer.getChannelData(0);
-        const step = Math.max(1, Math.floor(channel.length / 40));
-        const bars: number[] = [];
-        for (let i = 0; i < 40; i++) {
-          let max = 0;
-          for (let j = 0; j < step; j++) {
-            const val = Math.abs(channel[i * step + j] || 0);
-            if (val > max) max = val;
+      let audioCtx: AudioContext | null = null;
+      try {
+        audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+        const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0) as ArrayBuffer);
+        if (!unmounted && audioBuffer && audioBuffer.duration > 0 && isFinite(audioBuffer.duration)) {
+          duration = audioBuffer.duration;
+          const channel = audioBuffer.getChannelData(0);
+          const step = Math.max(1, Math.floor(channel.length / 40));
+          const bars: number[] = [];
+          for (let i = 0; i < 40; i++) {
+            let max = 0;
+            for (let j = 0; j < step; j++) {
+              const val = Math.abs(channel[i * step + j] || 0);
+              if (val > max) max = val;
+            }
+            bars.push(Math.max(8, Math.min(100, Math.round(max * 100))));
           }
-          bars.push(Math.max(8, Math.min(100, Math.round(max * 100))));
+          calculatedWaveform = bars;
         }
-        calculatedWaveform = bars;
+      } finally {
+        if (audioCtx) {
+          await audioCtx.close().catch(() => {});
+        }
       }
-      await audioCtx.close().catch(() => {});
     } catch {
       // Fallback: keep pseudo waveform
     }
@@ -572,6 +578,7 @@
   }
 
   $effect(() => {
+    if (mime !== 'video') return;
     const onFsChange = () => {
       const isFs = !!document.fullscreenElement;
       videoFullscreen = isFs;
@@ -595,6 +602,10 @@
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
       document.removeEventListener('keydown', onKeydown);
+      if (videoControlsTimer) {
+        clearTimeout(videoControlsTimer);
+        videoControlsTimer = null;
+      }
     };
   });
 

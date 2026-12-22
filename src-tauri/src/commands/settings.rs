@@ -357,6 +357,8 @@ pub async fn set_startup_behavior(
     Ok(())
 }
 
+const MAX_IMPORT_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Export user data (GDPR-compliant, encrypted archive)
 #[tauri::command]
 pub async fn export_data(
@@ -364,6 +366,18 @@ pub async fn export_data(
     state: State<'_, AppState>,
 ) -> Result<String, VeilError> {
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
+    let data_dir = state.app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let safe_output = super::files::validate_user_output_path(&output_path, &data_dir)?;
+    let ext = safe_output
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "ldchat" | "veil" | "zip" | "json" | "bak") {
+        return Err(VeilError::InvalidInput(
+            "Geçersiz dışa aktarma dosya uzantısı.".into(),
+        ));
+    }
 
     let (tables, identity) = {
         let db = state.db.read().await;
@@ -397,10 +411,14 @@ pub async fn export_data(
     payload.extend_from_slice(&nonce);
     let file_content = format!("{EXPORT_PREFIX}{}", B64.encode(&payload));
 
-    std::fs::write(&output_path, file_content)?;
+    if let Some(parent) = safe_output.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&safe_output, file_content).await?;
 
-    info!("Data exported to {}", output_path);
-    Ok(output_path)
+    let out_str = safe_output.to_string_lossy().to_string();
+    info!("Data exported to {}", out_str);
+    Ok(out_str)
 }
 
 /// Import user data from export archive
@@ -410,6 +428,13 @@ pub async fn import_data(
     passphrase: String,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
+    let data_dir = state.app.path().app_data_dir().ok();
+    let safe_archive = super::files::validate_readable_user_file(&archive_path, data_dir.as_deref())?;
+    let archive_meta = std::fs::metadata(&safe_archive)?;
+    if archive_meta.len() == 0 || archive_meta.len() > MAX_IMPORT_ARCHIVE_BYTES {
+        return Err(VeilError::FileTooLarge);
+    }
+
     let keys = state
         .keystore
         .load_keys(&passphrase)
@@ -423,7 +448,7 @@ pub async fn import_data(
         }
     };
 
-    let file_content = std::fs::read_to_string(&archive_path)?;
+    let file_content = std::fs::read_to_string(&safe_archive)?;
     let encoded = file_content
         .strip_prefix(EXPORT_PREFIX)
         .ok_or_else(|| VeilError::InvalidInput("invalid export archive".into()))?;

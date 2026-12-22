@@ -42,7 +42,7 @@
     {/if}
     <button type="button" class="audio-hide" aria-label="Kartı gizle" onclick={() => (hidden = true)}><Icon name="x" size={11} /></button>
     {#if playing && embed.embedUrl && !embed.audioUrl}
-      <iframe class="audio-embed" src={embed.embedUrl} title={embed.title} allow="autoplay; encrypted-media" loading="lazy"></iframe>
+      <iframe class="audio-embed" src={embed.embedUrl} title={embed.title} sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media" loading="lazy"></iframe>
     {/if}
   </div>
   {/if}

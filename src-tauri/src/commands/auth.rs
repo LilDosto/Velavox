@@ -173,6 +173,26 @@ fn account_deletion_confirmed(error: &VeilError) -> bool {
     matches!(error, VeilError::ServerError { code: 404 })
 }
 
+/// Strict username validator: 2-32 ASCII `[a-z0-9_-]` characters so usernames
+/// can never inject PostgREST query filter metacharacters.
+pub(crate) fn validate_new_username(raw: &str) -> VeilResult<String> {
+    let clean = raw.trim().to_lowercase();
+    if clean.len() < 2 || clean.len() > 32 {
+        return Err(VeilError::InvalidInput(
+            "Kullanıcı adı 2 ile 32 karakter arasında olmalıdır.".into(),
+        ));
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(VeilError::InvalidInput(
+            "Kullanıcı adı yalnızca harf, rakam, '_' ve '-' içerebilir.".into(),
+        ));
+    }
+    Ok(clean)
+}
+
 /// Create a new identity (first-time setup or clean reset)
 /// Returns the recovery code ONCE — user must store it safely
 #[tauri::command]
@@ -180,10 +200,7 @@ pub async fn create_identity(
     input: CreateIdentityInput,
     state: State<'_, AppState>,
 ) -> Result<IdentityResponse, VeilError> {
-    let clean_username = input.username.trim().to_lowercase();
-    if clean_username.len() < 2 || clean_username.len() > 32 {
-        return Err(VeilError::InvalidInput("Kullanıcı adı 2 ile 32 karakter arasında olmalıdır.".into()));
-    }
+    let clean_username = validate_new_username(&input.username)?;
     if input.passphrase.len() < 8 {
         return Err(VeilError::InvalidInput("Parola en az 8 karakter olmalıdır.".into()));
     }
@@ -203,14 +220,12 @@ pub async fn create_identity(
 
     // Kullanıcı adı benzersizliği kontrolü (Supabase public.users)
     if config::configured("VEILANON_SUPABASE_URL") {
-        let rows: Vec<serde_json::Value> = state
-            .network
-            .read()
-            .await
-            .api
+        let encoded_username = super::spaces::encode_postgrest_value(&clean_username);
+        let api = state.network.read().await.api_snapshot();
+        let rows: Vec<serde_json::Value> = api
             .select(
                 "users",
-                &format!("username=eq.{}", clean_username),
+                &format!("username=eq.{}", encoded_username),
                 None,
                 Some(1),
             )
@@ -223,9 +238,14 @@ pub async fn create_identity(
         }
     }
 
-    // Deterministik anahtar ve Supabase kimlik türetimi
-    let (device_identity, db_key, recovery_entropy, auth_password) =
-        crate::crypto::derive_identity_bundle(&clean_username, &input.passphrase)?;
+    // Deterministik anahtar ve Supabase kimlik türetimi (Argon2id offloaded to blocking pool)
+    let (device_identity, db_key, recovery_entropy, auth_password) = {
+        let u = clean_username.clone();
+        let p = input.passphrase.clone();
+        tokio::task::spawn_blocking(move || crate::crypto::derive_identity_bundle(&u, &p))
+            .await
+            .map_err(|_| VeilError::KeyDerivationError)??
+    };
     let (dh_priv, sign_priv) = device_identity.export_private_bytes();
     let public = device_identity.public_identity()?;
     let recovery_code = format_recovery_code(&recovery_entropy);
@@ -243,15 +263,19 @@ pub async fn create_identity(
             "username": clean_username,
             "display_name": initial_display_name,
         });
-        let auth = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            state.network.read().await.api.sign_up_with_metadata(&auth_email, &auth_password, signup_meta),
-        )
-        .await;
+        let auth = {
+            let api = state.network.read().await.api_snapshot();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                api.sign_up_with_metadata(&auth_email, &auth_password, signup_meta),
+            )
+            .await
+        };
 
         match auth {
             Ok(Ok(auth)) => {
                 if let Ok(uid) = Uuid::parse_str(&auth.user.id) {
+                    bump_auth_session_gen();
                     auth_user_id = Some(uid);
                     let mut network = state.network.write().await;
                     network.api.set_access_token(auth.access_token.clone());
@@ -262,15 +286,19 @@ pub async fn create_identity(
             }
             Ok(Err(_)) => {
                 // Eğer GoTrue auth.users katmanında kullanıcı zaten varsa, aynı deterministik parola ile oturum açmayı dene
-                let sign_in_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
-                    state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
-                )
-                .await;
+                let sign_in_res = {
+                    let api = state.network.read().await.api_snapshot();
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        api.sign_in_with_password(&auth_email, &auth_password),
+                    )
+                    .await
+                };
 
                 match sign_in_res {
                     Ok(Ok(auth)) => {
                         if let Ok(uid) = Uuid::parse_str(&auth.user.id) {
+                            bump_auth_session_gen();
                             auth_user_id = Some(uid);
                             let mut network = state.network.write().await;
                             network.api.set_access_token(auth.access_token.clone());
@@ -294,19 +322,24 @@ pub async fn create_identity(
         }
     }
 
-    // Yeni kimlik anahtarlarını kaydetmeden önce eski anahtarlık kaydını temizle
-    let _ = state.keystore.delete_keys();
-    let _ = state.keystore.clear_auto_unlock();
-
+    // Yeni kimlik anahtarlarını kaydetmeden önce eski anahtarlık kaydını temizle (offload OS keyring + Argon2)
     let key_bundle = DecryptedKeyBundle {
         dh_private: dh_priv,
         signing_private: sign_priv,
         db_key,
         recovery_entropy,
     };
-
-    // Save to OS keychain (encrypted with passphrase-derived key)
-    state.keystore.save_keys(&input.passphrase, &key_bundle)?;
+    {
+        let ks = state.keystore.clone();
+        let pass = input.passphrase.clone();
+        tokio::task::spawn_blocking(move || -> VeilResult<()> {
+            let _ = ks.delete_keys();
+            let _ = ks.clear_auto_unlock();
+            ks.save_keys(&pass, &key_bundle)
+        })
+        .await
+        .map_err(|_| VeilError::KeyDerivationError)??;
+    }
 
     // Keep the DB key in memory for column encryption
     state.set_db_key(db_key).await;
@@ -380,11 +413,12 @@ pub async fn create_identity(
     }
 
     // Store identity in app state
+    state.set_signed_out(false);
     *state.identity.write().await = Some(identity.clone());
 
     if let Some(token) = state.supabase_refresh_token.read().await.clone() {
         let db = state.db.read().await;
-        if let Err(e) = db.save_supabase_refresh_token(&identity.id, &token) {
+        if let Err(e) = db.save_supabase_refresh_token(&identity.id, &token, Some(&db_key)) {
             warn!("Failed to persist supabase refresh token on create: {}", e);
         }
     }
@@ -468,7 +502,12 @@ pub async fn login_with_credentials(
             .await
             .map(|identity| identity.username.to_lowercase());
         if stored_username.as_deref() == Some(clean_username.as_str()) {
-            state.keystore.load_keys(&input.passphrase).ok()
+            let ks = state.keystore.clone();
+            let pass = input.passphrase.clone();
+            tokio::task::spawn_blocking(move || ks.load_keys(&pass).ok())
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         }
@@ -476,14 +515,21 @@ pub async fn login_with_credentials(
 
     let (device_identity, db_key, recovery_entropy, auth_password) = if let Some(bundle) = local_bundle {
         let device_identity = DeviceIdentity::from_bytes(bundle.dh_private, bundle.signing_private);
-        let auth_password = crate::crypto::derive_identity_bundle_from_recovery(
-            &clean_username,
-            &bundle.recovery_entropy,
-        )?
+        let u = clean_username.clone();
+        let rec_entropy = bundle.recovery_entropy;
+        let auth_password = tokio::task::spawn_blocking(move || {
+            crate::crypto::derive_identity_bundle_from_recovery(&u, &rec_entropy)
+        })
+        .await
+        .map_err(|_| VeilError::KeyDerivationError)??
         .2;
         (device_identity, bundle.db_key, bundle.recovery_entropy, auth_password)
     } else {
-        crate::crypto::derive_identity_bundle(&clean_username, &input.passphrase)?
+        let u = clean_username.clone();
+        let p = input.passphrase.clone();
+        tokio::task::spawn_blocking(move || crate::crypto::derive_identity_bundle(&u, &p))
+            .await
+            .map_err(|_| VeilError::KeyDerivationError)??
     };
     let (dh_priv, sign_priv) = device_identity.export_private_bytes();
     let public = device_identity.public_identity()?;
@@ -502,24 +548,34 @@ pub async fn login_with_credentials(
 
     if config::configured("VEILANON_SUPABASE_URL") {
         // Authenticate with GoTrue password
-        let auth_res = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
-        )
-        .await;
+        let auth_res = {
+            let api = state.network.read().await.api_snapshot();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                api.sign_in_with_password(&auth_email, &auth_password),
+            )
+            .await
+        };
 
         // Legacy accounts whose server password predates the entropy-derived
         // scheme: retry once with the passphrase-derived secret (only computed
         // after a rejection, since Argon2 is expensive).
         let auth_res = match &auth_res {
             Ok(Err(VeilError::InvalidInput(_))) => {
-                if let Ok((_, _, _, legacy_password)) =
-                    crate::crypto::derive_identity_bundle(&clean_username, &input.passphrase)
-                {
+                let u = clean_username.clone();
+                let p = input.passphrase.clone();
+                let legacy = tokio::task::spawn_blocking(move || {
+                    crate::crypto::derive_identity_bundle(&u, &p)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                if let Some((_, _, _, legacy_password)) = legacy {
                     if legacy_password != auth_password {
+                        let api = state.network.read().await.api_snapshot();
                         tokio::time::timeout(
                             std::time::Duration::from_secs(10),
-                            state.network.read().await.api.sign_in_with_password(&auth_email, &legacy_password),
+                            api.sign_in_with_password(&auth_email, &legacy_password),
                         )
                         .await
                     } else {
@@ -534,6 +590,7 @@ pub async fn login_with_credentials(
 
         match auth_res {
             Ok(Ok(auth)) => {
+                bump_auth_session_gen();
                 if let Ok(uid) = Uuid::parse_str(&auth.user.id) {
                     auth_user_id = Some(uid);
                 }
@@ -580,9 +637,9 @@ pub async fn login_with_credentials(
                 remote_profile = Some((un, disp, av, ban, grad));
             } else {
                 // Ensure the public.users row exists immediately so other users can find this account
-                let network = state.network.read().await;
+                let api = state.network.read().await.api_snapshot();
                 let _ = upsert_remote_user_resilient(
-                    &network.api,
+                    &api,
                     uid,
                     &clean_username,
                     &clean_username,
@@ -609,8 +666,15 @@ pub async fn login_with_credentials(
                 "Bu cihazda kayıtlı kimlik bulunamadı. Lütfen önce kimlik oluşturun.".into(),
             ));
         }
-        // Parola doğrulaması: keystore'daki master key'i çözmeyi dene
-        if let Err(_) = state.keystore.load_keys(&input.passphrase) {
+        // Parola doğrulaması: keystore'daki master key'i çözmeyi dene (non-blocking)
+        let loaded_offline = {
+            let ks = state.keystore.clone();
+            let pass = input.passphrase.clone();
+            tokio::task::spawn_blocking(move || ks.load_keys(&pass))
+                .await
+                .map_err(|_| VeilError::KeyDerivationError)?
+        };
+        if loaded_offline.is_err() {
             // Fallback: deterministik türetim ile yerel public key eşleşiyor mu?
             let db = state.db.read().await;
             let stored: Option<(String, String)> = db
@@ -698,12 +762,19 @@ pub async fn login_with_credentials(
         super::activity_history::reset_backfill_state();
     }
 
-    // Yeni oturum anahtarlarını kaydetmeden önce eski anahtarlık kaydını temizle
-    let _ = state.keystore.delete_keys();
-    let _ = state.keystore.clear_auto_unlock();
+    // Yeni oturum anahtarlarını kaydetmeden önce eski anahtarlık kaydını temizle (non-blocking)
+    {
+        let ks = state.keystore.clone();
+        let pass = input.passphrase.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = ks.delete_keys();
+            let _ = ks.clear_auto_unlock();
+            let _ = ks.save_keys(&pass, &key_bundle);
+        })
+        .await;
+    }
 
-    // 3. Save keys to OS keychain for quick local unlock
-    let _ = state.keystore.save_keys(&input.passphrase, &key_bundle);
+    bump_auth_session_gen();
 
     // 4. Set state keys
     state.set_db_key(db_key).await;
@@ -860,19 +931,21 @@ pub async fn login_with_credentials(
         }
     }
 
+    state.set_signed_out(false);
     *state.identity.write().await = Some(identity.clone());
 
     if let Some(token) = state.supabase_refresh_token.read().await.clone() {
         let db = state.db.read().await;
-        let _ = db.save_supabase_refresh_token(&identity.id, &token);
+        let _ = db.save_supabase_refresh_token(&identity.id, &token, Some(&db_key));
     }
 
     let id_arc = state.identity.clone();
     let db_arc = state.db.clone();
+    let db_key_arc = state.db_key.clone();
     let net_arc = state.network.clone();
     let tok_arc = state.supabase_refresh_token.clone();
     tokio::spawn(async move {
-        bind_control_plane_handles(id_arc, db_arc, net_arc, tok_arc).await;
+        bind_control_plane_handles(id_arc, db_arc, db_key_arc, net_arc, tok_arc).await;
     });
 
     info!("Identity logged in with credentials for user: {}", identity.username);
@@ -1061,9 +1134,9 @@ pub async fn update_profile(
         // clients on the old handle. Require this mirror to land too, or roll
         // the Auth email/password back so both sides stay on the old name.
         let mirrored = {
-            let network = state.network.read().await;
+            let api = state.network.read().await.api_snapshot();
             upsert_remote_user_resilient(
-                &network.api,
+                &api,
                 &identity_id,
                 &target_username,
                 display_name,
@@ -1318,6 +1391,7 @@ async fn update_remote_auth_identity(
     let auth = match refresh_session_shared(
         Some(identity.id),
         &state.db,
+        &state.db_key,
         &state.network,
         &state.supabase_refresh_token,
         true,
@@ -1456,10 +1530,10 @@ pub async fn check_username_available(
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        if let Ok(users) = network.api.select::<serde_json::Value>(
+        let api = state.network.read().await.api_snapshot();
+        if let Ok(users) = api.select::<serde_json::Value>(
             "users",
-            &format!("username=eq.{}", u),
+            &format!("username=eq.{}", super::spaces::encode_postgrest_value(&u)),
             None,
             Some(10),
         ).await {
@@ -1489,14 +1563,21 @@ pub async fn load_identity(
     check_attempts(&state)?;
 
     debug!("load_identity: loading keys");
-    let keys = match state.keystore.load_keys(&passphrase) {
+    let loaded_keys = {
+        let ks = state.keystore.clone();
+        let pass = passphrase.clone();
+        tokio::task::spawn_blocking(move || ks.load_keys(&pass))
+            .await
+            .map_err(|_| VeilError::KeyDerivationError)?
+    };
+    let keys = match loaded_keys {
         Ok(keys) => keys,
         Err(_) => {
             // Deterministik HKDF yedeği: Cihaz tuzu/anahtarlık değişmiş veya hesap başka cihazda oluşturulmuş olsa bile,
             // yerel veritabanındaki kullanıcı adı ve açık anahtarla eşleşiyorsa parolanın doğruluğunu teyit et ve anahtarları yükle.
-            let fallback_bundle = {
+            let un_opt: Option<(String, String)> = {
                 let db = state.db.read().await;
-                let un_opt: Option<(String, String)> = db.query_row(
+                db.query_row(
                     "SELECT username, dh_public_key FROM local_identity LIMIT 1",
                     [],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -1506,11 +1587,15 @@ pub async fn load_identity(
                         [],
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                     ).ok()
-                });
+                })
+            };
 
-                if let Some((un, stored_pub_key)) = un_opt {
-                    let clean_un = un.trim().to_lowercase();
-                    if let Ok((dev, db_k, rec_entropy, _)) = crate::crypto::derive_identity_bundle(&clean_un, &passphrase) {
+            let fallback_bundle = if let Some((un, stored_pub_key)) = un_opt {
+                let clean_un = un.trim().to_lowercase();
+                let pass = passphrase.clone();
+                let ks = state.keystore.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok((dev, db_k, rec_entropy, _)) = crate::crypto::derive_identity_bundle(&clean_un, &pass) {
                         if let Ok(pub_id) = dev.public_identity() {
                             if pub_id.dh_public_key == stored_pub_key {
                                 let (dh_p, sign_p) = dev.export_private_bytes();
@@ -1520,20 +1605,18 @@ pub async fn load_identity(
                                     db_key: db_k,
                                     recovery_entropy: rec_entropy,
                                 };
-                                let _ = state.keystore.save_keys(&passphrase, &bundle);
-                                Some(bundle)
-                            } else {
-                                None
+                                let _ = ks.save_keys(&pass, &bundle);
+                                return Some(bundle);
                             }
-                        } else {
-                            None
                         }
-                    } else {
-                        None
                     }
-                } else {
                     None
-                }
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
             };
 
             if let Some(bundle) = fallback_bundle {
@@ -1578,11 +1661,14 @@ pub async fn load_identity(
         )?
         .2;
 
-        let mut auth_check = tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
-        )
-        .await;
+        let mut auth_check = {
+            let api = state.network.read().await.api_snapshot();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                api.sign_in_with_password(&auth_email, &auth_password),
+            )
+            .await
+        };
 
         // Legacy accounts whose keystore entropy does not match the password
         // the server knows: retry once with the passphrase-derived secret.
@@ -1592,9 +1678,10 @@ pub async fn load_identity(
             {
                 if legacy_password != auth_password {
                     auth_password = legacy_password;
+                    let api = state.network.read().await.api_snapshot();
                     auth_check = tokio::time::timeout(
                         std::time::Duration::from_secs(6),
-                        state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
+                        api.sign_in_with_password(&auth_email, &auth_password),
                     )
                     .await;
                 }
@@ -1603,6 +1690,7 @@ pub async fn load_identity(
 
         match auth_check {
             Ok(Ok(auth)) => {
+                bump_auth_session_gen();
                 {
                     let mut network = state.network.write().await;
                     network.api.set_access_token(auth.access_token.clone());
@@ -1610,8 +1698,9 @@ pub async fn load_identity(
                     network.realtime.force_reconnect();
                     *state.supabase_refresh_token.write().await = Some(auth.refresh_token.clone());
                 }
+                let db_key = state.get_db_key().await;
                 let db = state.db.read().await;
-                let _ = db.save_supabase_refresh_token(&id, &auth.refresh_token);
+                let _ = db.save_supabase_refresh_token(&id, &auth.refresh_token, db_key.as_ref());
                 drop(db);
 
                 // Başka cihazda güncellenen profil alanlarını (avatar/banner/ad) çek ve yerel DB'ye yansıt.
@@ -1720,9 +1809,9 @@ pub async fn load_identity(
                     }
                 } else {
                     // public.users satırı eksikse hemen oluştur (arkadaş aramalarında bulunabilsin)
-                    let network = state.network.read().await;
+                    let api = state.network.read().await.api_snapshot();
                     let _ = upsert_remote_user_resilient(
-                        &network.api,
+                        &api,
                         &id,
                         &username,
                         &display_name,
@@ -1747,6 +1836,7 @@ pub async fn load_identity(
                     );
                     let _ = state.keystore.clear_auto_unlock();
                     let _ = state.keystore.delete_keys();
+                    state.set_signed_out(true);
                     state.clear_db_key().await;
                     *state.identity.write().await = None;
                     *state.device_identity.write().await = None;
@@ -1797,16 +1887,18 @@ pub async fn load_identity(
         created_at: chrono::Utc::now(),
         device_id,
     };
+    state.set_signed_out(false);
     *state.identity.write().await = Some(identity);
     *state.device_identity.write().await = Some(device_identity);
 
     debug!("load_identity: binding control plane in background");
     let id_arc = state.identity.clone();
     let db_arc = state.db.clone();
+    let db_key_arc = state.db_key.clone();
     let net_arc = state.network.clone();
     let tok_arc = state.supabase_refresh_token.clone();
     tokio::spawn(async move {
-        bind_control_plane_handles(id_arc, db_arc, net_arc, tok_arc).await;
+        bind_control_plane_handles(id_arc, db_arc, db_key_arc, net_arc, tok_arc).await;
     });
 
     info!("Identity loaded for user: {}", username);
@@ -1842,16 +1934,24 @@ pub async fn load_identity(
 /// Attempt to auto-unlock the identity using the saved OS keychain token.
 #[tauri::command]
 pub async fn try_auto_unlock(state: State<'_, AppState>) -> Result<Option<IdentityResponse>, VeilError> {
-    if let Some(passphrase) = state.keystore.load_auto_unlock() {
+    let saved_pass = {
+        let ks = state.keystore.clone();
+        tokio::task::spawn_blocking(move || ks.load_auto_unlock())
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(passphrase) = saved_pass {
         debug!("try_auto_unlock: found saved passphrase in OS keychain, attempting unlock");
         match load_identity(passphrase, state.clone()).await {
             Ok(resp) => Ok(Some(resp)),
             Err(e) => {
                 warn!("try_auto_unlock: failed to unlock with saved token: {:?}", e);
-                let _ = state.keystore.clear_auto_unlock();
-                if matches!(e, VeilError::IdentityNotFound | VeilError::InvalidPassphrase) {
-                    let _ = state.keystore.delete_keys();
-                }
+                // Only clear the stale auto-unlock token; NEVER delete local
+                // `identity_keys` / `kdf_salt.bin` so the user can still unlock
+                // manually with their passphrase.
+                let ks = state.keystore.clone();
+                let _ = tokio::task::spawn_blocking(move || ks.clear_auto_unlock()).await;
                 Ok(None)
             }
         }
@@ -1869,12 +1969,21 @@ pub async fn set_auto_unlock(
 ) -> Result<(), VeilError> {
     if enabled {
         let pass = passphrase.ok_or_else(|| VeilError::InvalidInput("Passphrase required to enable auto-unlock".into()))?;
-        // Verify passphrase first
-        let _ = state.keystore.load_keys(&pass)?;
-        state.keystore.save_auto_unlock(&pass)?;
+        // Verify passphrase and persist auto-unlock off the async executor
+        let ks = state.keystore.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), VeilError> {
+            let _ = ks.load_keys(&pass)?;
+            ks.save_auto_unlock(&pass)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| VeilError::KeyDerivationError)??;
         info!("Auto-unlock enabled and saved");
     } else {
-        state.keystore.clear_auto_unlock()?;
+        let ks = state.keystore.clone();
+        tokio::task::spawn_blocking(move || ks.clear_auto_unlock())
+            .await
+            .map_err(|_| VeilError::KeyDerivationError)??;
         info!("Auto-unlock disabled and cleared");
     }
     Ok(())
@@ -1920,18 +2029,29 @@ pub async fn recover_identity(
         }
 
         if config::configured("VEILANON_SUPABASE_URL") {
-            let (_dev_id, _db_key, auth_password) =
-                crate::crypto::derive_identity_bundle_from_recovery(&clean_un, &entropy)?;
+            let (_dev_id, _db_key, auth_password) = {
+                let u = clean_un.clone();
+                let ent = entropy;
+                tokio::task::spawn_blocking(move || {
+                    crate::crypto::derive_identity_bundle_from_recovery(&u, &ent)
+                })
+                .await
+                .map_err(|_| VeilError::KeyDerivationError)??
+            };
 
             let auth_email = auth_email_for(&clean_un);
-            let auth_res = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
-            )
-            .await;
+            let auth_res = {
+                let api = state.network.read().await.api_snapshot();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    api.sign_in_with_password(&auth_email, &auth_password),
+                )
+                .await
+            };
 
             match auth_res {
                 Ok(Ok(auth)) => {
+                    bump_auth_session_gen();
                     authenticated_user_id = Uuid::parse_str(&auth.user.id).ok();
                     let mut network = state.network.write().await;
                     network.api.set_access_token(auth.access_token.clone());
@@ -1947,12 +2067,18 @@ pub async fn recover_identity(
                 }
             }
 
-            // Derive the NEW identity bundle from the new passphrase
-            let (new_dev, new_db_k, new_rec_entropy, new_auth_password) =
-                crate::crypto::derive_identity_bundle(&clean_un, &new_passphrase)?;
+            // Derive the NEW identity bundle from the new passphrase off the async executor
+            let (new_dev, new_db_k, new_rec_entropy, new_auth_password) = {
+                let u = clean_un.clone();
+                let p = new_passphrase.clone();
+                tokio::task::spawn_blocking(move || crate::crypto::derive_identity_bundle(&u, &p))
+                    .await
+                    .map_err(|_| VeilError::KeyDerivationError)??
+            };
 
             // Update GoTrue password on Supabase with the new auth password so cross-device login works
-            let _ = state.network.read().await.api.update_user_password(&new_auth_password).await;
+            let api = state.network.read().await.api_snapshot();
+            let _ = api.update_user_password(&new_auth_password).await;
 
             let (dh_priv, sign_priv) = new_dev.export_private_bytes();
             let bundle = DecryptedKeyBundle {
@@ -1961,10 +2087,26 @@ pub async fn recover_identity(
                 db_key: new_db_k,
                 recovery_entropy: new_rec_entropy,
             };
-            state.keystore.save_keys(&new_passphrase, &bundle)?;
+            let bundle = {
+                let ks = state.keystore.clone();
+                let p = new_passphrase.clone();
+                tokio::task::spawn_blocking(move || -> Result<DecryptedKeyBundle, VeilError> {
+                    ks.save_keys(&p, &bundle)?;
+                    Ok(bundle)
+                })
+                .await
+                .map_err(|_| VeilError::KeyDerivationError)??
+            };
             (bundle, Some(format_recovery_code(&new_rec_entropy)))
         } else if state.keystore.has_identity() {
-            let k = state.keystore.recover_keys(&recovery_code, &new_passphrase)?;
+            let k = {
+                let ks = state.keystore.clone();
+                let rc = recovery_code.clone();
+                let np = new_passphrase.clone();
+                tokio::task::spawn_blocking(move || ks.recover_keys(&rc, &np))
+                    .await
+                    .map_err(|_| VeilError::KeyDerivationError)??
+            };
             let db = state.db.read().await;
             let local_un: Option<String> = db
                 .query_row("SELECT username FROM local_identity LIMIT 1", [], |r| r.get(0))
@@ -1983,7 +2125,15 @@ pub async fn recover_identity(
             return Err(VeilError::InvalidRecoveryCode);
         }
     } else if state.keystore.has_identity() {
-        match state.keystore.recover_keys(&recovery_code, &new_passphrase) {
+        let recovered = {
+            let ks = state.keystore.clone();
+            let rc = recovery_code.clone();
+            let np = new_passphrase.clone();
+            tokio::task::spawn_blocking(move || ks.recover_keys(&rc, &np))
+                .await
+                .map_err(|_| VeilError::KeyDerivationError)?
+        };
+        match recovered {
             Ok(k) => (k, None),
             Err(_) => {
                 record_failure(&state);
@@ -1998,6 +2148,8 @@ pub async fn recover_identity(
     };
 
     reset_attempts(&state);
+    // Clear any stale auto-unlock entry encrypted under the old passphrase.
+    let _ = state.keystore.clear_auto_unlock();
 
     // Keep the DB key in memory for column encryption; bundle zeroizes on drop
     state.set_db_key(keys.db_key).await;
@@ -2077,7 +2229,8 @@ pub async fn recover_identity(
         // the (possibly adopted) identity id so the next cold start reuses this
         // session instead of signing in again.
         if let Some(token) = state.supabase_refresh_token.read().await.clone() {
-            let _ = db.save_supabase_refresh_token(&id, &token);
+            let db_key = state.get_db_key().await;
+            let _ = db.save_supabase_refresh_token(&id, &token, db_key.as_ref());
         }
     }
 
@@ -2107,15 +2260,17 @@ pub async fn recover_identity(
         created_at: chrono::Utc::now(),
         device_id,
     };
+    state.set_signed_out(false);
     *state.identity.write().await = Some(identity);
     *state.device_identity.write().await = Some(device_identity);
 
     let id_arc = state.identity.clone();
     let db_arc = state.db.clone();
+    let db_key_arc = state.db_key.clone();
     let net_arc = state.network.clone();
     let tok_arc = state.supabase_refresh_token.clone();
     tokio::spawn(async move {
-        bind_control_plane_handles(id_arc, db_arc, net_arc, tok_arc).await;
+        bind_control_plane_handles(id_arc, db_arc, db_key_arc, net_arc, tok_arc).await;
     });
 
     info!("Identity recovered for user: {}", final_username);
@@ -2258,6 +2413,23 @@ struct SessionRefreshGate {
     last_access_token: std::sync::Mutex<Option<String>>,
 }
 
+/// Monotonic auth-session generation counter bumped on sign-out, reset, and
+/// account login/recovery so an in-flight 401 refresh can NEVER install stale
+/// tokens onto a signed-out or switched session.
+static AUTH_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bump_auth_session_gen() -> u64 {
+    AUTH_SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub(crate) fn current_auth_session_gen() -> u64 {
+    AUTH_SESSION_GEN.load(Ordering::SeqCst)
+}
+
+pub(crate) fn should_abort_stale_refresh(captured_gen: u64, current_gen: u64) -> bool {
+    captured_gen != current_gen
+}
+
 static SESSION_REFRESH: Lazy<SessionRefreshGate> = Lazy::new(|| SessionRefreshGate {
     epoch: AtomicU64::new(0),
     gate: tokio::sync::Mutex::new(()),
@@ -2299,6 +2471,7 @@ enum RefreshOutcome {
 async fn refresh_session_shared(
     identity_id: Option<Uuid>,
     db_arc: &std::sync::Arc<tokio::sync::RwLock<crate::db::Database>>,
+    db_key_arc: &std::sync::Arc<tokio::sync::RwLock<Option<[u8; 32]>>>,
     network_arc: &std::sync::Arc<tokio::sync::RwLock<crate::network::NetworkManager>>,
     refresh_token_arc: &std::sync::Arc<tokio::sync::RwLock<Option<String>>>,
     bypass_waiter_cache: bool,
@@ -2307,20 +2480,32 @@ async fn refresh_session_shared(
         return RefreshOutcome::Failed;
     }
 
+    let db_key = *db_key_arc.read().await;
+
     // Fail fast (without the gate) when there is no refresh token at all.
     let mut has_candidate = refresh_token_arc.read().await.is_some();
     if !has_candidate {
         if let Some(id) = identity_id {
             let db = db_arc.read().await;
-            has_candidate = db.supabase_refresh_token(&id).ok().flatten().is_some();
+            has_candidate = db
+                .supabase_refresh_token(&id, db_key.as_ref())
+                .ok()
+                .flatten()
+                .is_some();
         }
     }
     if !has_candidate {
         return RefreshOutcome::Failed;
     }
 
+    let captured_gen = current_auth_session_gen();
     let seen_epoch = SESSION_REFRESH.epoch.load(Ordering::SeqCst);
     let _gate = SESSION_REFRESH.gate.lock().await;
+
+    if should_abort_stale_refresh(captured_gen, current_auth_session_gen()) {
+        debug!("Aborting queued Supabase session refresh after sign-out/account switch");
+        return RefreshOutcome::Failed;
+    }
 
     if !bypass_waiter_cache && SESSION_REFRESH.epoch.load(Ordering::SeqCst) != seen_epoch {
         return RefreshOutcome::AlreadyRefreshed;
@@ -2332,7 +2517,7 @@ async fn refresh_session_shared(
     if refresh_token.is_none() {
         if let Some(id) = identity_id {
             let db = db_arc.read().await;
-            refresh_token = db.supabase_refresh_token(&id).ok().flatten();
+            refresh_token = db.supabase_refresh_token(&id, db_key.as_ref()).ok().flatten();
         }
     }
     let Some(refresh_token) = refresh_token else {
@@ -2342,11 +2527,16 @@ async fn refresh_session_shared(
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         async {
-            let network = network_arc.read().await;
-            network.api.refresh_access_token(&refresh_token).await
+            let api = network_arc.read().await.api_snapshot();
+            api.refresh_access_token(&refresh_token).await
         },
     )
     .await;
+
+    if should_abort_stale_refresh(captured_gen, current_auth_session_gen()) {
+        debug!("Discarding completed Supabase session refresh after sign-out/account switch");
+        return RefreshOutcome::Failed;
+    }
 
     match result {
         Ok(Ok(auth)) => {
@@ -2360,8 +2550,13 @@ async fn refresh_session_shared(
             let fresh_refresh_token = auth.refresh_token.clone();
             *refresh_token_arc.write().await = Some(fresh_refresh_token.clone());
             if let Some(id) = identity_id {
+                let latest_db_key = *db_key_arc.read().await;
                 let db = db_arc.read().await;
-                let _ = db.save_supabase_refresh_token(&id, &fresh_refresh_token);
+                let _ = db.save_supabase_refresh_token(
+                    &id,
+                    &fresh_refresh_token,
+                    latest_db_key.as_ref(),
+                );
             }
             SESSION_REFRESH.epoch.fetch_add(1, Ordering::SeqCst);
             debug!("Supabase session refreshed successfully");
@@ -2386,6 +2581,7 @@ pub(crate) async fn force_refresh_supabase_session(state: &AppState) -> bool {
         refresh_session_shared(
             identity_id,
             &state.db,
+            &state.db_key,
             &state.network,
             &state.supabase_refresh_token,
             false,
@@ -2437,6 +2633,7 @@ where
 pub async fn bind_control_plane_handles(
     identity_arc: std::sync::Arc<tokio::sync::RwLock<Option<crate::models::Identity>>>,
     db_arc: std::sync::Arc<tokio::sync::RwLock<crate::db::Database>>,
+    db_key_arc: std::sync::Arc<tokio::sync::RwLock<Option<[u8; 32]>>>,
     network_arc: std::sync::Arc<tokio::sync::RwLock<crate::network::NetworkManager>>,
     supabase_refresh_token_arc: std::sync::Arc<tokio::sync::RwLock<Option<String>>>,
 ) {
@@ -2455,6 +2652,7 @@ pub async fn bind_control_plane_handles(
         match refresh_session_shared(
             Some(identity.id),
             &db_arc,
+            &db_key_arc,
             &network_arc,
             &supabase_refresh_token_arc,
             false,
@@ -2567,6 +2765,7 @@ pub async fn bind_control_plane_handles(
             refresh_session_shared(
                 Some(identity.id),
                 &db_arc,
+                &db_key_arc,
                 &network_arc,
                 &supabase_refresh_token_arc,
                 true,
@@ -2594,6 +2793,7 @@ pub async fn bind_control_plane_handles(
             refresh_session_shared(
                 Some(identity.id),
                 &db_arc,
+                &db_key_arc,
                 &network_arc,
                 &supabase_refresh_token_arc,
                 true,
@@ -2620,6 +2820,7 @@ pub async fn bind_control_plane(state: &AppState) {
     bind_control_plane_handles(
         state.identity.clone(),
         state.db.clone(),
+        state.db_key.clone(),
         state.network.clone(),
         state.supabase_refresh_token.clone(),
     )
@@ -2633,28 +2834,41 @@ pub async fn verify_passphrase(
     state: State<'_, AppState>,
 ) -> Result<bool, VeilError> {
     check_attempts(&state)?;
-    let mut verified = state.keystore.load_keys(&passphrase).is_ok();
+    let mut verified = {
+        let ks = state.keystore.clone();
+        let pass = passphrase.clone();
+        tokio::task::spawn_blocking(move || ks.load_keys(&pass).is_ok())
+            .await
+            .unwrap_or(false)
+    };
 
-    // Fallback: deterministic verification via username + passphrase
+    // Fallback: deterministic verification via username + passphrase (Argon2id on blocking pool)
     if !verified {
         if let Some(identity) = state.get_or_restore_identity().await {
             let clean_un = identity.username.trim().to_lowercase();
-            if let Ok((dev, db_key, rec_entropy, _)) = crate::crypto::derive_identity_bundle(&clean_un, &passphrase) {
-                if let Ok(pub_id) = dev.public_identity() {
-                    if pub_id.dh_public_key == identity.identity_key_public {
-                        verified = true;
-                        // Re-sync keystore bundle for future unlocks
-                        let (dh_priv, sign_priv) = dev.export_private_bytes();
-                        let bundle = DecryptedKeyBundle {
-                            dh_private: dh_priv,
-                            signing_private: sign_priv,
-                            db_key,
-                            recovery_entropy: rec_entropy,
-                        };
-                        let _ = state.keystore.save_keys(&passphrase, &bundle);
+            let expected_pub = identity.identity_key_public.clone();
+            let ks = state.keystore.clone();
+            let pass = passphrase.clone();
+            verified = tokio::task::spawn_blocking(move || {
+                if let Ok((dev, db_key, rec_entropy, _)) = crate::crypto::derive_identity_bundle(&clean_un, &pass) {
+                    if let Ok(pub_id) = dev.public_identity() {
+                        if pub_id.dh_public_key == expected_pub {
+                            let (dh_priv, sign_priv) = dev.export_private_bytes();
+                            let bundle = DecryptedKeyBundle {
+                                dh_private: dh_priv,
+                                signing_private: sign_priv,
+                                db_key,
+                                recovery_entropy: rec_entropy,
+                            };
+                            let _ = ks.save_keys(&pass, &bundle);
+                            return true;
+                        }
                     }
                 }
-            }
+                false
+            })
+            .await
+            .unwrap_or(false);
         }
     }
 
@@ -2676,6 +2890,8 @@ pub async fn verify_passphrase(
 #[tauri::command]
 pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError> {
     reset_attempts(&state);
+    bump_auth_session_gen();
+    state.set_signed_out(true);
     *state.identity.write().await = None;
     *state.device_identity.write().await = None;
     {
@@ -2714,6 +2930,8 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
     )
     .await;
     reset_attempts(&state);
+    bump_auth_session_gen();
+    state.set_signed_out(true);
     *state.identity.write().await = None;
     *state.device_identity.write().await = None;
     {
@@ -3035,27 +3253,42 @@ pub async fn get_recovery_code(
     passphrase: String,
     state: State<'_, AppState>,
 ) -> Result<String, VeilError> {
-    if let Ok(keys) = state.keystore.load_keys(&passphrase) {
+    let loaded = {
+        let ks = state.keystore.clone();
+        let pass = passphrase.clone();
+        tokio::task::spawn_blocking(move || ks.load_keys(&pass))
+            .await
+            .map_err(|_| VeilError::KeyDerivationError)?
+    };
+    if let Ok(keys) = loaded {
         return Ok(format_recovery_code(&keys.recovery_entropy));
     }
 
     let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
     let clean_un = identity.username.trim().to_lowercase();
-    let (dev, db_key, rec_entropy, _) = crate::crypto::derive_identity_bundle(&clean_un, &passphrase)
-        .map_err(|_| VeilError::InvalidPassphrase)?;
-    let pub_id = dev.public_identity().map_err(|_| VeilError::InvalidPassphrase)?;
-    if pub_id.dh_public_key != identity.identity_key_public {
-        return Err(VeilError::InvalidPassphrase);
-    }
-    let (dh_priv, sign_priv) = dev.export_private_bytes();
-    let bundle = DecryptedKeyBundle {
-        dh_private: dh_priv,
-        signing_private: sign_priv,
-        db_key,
-        recovery_entropy: rec_entropy,
-    };
-    let _ = state.keystore.save_keys(&passphrase, &bundle);
-    Ok(format_recovery_code(&rec_entropy))
+    let expected_pub = identity.identity_key_public.clone();
+    let ks = state.keystore.clone();
+    let rec_code = tokio::task::spawn_blocking(move || -> Result<String, VeilError> {
+        let (dev, db_key, rec_entropy, _) =
+            crate::crypto::derive_identity_bundle(&clean_un, &passphrase)
+                .map_err(|_| VeilError::InvalidPassphrase)?;
+        let pub_id = dev.public_identity().map_err(|_| VeilError::InvalidPassphrase)?;
+        if pub_id.dh_public_key != expected_pub {
+            return Err(VeilError::InvalidPassphrase);
+        }
+        let (dh_priv, sign_priv) = dev.export_private_bytes();
+        let bundle = DecryptedKeyBundle {
+            dh_private: dh_priv,
+            signing_private: sign_priv,
+            db_key,
+            recovery_entropy: rec_entropy,
+        };
+        let _ = ks.save_keys(&passphrase, &bundle);
+        Ok(format_recovery_code(&rec_entropy))
+    })
+    .await
+    .map_err(|_| VeilError::KeyDerivationError)??;
+    Ok(rec_code)
 }
 
 /// Get current device information
@@ -3107,7 +3340,10 @@ fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilError> {
+fn resolve_image_bytes(
+    path_or_data: &str,
+    data_dir: Option<&std::path::Path>,
+) -> Result<(Vec<u8>, String), VeilError> {
     let bytes = if path_or_data.starts_with("data:image/") {
         let (_, b64) = path_or_data
             .split_once(',')
@@ -3115,10 +3351,8 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
         B64.decode(b64)
             .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?
     } else {
-        if path_or_data.contains("..") || path_or_data.contains('\0') {
-            return Err(VeilError::InvalidInput("Geçersiz görsel dosya yolu.".into()));
-        }
-        let ext = std::path::Path::new(path_or_data)
+        let safe_path = super::files::validate_readable_user_file(path_or_data, data_dir)?;
+        let ext = safe_path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
@@ -3128,13 +3362,13 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
                 "Desteklenmeyen dosya uzantısı (PNG, JPG, GIF veya WEBP olmalıdır).".into(),
             ));
         }
-        let meta = std::fs::metadata(path_or_data).map_err(VeilError::FileError)?;
+        let meta = std::fs::metadata(&safe_path).map_err(VeilError::FileError)?;
         if meta.len() == 0 || meta.len() > MAX_PROFILE_IMAGE_BYTES as u64 {
             return Err(VeilError::InvalidInput(
                 "Görsel boyutu 1 byte ile 10 MB arasında olmalıdır.".into(),
             ));
         }
-        std::fs::read(path_or_data).map_err(VeilError::FileError)?
+        std::fs::read(&safe_path).map_err(VeilError::FileError)?
     };
     if bytes.is_empty() || bytes.len() > MAX_PROFILE_IMAGE_BYTES {
         return Err(VeilError::InvalidInput(
@@ -3252,6 +3486,7 @@ async fn access_token_for_storage(state: &AppState) -> Option<String> {
     match refresh_session_shared(
         identity_id,
         &state.db,
+        &state.db_key,
         &state.network,
         &state.supabase_refresh_token,
         false,
@@ -3292,7 +3527,8 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
         (identity.id, identity.username.clone(), identity.display_name.clone(), identity.avatar_hash.clone())
     };
 
-    let (bytes, ext) = resolve_image_bytes(&path)?;
+    let data_dir = state.app.path().app_data_dir().ok();
+    let (bytes, ext) = resolve_image_bytes(&path, data_dir.as_deref())?;
 
     let avatars_dir = media_dir(&state.app, "avatars")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
@@ -3312,25 +3548,20 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let remote_res = async {
-            {
-                let network = state.network.read().await;
-                network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await?;
-                network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await?;
-            }
-            let network = state.network.read().await;
-            network
-                .api
-                .upsert(
-                    "users",
-                    &serde_json::json!({
-                        "id": identity_id.to_string(),
-                        "username": username,
-                        "display_name": display_name,
-                        "avatar_hash": hash,
-                    }),
-                    "id",
-                )
-                .await
+            let api = state.network.read().await.api_snapshot();
+            api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await?;
+            api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await?;
+            api.upsert(
+                "users",
+                &serde_json::json!({
+                    "id": identity_id.to_string(),
+                    "username": username,
+                    "display_name": display_name,
+                    "avatar_hash": hash,
+                }),
+                "id",
+            )
+            .await
         }
         .await;
         if let Err(err) = remote_res {
@@ -3362,7 +3593,8 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
         (identity.id, identity.username.clone(), identity.display_name.clone(), identity.banner_hash.clone())
     };
 
-    let (bytes, ext) = resolve_image_bytes(&path)?;
+    let data_dir = state.app.path().app_data_dir().ok();
+    let (bytes, ext) = resolve_image_bytes(&path, data_dir.as_deref())?;
 
     let banners_dir = media_dir(&state.app, "banners")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
@@ -3382,25 +3614,20 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let remote_res = async {
-            {
-                let network = state.network.read().await;
-                network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await?;
-                network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await?;
-            }
-            let network = state.network.read().await;
-            network
-                .api
-                .upsert(
-                    "users",
-                    &serde_json::json!({
-                        "id": identity_id.to_string(),
-                        "username": username,
-                        "display_name": display_name,
-                        "banner_hash": hash,
-                    }),
-                    "id",
-                )
-                .await
+            let api = state.network.read().await.api_snapshot();
+            api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await?;
+            api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await?;
+            api.upsert(
+                "users",
+                &serde_json::json!({
+                    "id": identity_id.to_string(),
+                    "username": username,
+                    "display_name": display_name,
+                    "banner_hash": hash,
+                }),
+                "id",
+            )
+            .await
         }
         .await;
         if let Err(err) = remote_res {
@@ -3503,11 +3730,9 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo
         let rows: Vec<serde_json::Value> = tokio::time::timeout(
             std::time::Duration::from_secs(7),
             async {
-                let network = state.network.read().await;
+                let api = state.network.read().await.api_snapshot();
                 let filter = format!("user_id=eq.{}&select=id,name,created_at", my_id);
-                network
-                    .api
-                    .select("devices", &filter, Some("created_at.asc"), Some(100))
+                api.select("devices", &filter, Some("created_at.asc"), Some(100))
                     .await
             },
         )
@@ -3568,11 +3793,8 @@ pub async fn revoke_session(device_id: String, state: State<'_, AppState>) -> Re
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        network
-            .api
-            .delete("devices", &format!("id=eq.{}", device_id))
-            .await?;
+        let api = state.network.read().await.api_snapshot();
+        api.delete("devices", &format!("id=eq.{}", device_id)).await?;
     }
 
     info!("Session revoked"); // device_id intentionally not logged
@@ -3817,5 +4039,35 @@ mod tests {
             .query_row("SELECT pair_key FROM dm_pairs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pair_key, format!("{new_s}:peer"));
+    }
+
+    #[test]
+    fn username_validator_blocks_postgrest_metacharacters() {
+        assert_eq!(validate_new_username("  Lil_Dosto-1 ").unwrap(), "lil_dosto-1");
+        for bad in [
+            "a",
+            "user,or(id.eq.1)",
+            "user.name",
+            "user&select=*",
+            "user=admin",
+            "user space",
+            "user*wild",
+            &"x".repeat(33),
+        ] {
+            assert!(
+                validate_new_username(bad).is_err(),
+                "expected invalid/injected username `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn m10a_auth_session_generation_aborts_stale_refresh_after_sign_out() {
+        let gen_before = current_auth_session_gen();
+        assert!(!should_abort_stale_refresh(gen_before, current_auth_session_gen()));
+        let gen_after = bump_auth_session_gen();
+        assert!(gen_after > gen_before);
+        assert!(should_abort_stale_refresh(gen_before, current_auth_session_gen()));
+        assert!(!should_abort_stale_refresh(gen_after, current_auth_session_gen()));
     }
 }

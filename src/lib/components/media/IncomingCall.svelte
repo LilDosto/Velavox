@@ -1,11 +1,11 @@
 <script lang="ts">
   import { incomingCall, callStore } from '$lib/stores/call';
-  import { mediaStore } from '$lib/stores/media';
+  import { mediaInServerVoiceStore } from '$lib/stores/mediaLiveState';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
 
   const call = $derived($incomingCall);
-  const inServerVoice = $derived($mediaStore.isInCall && $mediaStore.callMode === 'voice_channel');
+  const inServerVoice = $derived($mediaInServerVoiceStore);
   let busy = $state(false);
 
   async function accept() {

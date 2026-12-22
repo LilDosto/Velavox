@@ -19,6 +19,7 @@ export default defineConfig(async () => ({
       output: {
         manualChunks: (id /*: string*/) => {
           if (id.includes('node_modules/livekit-client')) return 'livekit';
+          if (id.includes('node_modules/hls.js')) return 'hls';
           if (id.includes('node_modules/@tauri-apps')) return 'tauri';
           if (id.includes('node_modules/svelte')) return 'svelte';
           if (id.includes('node_modules/@mediapipe')) return 'mediapipe';

@@ -10,7 +10,7 @@ import {
   type UpdateProgress,
 } from '$lib/utils/updater';
 import { toastStore } from '$lib/stores/notifications';
-import { mediaStore } from '$lib/stores/media';
+import { mediaCallActiveStore, getLoadedMediaStore } from '$lib/stores/mediaLiveState';
 import { openExternalUrl } from '$lib/utils/openExternal';
 
 export type UpdaterStatus =
@@ -122,14 +122,14 @@ function createUpdaterStore() {
 
   /** In a voice/video call the update is installed quietly and waits for the call to end. */
   function inCall(): boolean {
-    return Boolean(get(mediaStore).isInCall);
+    return Boolean(get(mediaCallActiveStore));
   }
 
   function watchCallEnd() {
     if (readyWatchStarted) return;
     readyWatchStarted = true;
-    const unsubscribe = mediaStore.subscribe((media) => {
-      if (!media.isInCall && get(store).status === 'ready') {
+    const unsubscribe = mediaCallActiveStore.subscribe((active) => {
+      if (!active && get(store).status === 'ready') {
         unsubscribe();
         readyWatchStarted = false;
         void restartApplication().catch(() => {});
@@ -392,7 +392,13 @@ function createUpdaterStore() {
       if (inCall()) {
         toastStore.info('Sesli görüşme kapatılıyor, güncelleme hazırlanıyor…');
         try {
-          await mediaStore.leaveVoice();
+          const loaded = getLoadedMediaStore();
+          if (loaded) {
+            await loaded.leaveVoice();
+          } else {
+            const { mediaStore } = await import('$lib/stores/media');
+            await mediaStore.leaveVoice();
+          }
         } catch {
           // Continue; the installer still replaces the app.
         }

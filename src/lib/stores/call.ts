@@ -16,8 +16,12 @@
 import { writable, get } from 'svelte/store';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
-import { RoomEvent, type Room } from 'livekit-client';
-import { mediaStore } from './media';
+import type { Room } from 'livekit-client';
+import {
+  getLoadedMediaStore,
+  onMediaStoreLoaded,
+  type MediaStoreBridge,
+} from './mediaLiveState';
 import { authStore } from './auth';
 import { uiStore } from './ui';
 import { spaceStore } from './spaces';
@@ -25,6 +29,7 @@ import { toastStore } from './notifications';
 import { humanizeError } from '$lib/utils/humanizeError';
 import { settingsApi } from '$lib/api/tauri';
 import { startRing, stopRing } from '$lib/utils/soundEngine';
+import { registerSessionCleanup } from './sessionCleanup';
 
 export interface IncomingCall {
   channelId: string;
@@ -50,9 +55,13 @@ interface ActiveCall {
   callId: string | null;
 }
 
+const PARTICIPANT_DISCONNECTED_EVENT = 'participantDisconnected';
+
 let unlisten: (() => void) | null = null;
 let ringTimer: ReturnType<typeof setTimeout> | null = null;
+let mediaLoadUnsubscribe: (() => void) | null = null;
 let mediaUnsubscribe: (() => void) | null = null;
+let initialized = false;
 let activeCall: ActiveCall | null = null;
 let connectingCall: ActiveCall | null = null;
 let connectingCancelled = false;
@@ -60,6 +69,33 @@ let watchedRoom: Room | null = null;
 let roomUnsubscribe: (() => void) | null = null;
 let closingLocally = false;
 const handledInvites = new Map<string, number>();
+
+async function ensureMediaStoreLoaded(): Promise<MediaStoreBridge> {
+  const loaded = getLoadedMediaStore();
+  if (loaded) return loaded;
+  const mod = await import('./media');
+  return mod.mediaStore;
+}
+
+function getMediaSnapshot(): {
+  isInCall: boolean;
+  callMode: string;
+  channelId: string | null;
+  isCameraOn: boolean;
+  directCallPeerId: string | null;
+} {
+  const m = getLoadedMediaStore();
+  if (!m) {
+    return {
+      isInCall: false,
+      callMode: 'idle',
+      channelId: null,
+      isCameraOn: false,
+      directCallPeerId: null,
+    };
+  }
+  return get(m);
+}
 
 function currentUserId(): string | null {
   return get(authStore).identity?.id ?? null;
@@ -134,10 +170,12 @@ function sendSignal(
 function resolveActiveCall(): ActiveCall | null {
   if (activeCall) return activeCall;
   if (connectingCall) return connectingCall;
-  const direct = mediaStore.getDirectCallInfo();
+  const m = getLoadedMediaStore();
+  if (!m) return null;
+  const direct = m.getDirectCallInfo();
   if (direct) return direct;
-  const state = get(mediaStore);
-  const peer = mediaStore.getCallPeerId();
+  const state = get(m);
+  const peer = m.getCallPeerId();
   if (state.isInCall && state.callMode === 'direct_call' && state.channelId && peer) {
     return { channelId: state.channelId, peerId: peer, video: state.isCameraOn, callId: null };
   }
@@ -156,7 +194,12 @@ function closeCallLocally(): boolean {
   activeCall = null;
   connectingCall = null;
   connectingCancelled = true;
-  void mediaStore.leaveVoice().catch(() => {}).finally(() => {
+  const m = getLoadedMediaStore();
+  if (!m) {
+    closingLocally = false;
+    return true;
+  }
+  void m.leaveVoice().catch(() => {}).finally(() => {
     closingLocally = false;
   });
   return true;
@@ -174,7 +217,8 @@ function teardownRoomWatch() {
 
 /** End the call when the only remote participant (the 1:1 peer) leaves. */
 function watchRoom() {
-  const room = mediaStore.getRoom();
+  const m = getLoadedMediaStore();
+  const room = (m?.getRoom() ?? null) as Room | null;
   if (room === watchedRoom) return;
   teardownRoomWatch();
   watchedRoom = room;
@@ -182,7 +226,7 @@ function watchRoom() {
 
   const onParticipantDisconnected = (participant: { identity: string }) => {
     // Stale room (we switched channels / are tearing down) must not end a call.
-    if (mediaStore.getRoom() !== room) return;
+    if (getLoadedMediaStore()?.getRoom() !== room) return;
     // `resolveActiveCall()` also covers the caller, whose peer id lives in the
     // media store rather than in `activeCall`.
     if (!resolveActiveCall()) return;
@@ -195,12 +239,20 @@ function watchRoom() {
     toastStore.info('Karşı taraf aramadan ayrıldı.');
   };
 
-  room.on(RoomEvent.ParticipantDisconnected, onParticipantDisconnected);
-  roomUnsubscribe = () => room.off(RoomEvent.ParticipantDisconnected, onParticipantDisconnected);
+  (room as unknown as { on: (ev: string, cb: (p: { identity: string }) => void) => void }).on(
+    PARTICIPANT_DISCONNECTED_EVENT,
+    onParticipantDisconnected,
+  );
+  roomUnsubscribe = () =>
+    (room as unknown as { off: (ev: string, cb: (p: { identity: string }) => void) => void }).off(
+      PARTICIPANT_DISCONNECTED_EVENT,
+      onParticipantDisconnected,
+    );
 }
 
 /** Keep local call bookkeeping in sync with the media store. */
-function syncCallState(state = get(mediaStore)): void {
+function syncCallState(state = getMediaSnapshot()): void {
+  const m = getLoadedMediaStore();
   if (!state.isInCall || state.callMode !== 'direct_call') {
     // Any local teardown we did not originate (tray, a store-level leave, a
     // failed join, a channel switch) still has to tell the peer. `end()` and
@@ -209,7 +261,7 @@ function syncCallState(state = get(mediaStore)): void {
     if (activeCall && !connectingCall) {
       const call = activeCall;
       activeCall = null;
-      if (!call.callId || !mediaStore.wasDirectCallTimedOut(call.callId)) {
+      if (!call.callId || !m?.wasDirectCallTimedOut(call.callId)) {
         sendSignal('call_end', call.channelId, call.peerId, call.video, call.callId);
       }
     }
@@ -222,8 +274,8 @@ function syncCallState(state = get(mediaStore)): void {
     activeCall = null;
   }
   if (!activeCall) {
-    const direct = mediaStore.getDirectCallInfo();
-    const peer = direct?.peerId ?? state.directCallPeerId ?? mediaStore.getCallPeerId();
+    const direct = m?.getDirectCallInfo() ?? null;
+    const peer = direct?.peerId ?? state.directCallPeerId ?? m?.getCallPeerId() ?? null;
     if (peer && state.channelId) {
       activeCall = {
         channelId: state.channelId,
@@ -251,13 +303,13 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
 
   if (type === 'call_invite') {
     if (targetId !== me || !channelId) return;
-    const current = get(mediaStore);
+    const current = getMediaSnapshot();
 
     // Glare: both sides initiated a 1:1 call on the exact same DM channel simultaneously.
     if (current.isInCall && current.callMode === 'direct_call' && current.channelId === channelId) {
       markInviteHandled(callId, channelId, fromUserId);
       closeBanner();
-      mediaStore.markDirectCallConnected(channelId);
+      getLoadedMediaStore()?.markDirectCallConnected(channelId);
       sendSignal('call_accept', channelId, fromUserId, video, callId);
       if (!activeCall) {
         activeCall = { channelId, peerId: fromUserId, video, callId };
@@ -337,20 +389,20 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
 
   if (type === 'call_accept') {
     if (targetId && targetId !== me) return;
-    const current = get(mediaStore);
+    const current = getMediaSnapshot();
     if (!current.isInCall || current.callMode !== 'direct_call' || current.channelId !== channelId) {
       return;
     }
     const expected = resolveActiveCall()?.peerId ?? null;
     if (expected && fromUserId !== expected) return;
-    mediaStore.markDirectCallConnected(channelId);
+    getLoadedMediaStore()?.markDirectCallConnected(channelId);
     return;
   }
 
   if (type === 'call_decline') {
     if (targetId && targetId !== me) return;
     markInviteHandled(callId, channelId, fromUserId);
-    const current = get(mediaStore);
+    const current = getMediaSnapshot();
     if (!current.isInCall || current.callMode !== 'direct_call' || current.channelId !== channelId) {
       return;
     }
@@ -387,7 +439,7 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
       }
       return;
     }
-    const current = get(mediaStore);
+    const current = getMediaSnapshot();
     if (!current.isInCall || current.callMode !== 'direct_call' || current.channelId !== channelId) {
       return;
     }
@@ -402,30 +454,44 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
 export const callStore = {
   /** Whether this client is currently in or connecting to a 1:1 direct call. */
   hasActiveDirectCall(): boolean {
-    return Boolean(activeCall || connectingCall || mediaStore.getDirectCallInfo());
+    return Boolean(activeCall || connectingCall || getLoadedMediaStore()?.getDirectCallInfo());
   },
 
   /** Attach the realtime listener (idempotent, Tauri only). */
   async init(): Promise<void> {
-    if (mediaUnsubscribe || !('__TAURI_INTERNALS__' in window)) return;
-    mediaUnsubscribe = mediaStore.subscribe((state) => syncCallState(state));
-    syncCallState();
+    if (initialized || !('__TAURI_INTERNALS__' in window)) return;
+    initialized = true;
+    mediaLoadUnsubscribe = onMediaStoreLoaded((m) => {
+      if (mediaUnsubscribe) mediaUnsubscribe();
+      mediaUnsubscribe = m.subscribe((state) => syncCallState(state));
+      syncCallState(get(m));
+    });
     try {
-      unlisten = await listen<Record<string, unknown>>('veilanon:broadcast', (event) =>
+      const fn = await listen<Record<string, unknown>>('veilanon:broadcast', (event) =>
         handleBroadcast(event.payload),
       );
+      if (!initialized) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     } catch (err) {
       console.warn('[call] realtime listener unavailable:', err);
     }
   },
 
   dispose(): void {
+    initialized = false;
     closeBanner();
     teardownRoomWatch();
     activeCall = null;
     connectingCall = null;
     connectingCancelled = false;
     handledInvites.clear();
+    if (mediaLoadUnsubscribe) {
+      mediaLoadUnsubscribe();
+      mediaLoadUnsubscribe = null;
+    }
     if (mediaUnsubscribe) {
       mediaUnsubscribe();
       mediaUnsubscribe = null;
@@ -436,6 +502,16 @@ export const callStore = {
       } catch { /* already detached */ }
       unlisten = null;
     }
+  },
+
+  /** Reset call session state on sign-out without detaching the root broadcast listener. */
+  resetSession(): void {
+    closeBanner();
+    teardownRoomWatch();
+    connectingCancelled = true;
+    connectingCall = null;
+    activeCall = null;
+    handledInvites.clear();
   },
 
   /** Accept the ringing invite: hydrate/unhide DM, leave any server voice, join DM room. */
@@ -464,18 +540,23 @@ export const callStore = {
       }
 
       uiStore.navigateDm(call.channelId);
-      const joined = await mediaStore.acceptDirectCall(
+      const media = await ensureMediaStoreLoaded();
+      if (connectingCancelled) {
+        connectingCall = null;
+        return;
+      }
+      const joined = await media.acceptDirectCall(
         call.fromUserId,
         call.channelId,
         call.video,
         call.callId,
       );
-      const live = get(mediaStore);
+      const live = get(media);
       if (connectingCancelled || !joined || !live.isInCall || live.channelId !== call.channelId) {
         const shouldTeardown = connectingCancelled && live.isInCall && live.channelId === call.channelId;
         connectingCall = null;
         if (shouldTeardown) {
-          await mediaStore.leaveVoice().catch(() => {});
+          await media.leaveVoice().catch(() => {});
         }
         return;
       }
@@ -518,6 +599,11 @@ export const callStore = {
     connectingCall = null;
     activeCall = null;
     teardownRoomWatch();
-    void mediaStore.leaveVoice();
+    const m = getLoadedMediaStore();
+    if (m) void m.leaveVoice();
   },
 };
+
+registerSessionCleanup('call', () => {
+  callStore.resetSession();
+});

@@ -1,6 +1,6 @@
 [package]
 name = "ld-chat"
-version = "1.3.1"
+version = "1.4.0"
 description = "Velavox — Privacy-first, end-to-end encrypted desktop voice and chat app"
 authors = ["LilDosto"]
 license = "AGPL-3.0-or-later"
@@ -83,8 +83,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # â”€â”€ OS Keychain (Credential Store) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native", "sync-secret-service", "crypto-rust"] }
 
-# â”€â”€ HTTP Client â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# HTTP Client
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "multipart", "socks"] }
+bytes = "1"
 url = "2"
 psl = "2"
 
@@ -118,7 +119,7 @@ webview2-com = "0.39"
 windows-core = "0.62"
 windows-future = "0.3"
 # SMTC (Windows.Media.Control) for "Şu An Dinliyor" rich presence.
-windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_System_Com", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default = ["custom-protocol"]

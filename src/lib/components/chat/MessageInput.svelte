@@ -10,9 +10,16 @@
   import { open, type DialogFilter } from '@tauri-apps/plugin-dialog';
   import Icon, { type IconName } from '../ui/Icon.svelte';
   import Avatar from '../ui/Avatar.svelte';
-  import EmojiGifPicker from './EmojiGifPicker.svelte';
-  import GifPicker from './GifPicker.svelte';
   import type { GiphyGif } from '$lib/utils/giphy';
+
+  let gifPickerPromise: Promise<typeof import('./GifPicker.svelte')> | null = null;
+  function loadGifPicker() {
+    return (gifPickerPromise ??= import('./GifPicker.svelte'));
+  }
+  let emojiGifPickerPromise: Promise<typeof import('./EmojiGifPicker.svelte')> | null = null;
+  function loadEmojiGifPicker() {
+    return (emojiGifPickerPromise ??= import('./EmojiGifPicker.svelte'));
+  }
   import { draftStore } from '$lib/stores/drafts';
   import { extractImageFromClipboard } from '$lib/utils/clipboard';
   import type { Message } from '$lib/stores/messages';
@@ -337,7 +344,8 @@
   $effect(() => {
     const nextChannel = channelId;
     if (nextChannel !== activeTrackedChannel) {
-      // 1. Save draft and stop typing for the channel we are leaving
+      // 1. Cancel any active voice recording silently and save draft for leaving channel
+      cancelVoiceRecording(true);
       if (activeTrackedChannel) {
         draftStore.setDraft(activeTrackedChannel, content, ui.replyTo, pendingFiles);
         stopTypingNow(activeTrackedChannel);
@@ -402,7 +410,26 @@
     };
   });
 
+  let inputDestroyed = false;
+  let recordingStream: MediaStream | null = null;
+  let startingVoice = false;
+  let recordingGen = 0;
+
   onDestroy(() => {
+    inputDestroyed = true;
+    cancelVoiceRecording(true);
+    if (recordingStream) {
+      recordingStream.getTracks().forEach((t) => t.stop());
+      recordingStream = null;
+    }
+    if (typingTimer) {
+      clearTimeout(typingTimer);
+      typingTimer = null;
+    }
+    if (linkPreviewDebounce) {
+      clearTimeout(linkPreviewDebounce);
+      linkPreviewDebounce = null;
+    }
     if (activeTrackedChannel) {
       draftStore.setDraft(activeTrackedChannel, content, ui.replyTo, pendingFiles);
       stopTypingNow(activeTrackedChannel);
@@ -876,9 +903,17 @@
   }
 
   async function startVoiceRecording() {
-    if (isRecordingVoice || uploading) return;
+    if (isRecordingVoice || startingVoice || uploading || inputDestroyed) return;
+    startingVoice = true;
+    const gen = ++recordingGen;
+    const targetChannelId = channelId;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (inputDestroyed || gen !== recordingGen || channelId !== targetChannelId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      recordingStream = stream;
       audioChunks = [];
       const mimeType = MediaRecorder.isTypeSupported('audio/webm')
         ? 'audio/webm'
@@ -887,26 +922,38 @@
         : 'audio/ogg';
       const recorder = new MediaRecorder(stream, { mimeType });
       recorder.ondataavailable = (e) => {
+        if (gen !== recordingGen) return;
         if (e.data && e.data.size > 0) {
           audioChunks.push(e.data);
         }
       };
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        if (recordingStream === stream) recordingStream = null;
         if (voiceInterval) {
           clearInterval(voiceInterval);
           voiceInterval = null;
         }
-        if (audioChunks.length === 0) return;
+        if (inputDestroyed || gen !== recordingGen || channelId !== targetChannelId || audioChunks.length === 0) {
+          audioChunks = [];
+          return;
+        }
         const blob = new Blob(audioChunks, { type: mimeType });
         audioChunks = [];
         uploading = true;
         try {
           const arrayBuf = await blob.arrayBuffer();
+          if (inputDestroyed || gen !== recordingGen || channelId !== targetChannelId) return;
           const bytes = new Uint8Array(arrayBuf);
           const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('mp4') ? 'mp4' : 'ogg';
           const fileName = `ses-kaydi-${Date.now()}.${ext}`;
-          const info = await fileApi.uploadBytes({ bytes, channelId, fileName, mimeTypeHint: mimeType });
+          const info = await fileApi.uploadBytes({
+            bytes,
+            channelId: targetChannelId,
+            fileName,
+            mimeTypeHint: mimeType,
+          });
+          if (inputDestroyed || gen !== recordingGen || channelId !== targetChannelId) return;
           pendingFiles = [
             ...pendingFiles,
             {
@@ -920,7 +967,9 @@
           syncDraft();
           toastStore.success('Ses kaydı eklendi — oynatıp sonra Gönder ile iletebilirsin.');
         } catch {
-          toastStore.error('Ses kaydı yüklenemedi.');
+          if (!inputDestroyed && gen === recordingGen && channelId === targetChannelId) {
+            toastStore.error('Ses kaydı yüklenemedi.');
+          }
           return;
         } finally {
           uploading = false;
@@ -934,7 +983,11 @@
         voiceDuration += 1;
       }, 1000);
     } catch {
-      toastStore.error('Mikrofon erişimi sağlanamadı.');
+      if (!inputDestroyed && gen === recordingGen) {
+        toastStore.error('Mikrofon erişimi sağlanamadı.');
+      }
+    } finally {
+      startingVoice = false;
     }
   }
 
@@ -949,13 +1002,25 @@
     }
   }
 
-  function cancelVoiceRecording() {
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-      mediaRecorder.ondataavailable = null;
-      mediaRecorder.onstop = () => {
-        mediaRecorder?.stream?.getTracks().forEach((t) => t.stop());
+  function cancelVoiceRecording(silent = false) {
+    const wasActive = Boolean(isRecordingVoice || startingVoice || mediaRecorder || recordingStream);
+    recordingGen++;
+    startingVoice = false;
+    if (mediaRecorder) {
+      const rec = mediaRecorder;
+      mediaRecorder = null;
+      rec.ondataavailable = null;
+      rec.onstop = () => {
+        rec.stream?.getTracks().forEach((t) => t.stop());
       };
-      mediaRecorder.stop();
+      if (rec.state !== 'inactive') {
+        try { rec.stop(); } catch { /* best effort */ }
+      }
+      rec.stream?.getTracks().forEach((t) => t.stop());
+    }
+    if (recordingStream) {
+      recordingStream.getTracks().forEach((t) => t.stop());
+      recordingStream = null;
     }
     audioChunks = [];
     isRecordingVoice = false;
@@ -963,7 +1028,9 @@
       clearInterval(voiceInterval);
       voiceInterval = null;
     }
-    toastStore.info('Ses kaydı iptal edildi.');
+    if (!silent && wasActive) {
+      toastStore.info('Ses kaydı iptal edildi.');
+    }
   }
 
   function formatDuration(sec: number): string {
@@ -1238,7 +1305,7 @@
         class="btn-icon veil-voice-cancel-btn"
         title="Kaydı iptal et"
         aria-label="Kaydı iptal et"
-        onclick={cancelVoiceRecording}
+        onclick={() => cancelVoiceRecording(false)}
       >
         <Icon name="trash" size={16} />
       </button>
@@ -1331,11 +1398,13 @@
           }}
         >GIF</button>
         {#if gifPickerOpen}
-          <GifPicker
-            anchorEl={gifBtnEl}
-            onSelect={pickGif}
-            onClose={() => (gifPickerOpen = false)}
-          />
+          {#await loadGifPicker() then { default: GifPicker }}
+            <GifPicker
+              anchorEl={gifBtnEl}
+              onSelect={pickGif}
+              onClose={() => (gifPickerOpen = false)}
+            />
+          {/await}
         {/if}
 
         <div class="veil-eg-wrap">
@@ -1358,12 +1427,14 @@
             <Icon name="smile" size={17} />
           </button>
           {#if pickerOpen}
-            <EmojiGifPicker
-              anchorEl={emojiBtnEl}
-              onPickEmoji={insertEmoji}
-              onPickGif={insertGif}
-              onClose={() => (pickerOpen = false)}
-            />
+            {#await loadEmojiGifPicker() then { default: EmojiGifPicker }}
+              <EmojiGifPicker
+                anchorEl={emojiBtnEl}
+                onPickEmoji={insertEmoji}
+                onPickGif={insertGif}
+                onClose={() => (pickerOpen = false)}
+              />
+            {/await}
           {/if}
         </div>
 

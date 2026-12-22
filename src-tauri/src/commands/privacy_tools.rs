@@ -47,22 +47,19 @@ pub struct LinkPreviewResult {
 
 // ── HTTP Client Helper ───────────────────────────────────────────────────────
 
-pub fn build_privacy_client(timeout_secs: u64) -> VeilResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many redirects")
-            } else if let Err(err) = super::embeds::validate_public_url_host(attempt.url()) {
-                attempt.error(err.to_string())
-            } else {
-                attempt.follow()
-            }
-        }))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 LDChat/1.0")
-        .build()
-        .map_err(VeilError::NetworkError)
+static SHARED_PRIVACY_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
+    once_cell::sync::Lazy::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 LDChat/1.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+
+pub fn build_privacy_client(_timeout_secs: u64) -> VeilResult<reqwest::Client> {
+    Ok(SHARED_PRIVACY_CLIENT.clone())
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -395,8 +392,27 @@ pub async fn fetch_link_preview(url: String) -> VeilResult<LinkPreviewResult> {
         .await
         .map_err(|_| VeilError::Network("Önizleme kuyruğu kapalı.".into()))?;
 
-    let client = build_privacy_client(5)?;
-    let resp = client.get(trimmed).send().await.map_err(VeilError::NetworkError)?;
+    let resp = match super::embeds::send_public_get_pinned(
+        trimmed,
+        std::time::Duration::from_secs(5),
+        &[],
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(VeilError::InvalidInput(_)) => {
+            return Ok(LinkPreviewResult {
+                url: trimmed.into(),
+                title: None,
+                description: None,
+                image: None,
+                site_name: None,
+                favicon: None,
+                is_safe: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     if !resp.status().is_success() {
         return Ok(LinkPreviewResult {
             url: trimmed.into(),
@@ -478,13 +494,28 @@ pub async fn fetch_link_preview(url: String) -> VeilResult<LinkPreviewResult> {
     })
 }
 
+/// Strictly allow probing ONLY loopback addresses so a compromised WebView
+/// cannot use `probe_local_port` as a LAN/internal TCP port scanner.
+pub(crate) fn normalize_loopback_probe_host(host: &str) -> Option<&'static str> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed == "127.0.0.1" || trimmed.eq_ignore_ascii_case("localhost") {
+        Some("127.0.0.1")
+    } else if trimmed == "::1" || trimmed == "[::1]" {
+        Some("[::1]")
+    } else {
+        None
+    }
+}
+
 /// Pre-flight probe: is a local proxy/tunnel port accepting connections?
 #[tauri::command]
 pub async fn probe_local_port(host: String, port: u16) -> bool {
     use tokio::net::TcpStream;
     use tokio::time::{timeout, Duration};
 
-    let target = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let Some(target) = normalize_loopback_probe_host(&host) else {
+        return false;
+    };
     let addr = format!("{}:{}", target, port);
     matches!(timeout(Duration::from_millis(1500), TcpStream::connect(&addr)).await, Ok(Ok(_)))
 }
@@ -538,5 +569,30 @@ mod tests {
         let (title, desc, _, _, _) = extract_html_meta(html);
         assert_eq!(title.as_deref(), Some("LD Chat Messenger"));
         assert_eq!(desc.as_deref(), Some("Encrypted communication"));
+    }
+
+    #[test]
+    fn probe_local_port_allows_only_loopback_hosts() {
+        assert_eq!(normalize_loopback_probe_host(""), Some("127.0.0.1"));
+        assert_eq!(normalize_loopback_probe_host("127.0.0.1"), Some("127.0.0.1"));
+        assert_eq!(normalize_loopback_probe_host("LOCALHOST"), Some("127.0.0.1"));
+        assert_eq!(normalize_loopback_probe_host("::1"), Some("[::1]"));
+        assert_eq!(normalize_loopback_probe_host("[::1]"), Some("[::1]"));
+
+        for forbidden in [
+            "0.0.0.0",
+            "192.168.1.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "127.0.0.2",
+            "example.com",
+            "127.0.0.1:8080",
+        ] {
+            assert_eq!(
+                normalize_loopback_probe_host(forbidden),
+                None,
+                "expected non-loopback host `{forbidden}` to be rejected"
+            );
+        }
     }
 }

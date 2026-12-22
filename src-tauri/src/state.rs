@@ -4,7 +4,7 @@
 //! Raw key material is NOT stored here — it lives in KeyStore only.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -36,6 +36,10 @@ pub struct AppState {
     /// Drives escalating lockout for brute-force resistance; resets on
     /// successful unlock, sign_out, or process restart.
     pub failed_attempts: AtomicU32,
+    /// Set `true` by `sign_out` / `reset_identity` and cleared only by explicit
+    /// login/unlock/create/recover so background loops (`ActivityEngine`, queue
+    /// flush, presence heartbeat) cannot silently restore a signed-out session.
+    pub signed_out: AtomicBool,
     /// Persisted Supabase anonymous-session refresh token (mirror of the
     /// local_identity column). Lets bind_control_plane reuse the SAME
     /// anonymous user across restarts instead of creating a new one.
@@ -394,6 +398,7 @@ impl AppState {
             settings: Arc::new(RwLock::new(settings)),
             db_key: Arc::new(RwLock::new(None)),
             failed_attempts: AtomicU32::new(0),
+            signed_out: AtomicBool::new(false),
             supabase_refresh_token: Arc::new(RwLock::new(None)),
             role_members_modified: Arc::new(RwLock::new(HashMap::new())),
             spaces_modified: Arc::new(RwLock::new(HashMap::new())),
@@ -406,8 +411,20 @@ impl AppState {
         *self.db_key.read().await
     }
 
+    /// Mark whether the user explicitly signed out (prevents background auto-restore).
+    pub fn set_signed_out(&self, signed_out: bool) {
+        self.signed_out.store(signed_out, Ordering::SeqCst);
+    }
+
+    pub fn is_signed_out(&self) -> bool {
+        self.signed_out.load(Ordering::SeqCst)
+    }
+
     /// Get the current authenticated identity, or restore from local SQLite database if available
     pub async fn get_or_restore_identity(&self) -> Option<Identity> {
+        if self.is_signed_out() {
+            return None;
+        }
         let current = self.identity.read().await.clone();
         if current.is_some() {
             return current;
@@ -768,5 +785,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b7_and_b8_sign_out_and_auto_unlock_invariants() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let state_src = std::fs::read_to_string(root.join("src/state.rs")).unwrap();
+        let restore_start = state_src.find("pub async fn get_or_restore_identity").unwrap();
+        let restore_slice = &state_src[restore_start..restore_start + 260];
+        assert!(
+            restore_slice.contains("if self.is_signed_out()"),
+            "B7: get_or_restore_identity must short-circuit when signed_out is set"
+        );
+
+        let auth_src = std::fs::read_to_string(root.join("src/commands/auth.rs")).unwrap();
+
+        // B7: sign_out and reset_identity must set signed_out = true.
+        let sign_out_start = auth_src.find("pub async fn sign_out").unwrap();
+        let sign_out_slice = &auth_src[sign_out_start..sign_out_start + 500];
+        assert!(sign_out_slice.contains("state.set_signed_out(true)"));
+
+        // B8: try_auto_unlock must NEVER call delete_keys() on failure.
+        let auto_start = auth_src.find("pub async fn try_auto_unlock").unwrap();
+        let auto_end = auth_src.find("pub async fn set_auto_unlock").unwrap();
+        let auto_slice = &auth_src[auto_start..auto_end];
+        assert!(
+            !auto_slice.contains("delete_keys"),
+            "B8: try_auto_unlock must never delete local identity_keys on failure"
+        );
+        assert!(auto_slice.contains("clear_auto_unlock"));
+
+        // B8: recover_identity must clear stale auto_unlock after re-wrapping keys.
+        let recover_start = auth_src.find("pub async fn recover_identity").unwrap();
+        let recover_end = auth_src[recover_start..]
+            .find("\n#[tauri::command]")
+            .map(|offset| recover_start + offset)
+            .unwrap_or(auth_src.len());
+        let recover_slice = &auth_src[recover_start..recover_end];
+        assert!(
+            recover_slice.contains("clear_auto_unlock"),
+            "B8: recover_identity must clear stale auto_unlock token"
+        );
     }
 }

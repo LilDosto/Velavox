@@ -271,10 +271,10 @@ pub async fn join_voice_channel(
     })
 }
 
-/// Leave the current voice channel
-#[tauri::command]
-pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), VeilError> {
-    info!("Leaving voice channel");
+/// Broadcast `voice_presence: leave` directly from Rust (used both by the
+/// Tauri IPC command and by tray/app shutdown paths where WebView2 may already
+/// be suspended or closing).
+pub(crate) async fn broadcast_voice_leave(state: &AppState) {
     if let Some(identity) = state.get_or_restore_identity().await {
         let realtime = state.network.read().await.realtime.clone();
         realtime.broadcast(serde_json::json!({
@@ -283,6 +283,13 @@ pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), VeilE
             "user_id": identity.id.to_string(),
         }));
     }
+}
+
+/// Leave the current voice channel
+#[tauri::command]
+pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), VeilError> {
+    info!("Leaving voice channel");
+    broadcast_voice_leave(&state).await;
     Ok(())
 }
 
@@ -482,21 +489,55 @@ pub async fn broadcast_call_signal(
     Ok(())
 }
 
-/// Read a local image file and return it as a base64 data URL for inline preview.
-#[tauri::command]
-pub async fn read_image_as_base64(path: String) -> Result<String, VeilError> {
-    let ext = std::path::Path::new(&path)
+const MAX_LOCAL_IMAGE_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
+
+fn sniff_local_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn read_image_as_base64_inner(
+    path: &str,
+    data_dir: Option<&std::path::Path>,
+) -> Result<String, VeilError> {
+    let safe_path = super::files::validate_readable_user_file(path, data_dir)?;
+    let _ext = safe_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
         .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
         .ok_or_else(|| VeilError::InvalidInput("Geçersiz görüntü dosyası.".into()))?;
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "jpeg",
-        other => other,
-    };
-    let bytes = std::fs::read(&path).map_err(VeilError::FileError)?;
+    let meta = std::fs::metadata(&safe_path).map_err(VeilError::FileError)?;
+    if meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_PREVIEW_BYTES {
+        return Err(VeilError::FileTooLarge);
+    }
+    let bytes = std::fs::read(&safe_path).map_err(VeilError::FileError)?;
+    let mime = sniff_local_image_mime(&bytes)
+        .ok_or_else(|| VeilError::InvalidInput("Desteklenmeyen görüntü formatı.".into()))?;
     Ok(format!("data:image/{mime};base64,{}", B64.encode(&bytes)))
+}
+
+/// Read a local image file and return it as a base64 data URL for inline preview.
+#[tauri::command]
+pub async fn read_image_as_base64(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, VeilError> {
+    let _identity = state
+        .get_or_restore_identity()
+        .await
+        .ok_or(VeilError::Unauthenticated)?;
+    let data_dir = state.app.path().app_data_dir().ok();
+    read_image_as_base64_inner(&path, data_dir.as_deref())
 }
 
 #[derive(Debug, Deserialize)]
@@ -679,7 +720,7 @@ mod tests {
         std::fs::write(&path, b"not an image").expect("fixture write");
 
         let err =
-            read_image_as_base64(path.to_string_lossy().to_string()).await.unwrap_err();
+            read_image_as_base64_inner(&path.to_string_lossy(), None).unwrap_err();
         assert!(matches!(err, VeilError::InvalidInput(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -695,7 +736,7 @@ mod tests {
         std::fs::write(&path, source).expect("fixture write");
 
         let data_url =
-            read_image_as_base64(path.to_string_lossy().to_string()).await.unwrap();
+            read_image_as_base64_inner(&path.to_string_lossy(), None).unwrap();
         assert!(data_url.starts_with("data:image/png;base64,"));
 
         let payload = data_url.split_once(',').expect("data URL must contain a comma").1;

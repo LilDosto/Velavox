@@ -138,16 +138,30 @@ impl MlsGroupSession {
         Ok((bytes, signer_bytes, storage))
     }
 
-    /// Owner or existing member: add a member from their serialized KeyPackage.
+    /// Owner or existing member: add a member from their serialized KeyPackage,
+    /// optionally enforcing that the KeyPackage's `BasicCredential` identity matches
+    /// the expected member ID to prevent KeyPackage substitution / MITM attacks.
     /// Returns `(serialized_commit, serialized_welcome, new_epoch)`.
-    pub fn add_key_package_with_commit(
+    fn add_key_package_inner(
         &mut self,
         key_package_bytes: &[u8],
+        expected_identity: Option<&str>,
     ) -> VeilResult<(Vec<u8>, Vec<u8>, u64)> {
         let key_package = KeyPackageIn::tls_deserialize(&mut &key_package_bytes[..])
             .map_err(|_| VeilError::InvalidInput("Invalid key package".into()))?
             .validate(self.provider.crypto(), ProtocolVersion::default())
             .map_err(|_| VeilError::InvalidInput("Invalid key package".into()))?;
+        if let Some(expected) = expected_identity {
+            let basic = BasicCredential::try_from(key_package.leaf_node().credential().clone())
+                .map_err(|_| VeilError::InvalidInput("KeyPackage credential type invalid".into()))?;
+            let actual = String::from_utf8(basic.identity().to_vec())
+                .map_err(|_| VeilError::InvalidInput("KeyPackage identity encoding invalid".into()))?;
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(VeilError::InvalidInput(
+                    "KeyPackage identity does not match target member".into(),
+                ));
+            }
+        }
         let (commit, welcome, _group_info) = self
             .group
             .add_members(&self.provider, &self.signer, &[key_package])
@@ -162,6 +176,25 @@ impl MlsGroupSession {
             .tls_serialize_detached()
             .map_err(|_| VeilError::SerializationError)?;
         Ok((commit_bytes, welcome_bytes, self.epoch()))
+    }
+
+    /// Owner or existing member: add a member from their serialized KeyPackage,
+    /// verifying that the embedded `BasicCredential` matches `expected_identity`.
+    pub fn add_key_package_for_member_with_commit(
+        &mut self,
+        key_package_bytes: &[u8],
+        expected_identity: &str,
+    ) -> VeilResult<(Vec<u8>, Vec<u8>, u64)> {
+        self.add_key_package_inner(key_package_bytes, Some(expected_identity))
+    }
+
+    /// Owner or existing member: add a member from their serialized KeyPackage.
+    /// Returns `(serialized_commit, serialized_welcome, new_epoch)`.
+    pub fn add_key_package_with_commit(
+        &mut self,
+        key_package_bytes: &[u8],
+    ) -> VeilResult<(Vec<u8>, Vec<u8>, u64)> {
+        self.add_key_package_inner(key_package_bytes, None)
     }
 
     /// Owner: add a member from their serialized KeyPackage; returns the Welcome.
@@ -337,6 +370,44 @@ impl MlsGroupSession {
             .merge_pending_commit(&self.provider)
             .map_err(|_| VeilError::CryptoError)?;
         Ok(())
+    }
+
+    /// Remove every leaf matching `expected_identity` (excluding our own leaf)
+    /// and return `(serialized_commit, new_epoch)` so remaining members advance
+    /// their epoch and the removed user loses future message & voice keys.
+    /// Returns `Ok(None)` when the identity is not present in the ratchet tree.
+    pub fn remove_member_by_identity(
+        &mut self,
+        expected_identity: &str,
+    ) -> VeilResult<Option<(Vec<u8>, u64)>> {
+        let own_leaf = self.group.own_leaf_index();
+        let target_leaves: Vec<LeafNodeIndex> = self
+            .group
+            .members()
+            .filter(|member| {
+                member.index != own_leaf
+                    && BasicCredential::try_from(member.credential.clone())
+                        .ok()
+                        .and_then(|basic| String::from_utf8(basic.identity().to_vec()).ok())
+                        .map(|id| id.eq_ignore_ascii_case(expected_identity.trim()))
+                        .unwrap_or(false)
+            })
+            .map(|member| member.index)
+            .collect();
+        if target_leaves.is_empty() {
+            return Ok(None);
+        }
+        let (commit, _welcome, _group_info) = self
+            .group
+            .remove_members(&self.provider, &self.signer, &target_leaves)
+            .map_err(|_| VeilError::CryptoError)?;
+        self.group
+            .merge_pending_commit(&self.provider)
+            .map_err(|_| VeilError::CryptoError)?;
+        let commit_bytes = commit
+            .tls_serialize_detached()
+            .map_err(|_| VeilError::SerializationError)?;
+        Ok(Some((commit_bytes, self.epoch())))
     }
 
     /// Encrypt an application message for the group (serialized MLS message)
@@ -677,5 +748,73 @@ mod tests {
             bob.decrypt_message(&early_msg).expect("past epoch 1 decrypts at epoch 16"),
             b"epoch-1-photo-key"
         );
+    }
+
+    #[test]
+    fn mls_rejects_mismatched_key_package_identity() {
+        let mut alice = MlsGroupSession::create(TEST_CIPHERSUITE, "alice-id").expect("alice");
+        let (mallory_kp, _, _) =
+            MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "mallory-id").expect("mallory kp");
+
+        // Attempting to bind Mallory's KeyPackage to Bob's user ID must fail.
+        let err = alice.add_key_package_for_member_with_commit(&mallory_kp, "bob-id");
+        assert!(err.is_err(), "KeyPackage with mismatched BasicCredential must be rejected");
+
+        // Matching identity succeeds.
+        let ok = alice.add_key_package_for_member_with_commit(&mallory_kp, "mallory-id");
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn mls_remove_member_by_identity_rotates_epoch_and_revokes_keys() {
+        let mut alice = MlsGroupSession::create(TEST_CIPHERSUITE, "alice").expect("alice");
+        let (bob_kp, bob_signer, bob_storage) =
+            MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "bob").expect("bob kp");
+        let (_, bob_welcome, _) = alice
+            .add_key_package_for_member_with_commit(&bob_kp, "bob")
+            .expect("add bob");
+        let mut bob =
+            MlsGroupSession::join_from_welcome(&bob_welcome, &bob_signer, &bob_storage, "bob")
+                .expect("bob join");
+
+        let (charlie_kp, charlie_signer, charlie_storage) =
+            MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "charlie").expect("charlie kp");
+        let (add_charlie_commit, charlie_welcome, _) = alice
+            .add_key_package_for_member_with_commit(&charlie_kp, "charlie")
+            .expect("add charlie");
+        bob.process_commit(&add_charlie_commit).expect("bob merge charlie");
+        let mut charlie = MlsGroupSession::join_from_welcome(
+            &charlie_welcome,
+            &charlie_signer,
+            &charlie_storage,
+            "charlie",
+        )
+        .expect("charlie join");
+
+        let secret_before = alice.export_secret("veilanon-media-e2ee").unwrap();
+        assert_eq!(secret_before, bob.export_secret("veilanon-media-e2ee").unwrap());
+        assert_eq!(secret_before, charlie.export_secret("veilanon-media-e2ee").unwrap());
+
+        // Kick Bob: Alice publishes Remove Commit; Charlie merges it and rotates keys.
+        let (remove_commit, new_epoch) = alice
+            .remove_member_by_identity("bob")
+            .expect("remove ok")
+            .expect("bob was present");
+        assert_eq!(new_epoch, alice.epoch());
+        charlie.process_commit(&remove_commit).expect("charlie merges remove");
+
+        // Export secret rotated and matches Alice <-> Charlie, NOT Bob.
+        let secret_after_alice = alice.export_secret("veilanon-media-e2ee").unwrap();
+        let secret_after_charlie = charlie.export_secret("veilanon-media-e2ee").unwrap();
+        assert_eq!(secret_after_alice, secret_after_charlie);
+        assert_ne!(secret_after_alice, secret_before);
+
+        // Post-revocation message is readable by Charlie and unreadable by Bob.
+        let post_kick_ct = alice.encrypt_message(b"after bob left").expect("enc");
+        assert_eq!(charlie.decrypt_message(&post_kick_ct).expect("charlie dec"), b"after bob left");
+        assert!(bob.decrypt_message(&post_kick_ct).is_err());
+
+        // Removing an absent member is a no-op returning Ok(None).
+        assert!(alice.remove_member_by_identity("bob").unwrap().is_none());
     }
 }

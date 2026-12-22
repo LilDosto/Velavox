@@ -4,6 +4,7 @@
 
   const guard = $derived($linkGuardStore);
   const dangerous = $derived(guard.verdict?.level === 'dangerous');
+  const scanPending = $derived(guard.loading || !guard.verdict);
   const domain = $derived(guard.verdict?.displayDomain || '');
 
   function overlayClick(e: MouseEvent) {
@@ -94,10 +95,10 @@
           <button type="button" class="lg-btn" onclick={() => linkGuardStore.close()}>Kapat</button>
         {:else}
           <button type="button" class="lg-btn" onclick={() => linkGuardStore.close()}>İptal</button>
-          <button type="button" class="lg-btn primary" onclick={() => void linkGuardStore.openAnyway()}>
+          <button type="button" class="lg-btn primary" disabled={scanPending} onclick={() => void linkGuardStore.openAnyway()}>
             <Icon name="external-link" size={14} /> Bağlantıyı Aç
           </button>
-          <button type="button" class="lg-btn secondary" onclick={() => void linkGuardStore.trustAndOpen()}>
+          <button type="button" class="lg-btn secondary" disabled={scanPending} onclick={() => void linkGuardStore.trustAndOpen()}>
             Bu siteye hep güven ve aç
           </button>
         {/if}

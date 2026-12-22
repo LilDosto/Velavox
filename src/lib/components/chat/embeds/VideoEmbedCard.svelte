@@ -56,7 +56,7 @@
     {#if playing}
       <div class="embed-stage">
         {#if embed.kind === 'youtube' && stream?.mode === 'embed'}
-          <iframe src={stream.embedUrl} title={embed.title} allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
+          <iframe src={stream.embedUrl} title={embed.title} sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
         {:else if embed.videoUrl || (embed.kind === 'youtube' && stream?.streamUrl)}
           <!-- svelte-ignore a11y_media_has_caption -->
           <video
@@ -69,7 +69,7 @@
             onerror={() => { failed = true; }}
           ></video>
         {:else if embed.embedUrl}
-          <iframe src={embed.embedUrl} title={embed.title} allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
+          <iframe src={embed.embedUrl} title={embed.title} sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
         {:else}
           <div class="embed-failed">Oynatıcı açılamadı.</div>
         {/if}

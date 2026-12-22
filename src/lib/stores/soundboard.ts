@@ -14,6 +14,7 @@ import { mediaStore } from '$lib/stores/media';
 import { toastStore } from '$lib/stores/notifications';
 import { settingsApi } from '$lib/api/tauri';
 import { invoke } from '@tauri-apps/api/core';
+import { registerSessionCleanup } from '$lib/stores/sessionCleanup';
 
 export interface SoundboardEffect {
   id: string;
@@ -44,6 +45,49 @@ const ENABLED_KEY = 'ldchat_soundboard_enabled';
 export const MAX_CUSTOM_BYTES = 400 * 1024;
 export const MAX_CUSTOM_SECONDS = 5;
 export const SEND_COOLDOWN_MS = 3000;
+export const INCOMING_SENDER_COOLDOWN_MS = 2500;
+export const INCOMING_GLOBAL_WINDOW_MS = 10_000;
+export const INCOMING_GLOBAL_MAX_PLAYS = 5;
+
+const lastIncomingBySender = new Map<string, number>();
+let recentIncomingTimestamps: number[] = [];
+
+/**
+ * Per-sender + global-burst rate limit for incoming soundboard payloads so a
+ * malicious/buggy peer on the LiveKit data channel cannot spam audio elements
+ * or decode floods.
+ */
+export function allowIncomingSoundboardEvent(
+  senderKey: string,
+  nowMs: number = Date.now(),
+): boolean {
+  const key = senderKey.trim() || 'anonymous';
+  const prev = lastIncomingBySender.get(key) ?? 0;
+  if (prev > 0 && nowMs - prev < INCOMING_SENDER_COOLDOWN_MS) {
+    return false;
+  }
+  recentIncomingTimestamps = recentIncomingTimestamps.filter(
+    (ts) => nowMs - ts < INCOMING_GLOBAL_WINDOW_MS,
+  );
+  if (recentIncomingTimestamps.length >= INCOMING_GLOBAL_MAX_PLAYS) {
+    return false;
+  }
+  lastIncomingBySender.set(key, nowMs);
+  recentIncomingTimestamps.push(nowMs);
+  if (lastIncomingBySender.size > 128) {
+    for (const [k, ts] of lastIncomingBySender) {
+      if (nowMs - ts >= INCOMING_SENDER_COOLDOWN_MS * 4) {
+        lastIncomingBySender.delete(k);
+      }
+    }
+  }
+  return true;
+}
+
+export function resetIncomingSoundboardRateLimit(): void {
+  lastIncomingBySender.clear();
+  recentIncomingTimestamps = [];
+}
 
 /* ── persistence ─────────────────────────────────────────────────────────── */
 
@@ -559,7 +603,10 @@ export function stopAllSoundboardAudio(): void {
     try { URL.revokeObjectURL(url); } catch { /* */ }
   }
   activeUrls.clear();
+  resetIncomingSoundboardRateLimit();
 }
+
+registerSessionCleanup('soundboard', stopAllSoundboardAudio);
 
 function playUrl(url: string, volume: number, incoming: boolean): void {
   if (previewAudio) {
@@ -625,13 +672,18 @@ function isAllowedSoundboardUrl(rawUrl: string): boolean {
   }
 }
 
-function handlePayload(payload: unknown): void {
+function handlePayload(
+  payload: unknown,
+  meta?: { participantSid?: string | null; senderIdentity?: string | null },
+): void {
   if (!payload || typeof payload !== 'object') return;
   const data = payload as Partial<SoundboardPayload>;
   if (data.type !== 'soundboard' || typeof data.id !== 'string') return;
   const board = get(soundboardState);
   if (!board.enabled || board.volume <= 0) return;
   if (get(mediaStore).isDeafened) return;
+  const senderKey = meta?.senderIdentity || meta?.participantSid || 'anonymous';
+  if (!allowIncomingSoundboardEvent(senderKey)) return;
   if (typeof data.url === 'string' && isAllowedSoundboardUrl(data.url)) {
     playUrl(data.url, board.volume, true);
     return;
@@ -646,7 +698,7 @@ function handlePayload(payload: unknown): void {
 export function initSoundboard(): void {
   if (initialized) return;
   initialized = true;
-  mediaStore.onRoomData((payload) => handlePayload(payload));
+  mediaStore.onRoomData((payload, meta) => handlePayload(payload, meta));
   void invoke<Array<{ id: string; name: string; url: string }>>('soundboard_favorites')
     .then((rows) => {
       if (Array.isArray(rows)) soundboardFavorites.set(rows.map((r) => ({ id: r.id, name: r.name, url: r.url })));

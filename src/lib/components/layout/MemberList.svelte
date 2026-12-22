@@ -13,15 +13,15 @@
   import ActivityBadges from '../ui/ActivityBadges.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { sanitizeHexColor } from '$lib/utils/css-sanitizer';
   import { isDevMode } from '$lib/utils/devMode';
   import {
     localActivities,
     peerActivities,
     initPeerActivityListener,
-    formatActivityElapsedShort,
     type LocalActivity,
   } from '$lib/stores/activity';
-  import { clockSeconds } from '$lib/stores/clock';
+  import ActivityElapsed from '../ui/ActivityElapsed.svelte';
   import {
     getMemberCacheKey,
     getCachedMembers,
@@ -657,10 +657,10 @@
           {@const activity = gameAct ?? musicAct}
           {@const hasDual = Boolean(gameAct && musicAct)}
           {@const customStatus = (m as MemberInfo & { customStatus?: string | null }).customStatus?.trim() || ''}
-          {@const elapsed = activity ? formatActivityElapsedShort(activity.startedAt, $clockSeconds) : ''}
           {@const musicTooltip = musicAct ? (musicAct.detail ? `Dinliyor: ${musicAct.name} — ${musicAct.detail}` : `Dinliyor: ${musicAct.name}`) : ''}
-          {@const baseLabel = activity ? (elapsed ? `${activityLabel(activity)} · ${elapsed}` : activityLabel(activity)) : customStatus}
+          {@const baseLabel = activity ? activityLabel(activity) : customStatus}
           {@const fullLabel = hasDual && musicTooltip ? `${baseLabel} • ${musicTooltip}` : baseLabel}
+          {@const safeRoleColor = sanitizeHexColor(roleColor)}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
@@ -670,7 +670,7 @@
             <Avatar name={myDisplayName(m)} size="md" hash={myAvatar(m)} presence={myPresence(m)} />
             <div class="veil-member-info">
               <span class="veil-member-name-row">
-                <span class="veil-member-name" style={roleColor ? `color:${roleColor};` : ''}>
+                <span class="veil-member-name" style={safeRoleColor ? `color:${safeRoleColor};` : ''}>
                   {myDisplayName(m)}
                 </span>
                 <ActivityBadges
@@ -691,9 +691,7 @@
                   <span class="veil-act-dot" class:listening={activity.kind === 'listening'} aria-hidden="true"></span>
                   <span class="veil-act-verb">{activity.kind === 'listening' ? 'Dinliyor:' : 'Oynuyor:'}</span>
                   <span class="veil-act-title">{activity.name}</span>
-                  {#if elapsed}
-                    <span class="veil-act-time">· {elapsed}</span>
-                  {/if}
+                  <ActivityElapsed startedAt={activity.startedAt} />
                   {#if hasDual}
                     <span class="veil-act-music-badge" title={musicTooltip} aria-label={musicTooltip}>♪</span>
                   {/if}
@@ -838,12 +836,6 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .veil-act-time {
-    color: var(--veil-text-muted);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
   }
   .veil-act-music-badge {
     color: var(--veil-brand);

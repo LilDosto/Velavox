@@ -211,14 +211,14 @@ export const linkGuardStore = {
 
   async openAnyway() {
     const s = get(state);
-    if (!s.open || !s.url || s.verdict?.level === 'dangerous') return;
+    if (!s.open || !s.url || s.loading || !s.verdict || s.verdict.level === 'dangerous') return;
     await openExternal(s.url);
     state.set(initial);
   },
 
   async trustAndOpen() {
     const s = get(state);
-    if (!s.open || !s.url) return;
+    if (!s.open || !s.url || s.loading || !s.verdict || s.verdict.level === 'dangerous') return;
     const domain = extractDomain(s.url);
     if (domain) trustedDomainsStore.addTrustedDomain(domain);
     await openExternal(s.url);

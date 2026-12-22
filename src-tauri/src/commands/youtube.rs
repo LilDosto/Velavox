@@ -95,11 +95,15 @@ pub async fn resolve_youtube_stream(video_id: String) -> Result<YouTubeStreamRes
     if !valid_video_id(id) {
         return Err(VeilError::InvalidInput("Geçersiz YouTube video kimliği".into()));
     }
-    let client = reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-        .build()
-        .map_err(VeilError::NetworkError)?;
+    static SHARED_YOUTUBE_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(|| {
+            reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+    let client = &*SHARED_YOUTUBE_CLIENT;
     let payload = serde_json::json!({
         "context": {
             "client": {

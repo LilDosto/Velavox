@@ -3,6 +3,7 @@
   import type { Room, RemoteParticipant } from 'livekit-client';
   import { RoomEvent, Track } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaSpeakingStore } from '$lib/stores/mediaLiveState';
   import { authStore } from '$lib/stores/auth';
   import { spaceStore } from '$lib/stores/spaces';
   import { friendsStore } from '$lib/stores/friends';
@@ -16,8 +17,12 @@
   import ScreenShareQualityPopover from './ScreenShareQualityPopover.svelte';
   import SoundboardPopover from './SoundboardPopover.svelte';
   import ScreenShare from './ScreenShare.svelte';
-  import WatchTogether from './WatchTogether.svelte';
   import { initSoundboard } from '$lib/stores/soundboard';
+
+  let watchTogetherPromise: Promise<typeof import('./WatchTogether.svelte')> | null = null;
+  function loadWatchTogether() {
+    return (watchTogetherPromise ??= import('./WatchTogether.svelte'));
+  }
   import { watchTogetherStore } from '$lib/stores/watchTogether';
   import {
     loadScreenShareQuality,
@@ -618,9 +623,11 @@
           class="veil-vc-watch-slot"
           class:is-minimized={effectiveStageMode === 'screen'}
         >
-          <WatchTogether
-            onclose={closeWatchTogether}
-          />
+          {#await loadWatchTogether() then { default: WatchTogether }}
+            <WatchTogether
+              onclose={closeWatchTogether}
+            />
+          {/await}
           {#if effectiveStageMode === 'screen'}
             <button
               type="button"
@@ -719,7 +726,7 @@
             type="button"
             class="ld-dock-btn"
             class:muted={media.isMuted}
-            class:speaking={media.isSpeaking && !media.isMuted}
+            class:speaking={$mediaSpeakingStore.local && !media.isMuted}
             onclick={() => mediaStore.toggleMute()}
             title={media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat'}
             aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}

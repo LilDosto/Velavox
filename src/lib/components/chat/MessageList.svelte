@@ -15,8 +15,11 @@
   import { messageStore, chatAtBottom } from '$lib/stores/messages';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
+  import { uiStore } from '$lib/stores/ui';
+  import { friendsStore } from '$lib/stores/friends';
+  import { getCachedMembers, memberCacheVersion } from '$lib/stores/memberListCache';
   import { notificationStore } from '$lib/stores/notifications';
-  import { messageApi } from '$lib/api/tauri';
+  import { messageApi, type FriendInfo, type MemberInfo } from '$lib/api/tauri';
   import MessageItem from './MessageItem.svelte';
   import type { Message } from '$lib/stores/messages';
 
@@ -35,6 +38,69 @@
   const rawMessages = $derived(store.byChannel[channelId] ?? []);
   const messages = $derived(rawMessages.filter(m => !m.deletedAt));
   const hasMore = $derived(store.hasMore[channelId] ?? false);
+
+  const DEFAULT_RENDER_WINDOW = 120;
+  const RENDER_WINDOW_STEP = 80;
+  let renderWindow = $state(DEFAULT_RENDER_WINDOW);
+  let lastWindowChannelId: string | null = null;
+
+  $effect(() => {
+    const ch = channelId;
+    if (ch !== lastWindowChannelId) {
+      lastWindowChannelId = ch;
+      renderWindow = DEFAULT_RENDER_WINDOW;
+    }
+  });
+
+  const hiddenAboveCount = $derived(Math.max(0, messages.length - renderWindow));
+  const visibleMessages = $derived(
+    hiddenAboveCount > 0 ? messages.slice(hiddenAboveCount) : messages,
+  );
+
+  // Expand the render window on demand when jumping to a replied, searched, or
+  // pinned message located above the current 120-message DOM slice (M9).
+  onMount(() => {
+    const onScrollToMessage = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ channelId?: string; messageId?: string }>).detail;
+      const targetId = detail?.messageId;
+      if (!targetId) return;
+      if (detail?.channelId && detail.channelId !== channelId) return;
+      const idx = messages.findIndex((m) => m.id === targetId);
+      if (idx !== -1 && idx < hiddenAboveCount) {
+        renderWindow = Math.max(renderWindow, messages.length - idx + 20);
+      }
+      void tick().then(() => {
+        const el = document.getElementById(`msg-${targetId}`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.add('veil-message-highlight');
+        setTimeout(() => el.classList.remove('veil-message-highlight'), 1400);
+      });
+    };
+    window.addEventListener('velavox:scroll-to-message', onScrollToMessage);
+    return () => window.removeEventListener('velavox:scroll-to-message', onScrollToMessage);
+  });
+
+  // O(1) lookup maps computed once per list update instead of O(N) `.find()` per MessageItem.
+  const messageById = $derived.by(() => {
+    const map = new Map<string, Message>();
+    for (const m of rawMessages) map.set(m.id, m);
+    return map;
+  });
+  const friendByUserId = $derived.by(() => {
+    const map = new Map<string, FriendInfo>();
+    for (const f of $friendsStore.friends) map.set(f.userId, f);
+    return map;
+  });
+  const memberByUserId = $derived.by(() => {
+    void $memberCacheVersion;
+    const sid = $uiStore.activeSpaceId;
+    const rows = sid ? getCachedMembers(sid) : undefined;
+    if (!rows) return null;
+    const map = new Map<string, MemberInfo>();
+    for (const row of rows) map.set(row.userId, row);
+    return map;
+  });
 
   let scrollEl = $state<HTMLDivElement | null>(null);
   let messagesInnerEl = $state<HTMLDivElement | null>(null);
@@ -263,6 +329,18 @@
       markChannelReadIfActive();
     }
 
+    // Reveal buffered local history before hitting SQLite/remote pagination.
+    if (scrollTop < 100 && hiddenAboveCount > 0) {
+      const prevHeight = scrollEl.scrollHeight;
+      renderWindow += RENDER_WINDOW_STEP;
+      tick().then(() => {
+        if (scrollEl) {
+          scrollEl.scrollTop = scrollEl.scrollHeight - prevHeight + scrollTop;
+        }
+      });
+      return;
+    }
+
     // Load more when scrolled to top (guarded to prevent overlapping IPC bursts)
     if (scrollTop < 100 && hasMore && !loadingOlder) {
       loadMoreOlder();
@@ -280,7 +358,8 @@
 
   // Single O(n) pass for day dividers, message grouping, and ownership flags
   const renderedItems = $derived.by<RenderedMessageItem[]>(() => {
-    const len = messages.length;
+    const list = visibleMessages;
+    const len = list.length;
     if (len === 0) return [];
 
     const selfId = auth.identity?.id ?? null;
@@ -295,7 +374,7 @@
     let prevTs = 0;
 
     for (let i = 0; i < len; i++) {
-      const msg = messages[i];
+      const msg = list[i];
       const d = new Date(msg.createdAt * 1000);
       const dk = dayKey(d);
       const showDivider = i === 0 || dk !== prevDayKey;
@@ -338,7 +417,23 @@
   aria-live="polite"
 >
   <div class="veil-messages-inner" bind:this={messagesInnerEl}>
-  {#if hasMore}
+  {#if hiddenAboveCount > 0}
+    <div class="veil-load-more">
+      <button
+        class="btn btn-secondary btn-sm"
+        onclick={() => {
+          const prevHeight = scrollEl?.scrollHeight ?? 0;
+          const prevTop = scrollEl?.scrollTop ?? 0;
+          renderWindow += RENDER_WINDOW_STEP;
+          tick().then(() => {
+            if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight - prevHeight + prevTop;
+          });
+        }}
+      >
+        Daha eski mesajları göster ({hiddenAboveCount})
+      </button>
+    </div>
+  {:else if hasMore}
     <div class="veil-load-more">
       <button
         class="btn btn-secondary btn-sm"
@@ -381,6 +476,9 @@
       grouped={item.grouped}
       groupStart={item.groupStart}
       isOwn={item.isOwn}
+      repliedMsg={item.msg.replyToId ? (messageById.get(item.msg.replyToId) ?? null) : null}
+      authorFriend={friendByUserId.get(item.msg.senderId) ?? null}
+      authorMember={memberByUserId?.get(item.msg.senderId) ?? null}
     />
   {/each}
   </div>

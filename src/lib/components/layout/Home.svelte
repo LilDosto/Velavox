@@ -34,7 +34,20 @@
   let joiningSpaceId = $state<string | null>(null);
 
   const unlistens: Array<() => void> = [];
+  let destroyed = false;
   let searchDebounce: ReturnType<typeof setTimeout> | null = null;
+
+  function trackUnlisten(promise: Promise<() => void>) {
+    promise
+      .then((u) => {
+        if (destroyed) {
+          try { u(); } catch { /* best effort */ }
+        } else {
+          unlistens.push(u);
+        }
+      })
+      .catch(() => {});
+  }
 
   onMount(() => {
     void friendsStore.load();
@@ -42,36 +55,46 @@
     void spaceStore.loadDms();
     void searchPublicSpaces();
 
-    listen('spaces:changed', () => {
+    trackUnlisten(listen('spaces:changed', () => {
+      if (destroyed) return;
       void searchPublicSpaces();
       void spaceStore.loadSpaces();
-    }).then(u => unlistens.push(u)).catch(() => {});
+    }));
 
-    listen('space:deleted', () => {
+    trackUnlisten(listen('space:deleted', () => {
+      if (destroyed) return;
       void searchPublicSpaces();
       void spaceStore.loadSpaces();
-    }).then(u => unlistens.push(u)).catch(() => {});
+    }));
 
-    listen('channels:changed', () => {
+    trackUnlisten(listen('channels:changed', () => {
+      if (destroyed) return;
       void spaceStore.loadDms();
-    }).then(u => unlistens.push(u)).catch(() => {});
+    }));
   });
 
   onDestroy(() => {
+    destroyed = true;
     for (const u of unlistens) {
-      u();
+      try { u(); } catch { /* best effort */ }
     }
-    if (searchDebounce) clearTimeout(searchDebounce);
+    unlistens.length = 0;
+    if (searchDebounce) {
+      clearTimeout(searchDebounce);
+      searchDebounce = null;
+    }
   });
 
   async function searchPublicSpaces() {
+    if (destroyed) return;
     searchingPublic = true;
     try {
-      discoverSpaces = await spaceApi.searchPublic(discoverSearch.trim() || undefined);
+      const results = await spaceApi.searchPublic(discoverSearch.trim() || undefined);
+      if (!destroyed) discoverSpaces = results;
     } catch {
       // ignore
     } finally {
-      searchingPublic = false;
+      if (!destroyed) searchingPublic = false;
     }
   }
 

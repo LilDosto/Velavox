@@ -19,6 +19,7 @@ import { clearAllRecentMedia } from '$lib/utils/recentMedia';
 import { resetActivityStore } from './activity';
 import { clearMediaBlobCache } from './mediaBlobCache';
 import { clearMemberListCache } from './memberListCache';
+import { runSessionCleanup } from './sessionCleanup';
 
 export type { IdentityInfo };
 
@@ -82,6 +83,7 @@ function resetAllStores() {
   resetActivityStore();
   clearMediaBlobCache();
   clearMemberListCache();
+  runSessionCleanup();
   uiStore.navigate(null, null);
   uiStore.closeModal();
   uiStore.resetThemeToDefault();

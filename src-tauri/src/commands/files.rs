@@ -339,7 +339,7 @@ pub(crate) fn safe_blob_path(
 
 /// Helper function to encrypt and persist file bytes client-side
 pub async fn encrypt_and_store_bytes(
-    content: &[u8],
+    content: Vec<u8>,
     channel_id: &str,
     file_name: Option<&str>,
     mime_type_hint: Option<&str>,
@@ -349,17 +349,24 @@ pub async fn encrypt_and_store_bytes(
     let _identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
 
+    let channel_uuid = Uuid::parse_str(channel_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz kanal kimliği.".into()))?;
+
     let size = content.len() as u64;
     if size > MAX_FILE_SIZE {
         return Err(VeilError::FileTooLarge);
     }
 
-    // Client-side encryption: random per-file key + ChaCha20-Poly1305.
-    let encrypted = file_enc::encrypt_file(content)?;
+    // Client-side encryption on blocking pool so 25 MB ChaCha20-Poly1305 never stalls Tokio workers.
+    let mut encrypted = tokio::task::spawn_blocking(move || file_enc::encrypt_file(&content))
+        .await
+        .map_err(|_| VeilError::EncryptionError)??;
+    // Ref-counted zero-copy buffer shared across disk cache, upload, and 401 retry.
+    let ciphertext_bytes = bytes::Bytes::from(std::mem::take(&mut encrypted.ciphertext));
 
     let file_id = Uuid::new_v4();
     let file_id_str = file_id.to_string();
-    let storage_path = format!("files/{}/{}.bin", channel_id, file_id);
+    let storage_path = format!("files/{}/{}.bin", channel_uuid, file_id);
 
     // Persist metadata locally first (ciphertext-only, DB key wrapped).
     {
@@ -379,13 +386,13 @@ pub async fn encrypt_and_store_bytes(
         )?;
     }
 
-    // Persist ciphertext locally in blob cache on disk for instant preview
+    // Persist ciphertext locally in blob cache on disk for instant preview (async fs).
     if let Ok(data_dir) = state.app.path().app_data_dir() {
         if let Ok(blob_path) = safe_blob_path(&data_dir, &storage_path) {
             if let Some(parent) = blob_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let _ = std::fs::write(&blob_path, &encrypted.ciphertext);
+            let _ = tokio::fs::write(&blob_path, &ciphertext_bytes).await;
         }
     }
 
@@ -393,13 +400,13 @@ pub async fn encrypt_and_store_bytes(
     super::auth::ensure_supabase_session(state).await;
     let mut upload_result = {
         let api = state.network.read().await.api_snapshot();
-        api.upload_blob(&storage_path, encrypted.ciphertext.clone()).await
+        api.upload_blob(&storage_path, ciphertext_bytes.clone()).await
     };
     if matches!(upload_result, Err(VeilError::Unauthenticated) | Err(VeilError::PermissionDenied))
         && super::auth::force_refresh_supabase_session(state).await
     {
         let api = state.network.read().await.api_snapshot();
-        upload_result = api.upload_blob(&storage_path, encrypted.ciphertext.clone()).await;
+        upload_result = api.upload_blob(&storage_path, ciphertext_bytes).await;
     }
     if let Err(err) = upload_result {
         // Roll back the local metadata/blob so a failed upload cannot leave an
@@ -413,7 +420,7 @@ pub async fn encrypt_and_store_bytes(
         }
         if let Ok(data_dir) = state.app.path().app_data_dir() {
             if let Ok(blob_path) = safe_blob_path(&data_dir, &storage_path) {
-                let _ = std::fs::remove_file(blob_path);
+                let _ = tokio::fs::remove_file(blob_path).await;
             }
         }
         return Err(err);
@@ -600,25 +607,103 @@ async fn resolve_file_metadata_and_ciphertext(
     Ok((ciphertext, content_key, nonce_bytes, mime_hint))
 }
 
+/// Security (P0-3): validates that a local path supplied over IPC refers to a
+/// regular user file outside application secrets, OS key stores, and system
+/// directories. Resolves symlinks/junctions via `canonicalize()`.
+pub(crate) fn validate_readable_user_file(
+    input_path: &str,
+    data_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, VeilError> {
+    if input_path.is_empty() || input_path.contains('\0') {
+        return Err(VeilError::InvalidInput("Geçersiz dosya yolu.".into()));
+    }
+    let raw = std::path::Path::new(input_path);
+    if !raw.is_absolute()
+        || raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(VeilError::InvalidInput("Geçersiz dosya yolu.".into()));
+    }
+
+    let canon = std::fs::canonicalize(raw)
+        .map_err(|_| VeilError::InvalidInput("Dosya bulunamadı veya erişilemiyor.".into()))?;
+    let meta = std::fs::metadata(&canon)?;
+    if !meta.is_file() {
+        return Err(VeilError::InvalidInput("Yalnızca normal dosyalar okunabilir.".into()));
+    }
+
+    // Block reading inside Velavox's own AppData directory (ldchat.db, secrets.enc, autounlock.bin, logs).
+    if let Some(dd) = data_dir {
+        if let Ok(canon_dd) = std::fs::canonicalize(dd) {
+            if canon.starts_with(&canon_dd) {
+                return Err(VeilError::PermissionDenied);
+            }
+        }
+    }
+
+    let lower_path = canon.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    let blocked_dir_fragments = [
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.keys/",
+        "/appdata/roaming/com.ldchat.desktop/",
+        "/appdata/local/com.ldchat.desktop/",
+        "/windows/system32/",
+        "/windows/syswow64/",
+        "/etc/shadow",
+        "/etc/passwd",
+    ];
+    if blocked_dir_fragments.iter().any(|frag| lower_path.contains(frag)) {
+        return Err(VeilError::PermissionDenied);
+    }
+
+    if let Some(file_name) = canon.file_name().and_then(|n| n.to_str()) {
+        let lower_name = file_name.to_ascii_lowercase();
+        if lower_name == ".env"
+            || lower_name.starts_with(".env.")
+            || lower_name == "secrets.enc"
+            || lower_name == "secrets.key"
+            || lower_name == "autounlock.bin"
+            || lower_name == "kdf_salt.bin"
+            || lower_name.starts_with("ldchat.db")
+            || lower_name.starts_with("id_rsa")
+            || lower_name.starts_with("id_ed25519")
+            || lower_name.ends_with(".key")
+            || lower_name.ends_with(".pem")
+            || lower_name.ends_with(".pfx")
+            || lower_name.ends_with(".p12")
+            || lower_name.ends_with(".kdbx")
+        {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
+    Ok(canon)
+}
+
 /// Upload a file from a disk path — encrypted client-side.
 #[tauri::command]
 pub async fn upload_file(
     input: UploadFileInput,
     state: State<'_, AppState>,
 ) -> Result<FileInfo, VeilError> {
-    let meta = tokio::fs::metadata(&input.path).await?;
+    let data_dir = state.app.path().app_data_dir().ok();
+    let safe_path = validate_readable_user_file(&input.path, data_dir.as_deref())?;
+    let meta = tokio::fs::metadata(&safe_path).await?;
     if meta.len() > MAX_FILE_SIZE {
         return Err(VeilError::FileTooLarge);
     }
-    let content = tokio::fs::read(&input.path).await?;
+    let content = tokio::fs::read(&safe_path).await?;
     let inferred_name = input.file_name.or_else(|| {
-        std::path::Path::new(&input.path)
+        safe_path
             .file_name()
             .and_then(|s| s.to_str())
             .map(str::to_string)
     });
     encrypt_and_store_bytes(
-        &content,
+        content,
         &input.channel_id,
         inferred_name.as_deref(),
         input.mime_type_hint.as_deref(),
@@ -634,7 +719,7 @@ pub async fn upload_bytes(
     state: State<'_, AppState>,
 ) -> Result<FileInfo, VeilError> {
     encrypt_and_store_bytes(
-        &input.bytes,
+        input.bytes,
         &input.channel_id,
         input.file_name.as_deref(),
         input.mime_type_hint.as_deref(),
@@ -643,32 +728,111 @@ pub async fn upload_bytes(
     .await
 }
 
-fn validate_download_path(input_path: &str, data_dir: &std::path::Path) -> Result<std::path::PathBuf, VeilError> {
+pub(crate) fn validate_user_output_path(
+    input_path: &str,
+    data_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, VeilError> {
+    if input_path.is_empty() || input_path.contains('\0') {
+        return Err(VeilError::InvalidInput("Geçersiz dosya yolu".into()));
+    }
     let p = std::path::Path::new(input_path);
-    if input_path.contains("..") { return Err(VeilError::InvalidInput("Geçersiz dosya yolu".into())); }
-    if !p.is_absolute() { return Err(VeilError::InvalidInput("Dosya yolu mutlak olmalıdır".into())); }
-    let s = p.to_string_lossy();
-    if s.contains('\0') { return Err(VeilError::InvalidInput("Geçersiz dosya yolu".into())); }
-    let allowed = {
-        let downloads = dirs_next();
-        p.starts_with(data_dir)
-            || downloads.iter().any(|d| p.starts_with(d))
-    };
-    if !allowed { return Err(VeilError::InvalidInput("Dosya yalnızca güvenli klasörlere indirilebilir".into())); }
-    Ok(p.to_path_buf())
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(VeilError::InvalidInput("Dosya yolu mutlak ve güvenli olmalıdır".into()));
+    }
+    let file_name = p
+        .file_name()
+        .ok_or_else(|| VeilError::InvalidInput("Geçersiz dosya adı".into()))?;
+    let parent = p
+        .parent()
+        .ok_or_else(|| VeilError::InvalidInput("Geçersiz hedef klasör".into()))?;
+
+    // Never allow writing inside the application's own AppData directory.
+    if p.starts_with(data_dir) {
+        return Err(VeilError::PermissionDenied);
+    }
+    if let (Ok(canon_parent), Ok(canon_dd)) = (std::fs::canonicalize(parent), std::fs::canonicalize(data_dir)) {
+        if canon_parent.starts_with(&canon_dd) {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
+    // Walk up to the deepest existing ancestor and canonicalize it to defeat
+    // symlink/junction escapes outside safe user folders.
+    let mut existing = parent.to_path_buf();
+    let mut suffix = std::path::PathBuf::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(VeilError::InvalidInput("Hedef klasör bulunamadı".into()));
+        };
+        suffix = std::path::PathBuf::from(name).join(suffix);
+        let Some(up) = existing.parent() else {
+            return Err(VeilError::InvalidInput("Hedef klasör bulunamadı".into()));
+        };
+        existing = up.to_path_buf();
+    }
+    let canon_existing = std::fs::canonicalize(&existing)
+        .map_err(|_| VeilError::InvalidInput("Hedef klasör doğrulanamadı".into()))?;
+    if let Ok(canon_dd) = std::fs::canonicalize(data_dir) {
+        if canon_existing.starts_with(&canon_dd) {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
+    let final_path = canon_existing.join(suffix).join(file_name);
+    let normalized = final_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    let lower_path = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+
+    // Denylist mirroring `validate_readable_user_file` plus OS/system & Startup
+    // locations: allows D:\, E:\, OneDrive\Desktop, Pictures, Masaüstü, etc.
+    // while preventing writes into app secrets, system dirs, or startup folders.
+    let blocked_dir_fragments = [
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.keys/",
+        "/appdata/roaming/com.ldchat.desktop/",
+        "/appdata/local/com.ldchat.desktop/",
+        "/windows/",
+        "/program files/",
+        "/program files (x86)/",
+        "/programdata/",
+        "/start menu/programs/startup/",
+        "/etc/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/system/",
+        "/library/",
+    ];
+    if blocked_dir_fragments.iter().any(|frag| lower_path.contains(frag)) {
+        return Err(VeilError::PermissionDenied);
+    }
+
+    if let Some(name_str) = file_name.to_str() {
+        let lower_name = name_str.to_ascii_lowercase();
+        if lower_name == ".env"
+            || lower_name.starts_with(".env.")
+            || lower_name == "secrets.enc"
+            || lower_name == "secrets.key"
+            || lower_name == "autounlock.bin"
+            || lower_name == "kdf_salt.bin"
+            || lower_name.starts_with("ldchat.db")
+        {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
+    Ok(final_path)
 }
 
-fn dirs_next() -> Vec<std::path::PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let h = std::path::PathBuf::from(home);
-        v.push(h.join("Downloads"));
-        v.push(h.join("Desktop"));
-        v.push(h.join("Documents"));
-        v.push(h.join("Belgeler"));
-    }
-    if let Ok(dl) = std::env::var("USERPROFILE") { v.push(std::path::PathBuf::from(dl).join("Downloads")); }
-    v
+fn validate_download_path(input_path: &str, data_dir: &std::path::Path) -> Result<std::path::PathBuf, VeilError> {
+    validate_user_output_path(input_path, data_dir)
 }
 
 /// Download and decrypt a file to the destination path.
@@ -683,7 +847,11 @@ pub async fn download_file(
     let (ciphertext, content_key, nonce_bytes, _) =
         resolve_file_metadata_and_ciphertext(&input.file_id, &state).await?;
 
-    let plaintext = file_enc::decrypt_file(&ciphertext, &content_key, &nonce_bytes)?;
+    let plaintext = tokio::task::spawn_blocking(move || {
+        file_enc::decrypt_file(&ciphertext, &content_key, &nonce_bytes)
+    })
+    .await
+    .map_err(|_| VeilError::DecryptionError)??;
     if plaintext.len() as u64 > MAX_FILE_SIZE { return Err(VeilError::FileTooLarge); }
     if let Some(parent) = dest.parent() { let _ = tokio::fs::create_dir_all(parent).await; }
     tokio::fs::write(&dest, plaintext).await?;
@@ -701,71 +869,71 @@ pub async fn get_file_data_url(
     let (ciphertext, content_key, nonce_bytes, mime_hint) =
         resolve_file_metadata_and_ciphertext(&file_id, &state).await?;
 
-    let plaintext = file_enc::decrypt_file(&ciphertext, &content_key, &nonce_bytes)?;
+    // Offload multi-MB ChaCha20-Poly1305 decryption, magic-byte sniffing, and
+    // Base64 encoding to Tokio's blocking thread pool.
+    tokio::task::spawn_blocking(move || -> Result<String, VeilError> {
+        let plaintext = file_enc::decrypt_file(&ciphertext, &content_key, &nonce_bytes)?;
 
-    let mime = if plaintext.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if plaintext.starts_with(b"\xFF\xD8\xFF") {
-        "image/jpeg"
-    } else if plaintext.starts_with(b"GIF87a") || plaintext.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if plaintext.len() > 12 && &plaintext[0..4] == b"RIFF" && &plaintext[8..12] == b"WEBP" {
-        "image/webp"
-    } else if plaintext.starts_with(b"BM") {
-        "image/bmp"
-    } else if plaintext.starts_with(b"<svg") || (plaintext.starts_with(b"<?xml") && plaintext.windows(4).any(|w| w == b"<svg")) {
-        "image/svg+xml"
-    } else if plaintext.len() > 12 && &plaintext[4..8] == b"ftyp" && &plaintext[8..12] == b"avif" {
-        "image/avif"
-    } else if plaintext.len() > 8 && (&plaintext[4..8] == b"ftyp" || &plaintext[4..8] == b"moov") {
-        "video/mp4"
-    } else if plaintext.starts_with(b"\x1A\x45\xDF\xA3") {
-        if let Some(ref hint) = mime_hint {
-            if hint.starts_with("video/") {
-                "video/webm"
-            } else if hint.starts_with("audio/") || hint.contains("opus") || hint.contains("audio") || hint.contains("ses") {
-                "audio/webm"
-            } else {
-                // Inspect header tracks for video vs audio codec
-                if plaintext.windows(5).any(|w| w == b"V_VP8" || w == b"V_VP9" || w == b"V_AV1") {
+        let mime = if plaintext.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if plaintext.starts_with(b"\xFF\xD8\xFF") {
+            "image/jpeg"
+        } else if plaintext.starts_with(b"GIF87a") || plaintext.starts_with(b"GIF89a") {
+            "image/gif"
+        } else if plaintext.len() > 12 && &plaintext[0..4] == b"RIFF" && &plaintext[8..12] == b"WEBP" {
+            "image/webp"
+        } else if plaintext.starts_with(b"BM") {
+            "image/bmp"
+        } else if plaintext.starts_with(b"<svg") || (plaintext.starts_with(b"<?xml") && plaintext.windows(4).any(|w| w == b"<svg")) {
+            "image/svg+xml"
+        } else if plaintext.len() > 12 && &plaintext[4..8] == b"ftyp" && &plaintext[8..12] == b"avif" {
+            "image/avif"
+        } else if plaintext.len() > 8 && (&plaintext[4..8] == b"ftyp" || &plaintext[4..8] == b"moov") {
+            "video/mp4"
+        } else if plaintext.starts_with(b"\x1A\x45\xDF\xA3") {
+            if let Some(ref hint) = mime_hint {
+                if hint.starts_with("video/") {
+                    "video/webm"
+                } else if hint.starts_with("audio/") || hint.contains("opus") || hint.contains("audio") || hint.contains("ses") {
+                    "audio/webm"
+                } else if plaintext.windows(5).any(|w| w == b"V_VP8" || w == b"V_VP9" || w == b"V_AV1") {
                     "video/webm"
                 } else {
                     "audio/webm"
                 }
-            }
-        } else {
-            // Inspect header tracks for video vs audio codec
-            if plaintext.windows(5).any(|w| w == b"V_VP8" || w == b"V_VP9" || w == b"V_AV1") {
+            } else if plaintext.windows(5).any(|w| w == b"V_VP8" || w == b"V_VP9" || w == b"V_AV1") {
                 "video/webm"
             } else {
                 "audio/webm"
             }
-        }
-    } else if plaintext.starts_with(b"fLaC") {
-        "audio/flac"
-    } else if plaintext.starts_with(b"ID3") || (plaintext.len() > 2 && plaintext[0] == 0xFF && (plaintext[1] & 0xE0) == 0xE0) {
-        "audio/mpeg"
-    } else if plaintext.starts_with(b"OggS") {
-        if let Some(ref hint) = mime_hint {
-            if hint.starts_with("audio/") {
-                hint.as_str()
+        } else if plaintext.starts_with(b"fLaC") {
+            "audio/flac"
+        } else if plaintext.starts_with(b"ID3") || (plaintext.len() > 2 && plaintext[0] == 0xFF && (plaintext[1] & 0xE0) == 0xE0) {
+            "audio/mpeg"
+        } else if plaintext.starts_with(b"OggS") {
+            if let Some(ref hint) = mime_hint {
+                if hint.starts_with("audio/") {
+                    hint.as_str()
+                } else {
+                    "audio/ogg"
+                }
             } else {
                 "audio/ogg"
             }
+        } else if plaintext.len() > 12 && &plaintext[0..4] == b"RIFF" && &plaintext[8..12] == b"WAVE" {
+            "audio/wav"
+        } else if plaintext.starts_with(b"%PDF") {
+            "application/pdf"
+        } else if let Some(ref hint) = mime_hint {
+            hint.as_str()
         } else {
-            "audio/ogg"
-        }
-    } else if plaintext.len() > 12 && &plaintext[0..4] == b"RIFF" && &plaintext[8..12] == b"WAVE" {
-        "audio/wav"
-    } else if plaintext.starts_with(b"%PDF") {
-        "application/pdf"
-    } else if let Some(ref hint) = mime_hint {
-        hint.as_str()
-    } else {
-        "application/octet-stream"
-    };
+            "application/octet-stream"
+        };
 
-    Ok(format!("data:{mime};base64,{}", B64.encode(&plaintext)))
+        Ok(format!("data:{mime};base64,{}", B64.encode(&plaintext)))
+    })
+    .await
+    .map_err(|_| VeilError::DecryptionError)?
 }
 
 #[cfg(test)]
@@ -898,5 +1066,65 @@ mod tests {
         assert!(read_local_cached_blob(&missing, 1).await.is_none());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn p0_3_validate_readable_user_file_and_output_path_block_app_data_and_secrets() {
+        let base = std::env::temp_dir().join(format!("velavox-p03-test-{}", Uuid::new_v4()));
+        let data_dir = base.join("com.ldchat.desktop");
+        let user_dir = base.join("user-files");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let db_file = data_dir.join("ldchat.db");
+        let secret_key = user_dir.join("private.key");
+        let env_file = user_dir.join(".env");
+        let safe_photo = user_dir.join("photo.png");
+        std::fs::write(&db_file, b"sqlite").unwrap();
+        std::fs::write(&secret_key, b"secret").unwrap();
+        std::fs::write(&env_file, b"KEY=1").unwrap();
+        std::fs::write(&safe_photo, b"pngdata").unwrap();
+
+        // Reading inside AppData or sensitive filenames must be denied.
+        assert!(validate_readable_user_file(db_file.to_str().unwrap(), Some(&data_dir)).is_err());
+        assert!(validate_readable_user_file(secret_key.to_str().unwrap(), Some(&data_dir)).is_err());
+        assert!(validate_readable_user_file(env_file.to_str().unwrap(), Some(&data_dir)).is_err());
+        assert!(validate_readable_user_file("relative/photo.png", Some(&data_dir)).is_err());
+        assert!(validate_readable_user_file("C:\\Users\\x\\..\\photo.png", Some(&data_dir)).is_err());
+
+        // Normal user file outside AppData is permitted.
+        let ok = validate_readable_user_file(safe_photo.to_str().unwrap(), Some(&data_dir));
+        assert!(ok.is_ok(), "normal user file should be readable: {ok:?}");
+
+        // Writing downloads/exports into AppData must be rejected.
+        let evil_out = data_dir.join("payload.exe");
+        assert!(validate_user_output_path(evil_out.to_str().unwrap(), &data_dir).is_err());
+
+        // B3: Writing downloads/exports to custom user folders (e.g. non-C: drives,
+        // OneDrive/Desktop, Masaüstü, Pictures) must be allowed.
+        let custom_dir = base.join("OneDrive").join("Masaüstü");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let ok_out = validate_user_output_path(
+            custom_dir.join("backup.ldchat").to_str().unwrap(),
+            &data_dir,
+        );
+        assert!(ok_out.is_ok(), "custom user output folder should be allowed: {ok_out:?}");
+
+        // B3: System dirs, Startup, credential dirs, and secret filenames remain blocked.
+        let ssh_dir = base.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        assert!(validate_user_output_path(ssh_dir.join("authorized_keys").to_str().unwrap(), &data_dir).is_err());
+        assert!(validate_user_output_path(user_dir.join(".env").to_str().unwrap(), &data_dir).is_err());
+        assert!(validate_user_output_path(user_dir.join("ldchat.db").to_str().unwrap(), &data_dir).is_err());
+        let startup_dir = base.join("Start Menu").join("Programs").join("Startup");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        assert!(validate_user_output_path(startup_dir.join("evil.bat").to_str().unwrap(), &data_dir).is_err());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(validate_user_output_path(r"C:\Windows\System32\evil.dll", &data_dir).is_err());
+            assert!(validate_user_output_path(r"C:\Program Files\evil.exe", &data_dir).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

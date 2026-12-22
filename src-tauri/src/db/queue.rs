@@ -177,6 +177,9 @@ mod tests {
         let db = Database {
             conn: Mutex::new(Connection::open_in_memory().unwrap()),
             link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+            mls_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            activity_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            roles_normalized: std::sync::atomic::AtomicBool::new(false),
         };
         db.run_migrations().unwrap();
         db

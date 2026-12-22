@@ -490,6 +490,7 @@ function createMessageStore() {
   let mlsSessionUnlisten: (() => void) | null = null;
   let mlsPendingUnlisten: (() => void) | null = null;
   let dmKeyReadyUnlisten: (() => void) | null = null;
+  let dmPeerKeyChangedUnlisten: (() => void) | null = null;
   let keyWaitingUnlisten: (() => void) | null = null;
   let messageFailedUnlisten: (() => void) | null = null;
   let messageStatusUnlisten: (() => void) | null = null;
@@ -853,6 +854,27 @@ function createMessageStore() {
               const isActive = ui.activeChannelId === channelId || ui.activeDmId === channelId;
               void this.syncChannel(channelId);
               if (isActive) void this.loadMessages(channelId);
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!dmPeerKeyChangedUnlisten) {
+        try {
+          // Visible security alert when a DM peer's device encryption key rotates.
+          dmPeerKeyChangedUnlisten = await listen<{
+            channelId?: string;
+            peerId?: string;
+            oldKeyFingerprint?: string;
+            newKeyFingerprint?: string;
+          }>(
+            'veilanon:dm-peer-key-changed',
+            (event) => {
+              const newFp = event.payload?.newKeyFingerprint;
+              const suffix = newFp ? ` (Yeni parmak izi: ${newFp})` : '';
+              toastStore.warning(
+                `Güvenlik uyarısı: Karşı tarafın cihaz şifreleme anahtarı değişti. Yeni bir cihaz kurulumu değilse bu kişiyi doğrulayın.${suffix}`,
+                9000
+              );
             }
           );
         } catch { /* ignored */ }
@@ -1841,6 +1863,7 @@ function createMessageStore() {
       }
       for (const unlisten of [
         dmKeyReadyUnlisten,
+        dmPeerKeyChangedUnlisten,
         keyWaitingUnlisten,
         messageFailedUnlisten,
         messageStatusUnlisten,
@@ -1852,6 +1875,7 @@ function createMessageStore() {
         try { unlisten?.(); } catch { /* ignore */ }
       }
       dmKeyReadyUnlisten = null;
+      dmPeerKeyChangedUnlisten = null;
       keyWaitingUnlisten = null;
       messageFailedUnlisten = null;
       messageStatusUnlisten = null;

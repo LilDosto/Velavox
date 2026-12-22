@@ -39,6 +39,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0026_user_activity_badges", MIGRATION_0026),
     ("0027_activity_discovery_counts", MIGRATION_0027),
     ("0028_activity_tracks_indexes", MIGRATION_0028),
+    ("0029_mls_activity_tables_and_perf_indexes", MIGRATION_0029),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -413,6 +414,28 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                      WHERE id IN (SELECT id FROM local_identity)",
                     [],
                 )?;
+            } else if *name == "0029_mls_activity_tables_and_perf_indexes" {
+                tx.execute_batch(sql)?;
+                // Ensure optional columns exist on pre-existing tables without runtime PRAGMA/ALTER churn.
+                for (table, col, col_def) in [
+                    ("mls_handshake_attempts", "last_request_at", "INTEGER NOT NULL DEFAULT 0"),
+                    ("activity_tracks", "play_count", "INTEGER NOT NULL DEFAULT 1"),
+                    ("activity_games", "app_id", "TEXT"),
+                ] {
+                    let has_col: bool = tx.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"
+                        ),
+                        [col],
+                        |row| row.get(0),
+                    )?;
+                    if !has_col {
+                        tx.execute(
+                            &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+                            [],
+                        )?;
+                    }
+                }
             } else {
                 tx.execute_batch(sql)?;
             }
@@ -968,5 +991,87 @@ const MIGRATION_0027: &str = "";
 const MIGRATION_0028: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_activity_tracks_recent ON activity_tracks(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_tracks_top ON activity_tracks(play_count DESC, played_at DESC);
+"#;
+
+// ── Migration 0029: Additive MLS/activity/cache tables + P2 performance indexes
+const MIGRATION_0029: &str = r#"
+CREATE TABLE IF NOT EXISTS mls_local_key_packages (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,
+    kp_b64      TEXT NOT NULL,
+    secret_blob TEXT NOT NULL,
+    created_at  INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS mls_decrypted_cache (
+    message_id      TEXT PRIMARY KEY,
+    content_cipher  TEXT NOT NULL,
+    content_nonce   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS mls_pending_publish (
+    channel_id  TEXT PRIMARY KEY,
+    payload     TEXT NOT NULL,
+    created_at  INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS mls_handshake_attempts (
+    channel_id      TEXT PRIMARY KEY,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_request_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS activity_games (
+    game_key        TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    total_seconds   INTEGER NOT NULL DEFAULT 0,
+    last_played_at  INTEGER NOT NULL DEFAULT 0,
+    cover_url       TEXT,
+    app_id          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS activity_tracks (
+    track_key   TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    artist      TEXT NOT NULL,
+    art_url     TEXT,
+    played_at   INTEGER NOT NULL DEFAULT 0,
+    play_count  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS activity_discovered_games (
+    game_key        TEXT PRIMARY KEY,
+    first_seen_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS activity_discovered_artists (
+    artist_key      TEXT PRIMARY KEY,
+    first_seen_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS link_security_cache (
+    url          TEXT PRIMARY KEY,
+    verdict      TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    cached_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS embed_preview_cache (
+    url          TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    cached_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_created_at_desc ON messages(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_pinned_channel ON messages(channel_id, created_at DESC) WHERE pinned = 1 AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_invites_space_created ON invites(space_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dm_sessions_peer ON dm_sessions(peer_id);
+CREATE INDEX IF NOT EXISTS idx_user_profiles_username_lower ON user_profiles(lower(username));
+CREATE INDEX IF NOT EXISTS idx_user_profiles_display_name_lower ON user_profiles(lower(display_name));
+CREATE INDEX IF NOT EXISTS idx_mls_local_kp_user_created ON mls_local_key_packages(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_link_security_cache_cached_at ON link_security_cache(cached_at);
+CREATE INDEX IF NOT EXISTS idx_embed_preview_cache_cached_at ON embed_preview_cache(cached_at);
 "#;
 

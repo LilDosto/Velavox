@@ -17,7 +17,7 @@ use crate::models::channel::ChannelType;
 use crate::models::space::Permissions;
 use crate::state::AppState;
 use crate::config;
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
@@ -417,7 +417,7 @@ pub(crate) fn effective_channel_permissions(
     let space = db
         .get_space(space_id)?
         .ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    let is_owner = space.owner_id == *user_id || space.is_owner;
+    let is_owner = space.owner_id == *user_id;
     if is_owner {
         return Ok(Permissions::all());
     }
@@ -546,7 +546,7 @@ pub(crate) fn can_moderate_target(
         })
         .collect();
     Ok(crate::models::space::can_actor_outrank(
-        space.owner_id == *caller_id || space.is_owner,
+        space.owner_id == *caller_id,
         space.owner_id == *target_id,
         &caller_roles,
         &target_roles,
@@ -563,7 +563,7 @@ fn can_manage_role_position(
     target_role_position: i32,
 ) -> VeilResult<bool> {
     let space = db.get_space(space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    if space.owner_id == *caller_id || space.is_owner {
+    if space.owner_id == *caller_id {
         return Ok(true);
     }
     if !can_moderate(db, space_id, caller_id, "manage_roles")? {
@@ -579,6 +579,27 @@ fn parse_space_id(s: &str) -> VeilResult<Uuid> {
 
 fn parse_channel_id(s: &str) -> VeilResult<Uuid> {
     Uuid::parse_str(s).map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))
+}
+
+/// Strict charset guard for PostgREST-interpolated invite codes / vanity links.
+/// Blocks PostgREST filter injection characters (`,`, `.`, `&`, `=`, `(`, `)`, `*`, `%`).
+pub(crate) fn validate_invite_or_link_token(raw: &str) -> VeilResult<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(VeilError::InvalidInput("Geçersiz davet kodu veya bağlantı".into()));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(VeilError::InvalidInput("Geçersiz davet kodu karakteri".into()));
+    }
+    Ok(trimmed)
+}
+
+/// Percent-encode a validated filter value before interpolating into a PostgREST query string.
+pub(crate) fn encode_postgrest_value(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
 
 fn parse_channel_type(s: &str) -> VeilResult<ChannelType> {
@@ -712,16 +733,14 @@ async fn fetch_remote_channels(state: &AppState, space_id: Uuid) -> Option<Remot
         space_id
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>(
-                "channels",
-                &filter,
-                Some("position.asc"),
-                Some(REMOTE_PAGE_LIMIT),
-            )
-            .await
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>(
+            "channels",
+            &filter,
+            Some("position.asc"),
+            Some(REMOTE_PAGE_LIMIT),
+        )
+        .await
     };
     match rows {
         Ok(rows) => {
@@ -771,38 +790,307 @@ async fn fetch_remote_roles(state: &AppState, space_id: Uuid) -> Option<Vec<Remo
         space_id
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("roles", &filter, Some("position.asc"), Some(100))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("roles", &filter, Some("position.asc"), Some(100))
             .await
             .ok()?
     };
     Some(rows.iter().filter_map(remote_role_from_value).collect())
 }
 
-async fn fetch_remote_membership_ids(state: &AppState, space_id: Uuid) -> Option<Vec<Uuid>> {
-    if !config::configured("VEILANON_SUPABASE_URL") {
+/// Maximum pages fetched per paginated batch query (20 * 500 = 10,000 rows).
+const MAX_BATCH_PAGES: usize = 20;
+/// Maximum `space_id` UUIDs per `space_id=in.(...)` filter to keep PostgREST URLs short.
+const BATCH_SPACE_CHUNK_SIZE: usize = 40;
+
+/// Paginate a PostgREST `select` over `space_id=in.(...)` chunks so combined rows
+/// across many spaces are never silently truncated at the 500-row PostgREST cap.
+/// Returns `Some((rows, complete))` where `complete` is true only when every chunk
+/// reached a terminal short page (`page.len() < REMOTE_PAGE_LIMIT`).
+async fn select_authenticated_paginated_chunks(
+    state: &AppState,
+    table: &str,
+    space_ids: &[String],
+    select_cols: &str,
+    order: Option<&str>,
+) -> Option<(Vec<serde_json::Value>, bool)> {
+    if !config::configured("VEILANON_SUPABASE_URL") || space_ids.is_empty() {
         return None;
     }
-    let filter = format!("space_id=eq.{}&select=user_id", space_id);
-    let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("memberships", &filter, None, Some(100))
+    let mut all_rows: Vec<serde_json::Value> = Vec::new();
+    let mut all_complete = true;
+    for chunk in space_ids.chunks(BATCH_SPACE_CHUNK_SIZE) {
+        let base_filter = format!(
+            "space_id=in.({})&select={}",
+            chunk.join(","),
+            select_cols
+        );
+        let mut offset: usize = 0;
+        let mut chunk_complete = false;
+        for _ in 0..MAX_BATCH_PAGES {
+            let filter = if offset == 0 {
+                base_filter.clone()
+            } else {
+                format!("{}&offset={}", base_filter, offset)
+            };
+            let page = super::auth::select_authenticated::<serde_json::Value>(
+                state,
+                table,
+                &filter,
+                order,
+                Some(REMOTE_PAGE_LIMIT),
+            )
             .await
-            .ok()?
+            .ok()?;
+            let page_len = page.len();
+            all_rows.extend(page);
+            if page_len < REMOTE_PAGE_LIMIT as usize {
+                chunk_complete = true;
+                break;
+            }
+            offset += page_len;
+        }
+        if !chunk_complete {
+            all_complete = false;
+        }
+    }
+    Some((all_rows, all_complete))
+}
+
+/// Targeted remote role/owner refresh for a single voice moderation actor & target.
+/// Called ONCE from `realtime.rs` when local SQLite fails `authorize_voice_broadcast_event`
+/// so newly promoted moderators or unvisited spaces do not suffer false-negative drops.
+pub(crate) async fn refresh_actor_space_roles(
+    state: &AppState,
+    space_id: &Uuid,
+    actor_id: &Uuid,
+    target_user_id: &Uuid,
+) -> bool {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return false;
+    }
+    let roles_filter = format!(
+        "space_id=eq.{}&select=id,name,color,permissions,position",
+        space_id
+    );
+    let space_filter = format!("id=eq.{}&select=id,owner_id", space_id);
+    let rm_filter = if actor_id == target_user_id {
+        format!("user_id=eq.{}&select=user_id,role_id", actor_id)
+    } else {
+        format!(
+            "user_id=in.({},{})&select=user_id,role_id",
+            actor_id, target_user_id
+        )
     };
-    Some(
-        rows.iter()
-            .filter_map(|m| {
-                m.get("user_id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| Uuid::parse_str(s).ok())
-            })
-            .collect(),
+
+    let fetch = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            super::auth::select_authenticated::<serde_json::Value>(
+                state,
+                "roles",
+                &roles_filter,
+                Some("position.asc"),
+                Some(REMOTE_PAGE_LIMIT),
+            ),
+            super::auth::select_authenticated::<serde_json::Value>(
+                state,
+                "spaces",
+                &space_filter,
+                None,
+                Some(1),
+            ),
+            super::auth::select_authenticated::<serde_json::Value>(
+                state,
+                "role_members",
+                &rm_filter,
+                None,
+                Some(REMOTE_PAGE_LIMIT),
+            ),
+        )
+    })
+    .await;
+
+    let Ok((roles_res, space_res, rm_res)) = fetch else {
+        return false;
+    };
+
+    let mut refreshed_any = false;
+    let mut space_role_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+
+    if let Ok(role_rows) = roles_res {
+        let parsed: Vec<RemoteRoleRow> = role_rows
+            .iter()
+            .filter_map(remote_role_from_value)
+            .collect();
+        let db = state.db.read().await;
+        for role in &parsed {
+            space_role_ids.insert(role.id);
+            let _ = db.upsert_role(
+                &role.id,
+                space_id,
+                &role.name,
+                role.color.as_deref(),
+                &role.permissions,
+                role.position,
+            );
+        }
+        refreshed_any = true;
+    } else {
+        let db = state.db.read().await;
+        if let Ok(local_roles) = db.list_roles(space_id) {
+            for r in local_roles {
+                space_role_ids.insert(r.id);
+            }
+        }
+    }
+
+    if let Ok(space_rows) = space_res {
+        if let Some(owner_id) = space_rows
+            .first()
+            .and_then(|s| s.get("owner_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            let db = state.db.read().await;
+            let _ = db.execute(
+                "UPDATE spaces SET owner_id = ?1 WHERE id = ?2",
+                rusqlite::params![owner_id.to_string(), space_id.to_string()],
+            );
+            let _ = db.add_space_member(space_id, &owner_id);
+            let _ = db.set_space_owner(space_id, &owner_id, true);
+            refreshed_any = true;
+        }
+    }
+
+    if let Ok(rm_rows) = rm_res {
+        let mut actor_roles: Vec<Uuid> = Vec::new();
+        let mut target_roles: Vec<Uuid> = Vec::new();
+        for row in &rm_rows {
+            let Some(uid) = row
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let Some(rid) = row
+                .get("role_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            if !space_role_ids.contains(&rid) {
+                continue;
+            }
+            if uid == *actor_id {
+                actor_roles.push(rid);
+            }
+            if uid == *target_user_id {
+                target_roles.push(rid);
+            }
+        }
+        let db = state.db.read().await;
+        let _ = db.update_space_member_roles(space_id, actor_id, &actor_roles);
+        if actor_id != target_user_id {
+            let _ = db.update_space_member_roles(space_id, target_user_id, &target_roles);
+        }
+        refreshed_any = true;
+    }
+
+    refreshed_any
+}
+
+/// Batched channel fetch for multiple spaces with PostgREST pagination so
+/// combined channels across spaces never truncate at 500 rows.
+async fn fetch_remote_channels_batch(
+    state: &AppState,
+    space_ids: &[String],
+) -> Option<(std::collections::HashMap<Uuid, Vec<RemoteChannel>>, bool)> {
+    let (rows, pages_complete) = select_authenticated_paginated_chunks(
+        state,
+        "channels",
+        space_ids,
+        "id,space_id,name,channel_type,position,is_nsfw,is_e2ee,topic,slow_mode_seconds,permission_overrides",
+        Some("space_id.asc,position.asc,id.asc"),
     )
+    .await?;
+    let mut grouped: std::collections::HashMap<Uuid, Vec<RemoteChannel>> =
+        std::collections::HashMap::new();
+    let mut parsed_count = 0usize;
+    for r in &rows {
+        let Some(sid) = r
+            .get("space_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        if let Some(ch) = remote_channel_from_value(r) {
+            grouped.entry(sid).or_default().push(ch);
+            parsed_count += 1;
+        }
+    }
+    let complete = pages_complete && parsed_count == rows.len();
+    Some((grouped, complete))
+}
+
+async fn fetch_remote_roles_batch(
+    state: &AppState,
+    space_ids: &[String],
+) -> Option<std::collections::HashMap<Uuid, Vec<RemoteRoleRow>>> {
+    let (rows, _) = select_authenticated_paginated_chunks(
+        state,
+        "roles",
+        space_ids,
+        "id,space_id,name,color,permissions,position",
+        Some("space_id.asc,position.asc,id.asc"),
+    )
+    .await?;
+    let mut grouped: std::collections::HashMap<Uuid, Vec<RemoteRoleRow>> =
+        std::collections::HashMap::new();
+    for r in &rows {
+        let Some(sid) = r
+            .get("space_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        if let Some(role) = remote_role_from_value(r) {
+            grouped.entry(sid).or_default().push(role);
+        }
+    }
+    Some(grouped)
+}
+
+async fn fetch_remote_memberships_batch(
+    state: &AppState,
+    space_ids: &[String],
+) -> Option<std::collections::HashMap<Uuid, Vec<Uuid>>> {
+    let (rows, _) = select_authenticated_paginated_chunks(
+        state,
+        "memberships",
+        space_ids,
+        "space_id,user_id",
+        Some("space_id.asc,user_id.asc"),
+    )
+    .await?;
+    let mut grouped: std::collections::HashMap<Uuid, Vec<Uuid>> =
+        std::collections::HashMap::new();
+    for m in &rows {
+        if let (Some(sid), Some(uid)) = (
+            m.get("space_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok()),
+            m.get("user_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok()),
+        ) {
+            grouped.entry(sid).or_default().push(uid);
+        }
+    }
+    Some(grouped)
 }
 
 /// Authoritative ban check before a join. The local `banned_members` cache can
@@ -957,6 +1245,17 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
 
             if let Some(remote_spaces) = remote_spaces {
                 let mut fetched_ids = std::collections::HashSet::new();
+                let batch_space_ids: Vec<String> = remote_spaces
+                    .iter()
+                    .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect();
+
+                // Fetch channels, roles, and memberships for ALL spaces in 3 parallel batched HTTP queries (replaces 3*N serial loop).
+                let (mut batch_channels, mut batch_roles, mut batch_memberships) = tokio::join!(
+                    fetch_remote_channels_batch(&state, &batch_space_ids),
+                    fetch_remote_roles_batch(&state, &batch_space_ids),
+                    fetch_remote_memberships_batch(&state, &batch_space_ids),
+                );
 
                 for s in remote_spaces {
                     let (Some(id_str), Some(name)) = (
@@ -1025,11 +1324,16 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                         remote_owner_id
                     };
 
-                    // Fetch every remote page BEFORE taking the DB guard: no
-                    // network await may run while a db read guard is held.
-                    let channel_page = fetch_remote_channels(&state, id).await;
-                    let remote_roles = fetch_remote_roles(&state, id).await;
-                    let remote_member_ids = fetch_remote_membership_ids(&state, id).await;
+                    let channel_page = batch_channels.as_mut().map(|(map, complete)| RemoteChannelPage {
+                        channels: map.remove(&id).unwrap_or_default(),
+                        complete: *complete,
+                    });
+                    let remote_roles = batch_roles
+                        .as_mut()
+                        .map(|map| map.remove(&id).unwrap_or_default());
+                    let remote_member_ids = batch_memberships
+                        .as_mut()
+                        .map(|map| map.remove(&id).unwrap_or_default());
 
                     let db = state.db.read().await;
                     let _ = db.insert_space_full(
@@ -1358,9 +1662,12 @@ pub async fn spaces_transfer_ownership(
     drop(db);
 
     if !is_member && config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
         let filter = format!("space_id=eq.{}&user_id=eq.{}", space_id, new_owner_id);
-        if let Ok(memberships) = network.api.select::<serde_json::Value>("memberships", &filter, None, Some(1)).await {
+        let memberships = {
+            let api = state.network.read().await.api_snapshot();
+            api.select::<serde_json::Value>("memberships", &filter, None, Some(1)).await
+        };
+        if let Ok(memberships) = memberships {
             if !memberships.is_empty() {
                 let db = state.db.read().await;
                 let _ = db.add_space_member(&space_id, &new_owner_id);
@@ -1417,7 +1724,10 @@ fn sniff_space_image_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilError> {
+fn resolve_image_bytes(
+    path_or_data: &str,
+    data_dir: Option<&std::path::Path>,
+) -> Result<(Vec<u8>, String), VeilError> {
     let bytes = if path_or_data.starts_with("data:image/") {
         let (_, b64) = path_or_data
             .split_once(',')
@@ -1425,7 +1735,24 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
         B64.decode(b64)
             .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?
     } else {
-        std::fs::read(path_or_data).map_err(VeilError::FileError)?
+        let safe_path = super::files::validate_readable_user_file(path_or_data, data_dir)?;
+        let ext = safe_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            return Err(VeilError::InvalidInput(
+                "Desteklenmeyen dosya uzantısı (PNG, JPG, GIF veya WEBP olmalıdır).".into(),
+            ));
+        }
+        let meta = std::fs::metadata(&safe_path).map_err(VeilError::FileError)?;
+        if meta.len() == 0 || meta.len() > MAX_SPACE_IMAGE_BYTES as u64 {
+            return Err(VeilError::InvalidInput(
+                "Görsel boyutu 1 byte ile 10 MB arasında olmalıdır.".into(),
+            ));
+        }
+        std::fs::read(&safe_path).map_err(VeilError::FileError)?
     };
     if bytes.is_empty() || bytes.len() > MAX_SPACE_IMAGE_BYTES {
         return Err(VeilError::InvalidInput(
@@ -1459,7 +1786,8 @@ pub async fn spaces_set_banner(
         row.banner_hash.clone()
     };
 
-    let (bytes, ext) = resolve_image_bytes(&path)?;
+    let data_dir = state.app.path().app_data_dir().ok();
+    let (bytes, ext) = resolve_image_bytes(&path, data_dir.as_deref())?;
     if bytes.is_empty() {
         return Err(VeilError::InvalidInput("Banner görseli boş.".into()));
     }
@@ -1482,26 +1810,15 @@ pub async fn spaces_set_banner(
     // `spaces_list` sync replaced a fresh local banner with a stale remote hash.
     if config::configured("VEILANON_SUPABASE_URL") {
         let remote_result = async {
-            {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .upload_blob(&format!("banners/{}", hash), bytes.clone())
-                    .await?;
-                network
-                    .api
-                    .upload_blob(&format!("files/banners/{}", hash), bytes.clone())
-                    .await?;
-            }
-            let network = state.network.read().await;
-            network
-                .api
-                .update(
-                    "spaces",
-                    &format!("id=eq.{}", space_id),
-                    &serde_json::json!({ "banner_hash": hash }),
-                )
-                .await
+            let api = state.network.read().await.api_snapshot();
+            api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await?;
+            api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await?;
+            api.update(
+                "spaces",
+                &format!("id=eq.{}", space_id),
+                &serde_json::json!({ "banner_hash": hash }),
+            )
+            .await
         }
         .await;
 
@@ -1543,7 +1860,8 @@ pub async fn spaces_set_icon(
         row.icon_hash.clone()
     };
 
-    let (bytes, ext) = resolve_image_bytes(&path)?;
+    let data_dir = state.app.path().app_data_dir().ok();
+    let (bytes, ext) = resolve_image_bytes(&path, data_dir.as_deref())?;
 
     let avatars_dir = super::auth::media_dir(&state.app, "avatars")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
@@ -1560,26 +1878,15 @@ pub async fn spaces_set_icon(
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let remote_result = async {
-            {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .upload_blob(&format!("avatars/{}", hash), bytes.clone())
-                    .await?;
-                network
-                    .api
-                    .upload_blob(&format!("files/avatars/{}", hash), bytes.clone())
-                    .await?;
-            }
-            let network = state.network.read().await;
-            network
-                .api
-                .update(
-                    "spaces",
-                    &format!("id=eq.{}", space_id),
-                    &serde_json::json!({ "icon_hash": hash }),
-                )
-                .await
+            let api = state.network.read().await.api_snapshot();
+            api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await?;
+            api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await?;
+            api.update(
+                "spaces",
+                &format!("id=eq.{}", space_id),
+                &serde_json::json!({ "icon_hash": hash }),
+            )
+            .await
         }
         .await;
 
@@ -1652,9 +1959,9 @@ pub async fn spaces_leave(space_id: String, state: State<'_, AppState>) -> Resul
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let filter = format!("space_id=eq.{}&user_id=eq.{}", space_id, identity.id);
-        let _ = network.api.delete("memberships", &filter).await;
+        let _ = api.delete("memberships", &filter).await;
     }
 
     let _ = state.app.emit("space:deleted", serde_json::json!({ "spaceId": space_id.to_string() }));
@@ -1714,7 +2021,7 @@ pub async fn channels_create(
     state: State<'_, AppState>,
 ) -> Result<ChannelInfo, VeilError> {
     let identity = state.get_or_restore_identity().await;
-    let _identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&input.space_id)?;
     let channel_type = parse_channel_type(&input.channel_type)?;
 
@@ -1723,6 +2030,9 @@ pub async fn channels_create(
     }
 
     let db = state.db.read().await;
+    if !can_moderate(&db, &space_id, &identity.id, "manage_channels")? {
+        return Err(VeilError::PermissionDenied);
+    }
     let position = input.position.unwrap_or(db.next_channel_position(Some(&space_id))?);
     // Always-on E2EE: every channel (text, voice, announcement, forum, etc.) is encrypted by default.
     let want_e2ee = true;
@@ -1967,18 +2277,15 @@ pub async fn channels_reorder(
 
     if config::configured("VEILANON_SUPABASE_URL") {
         super::auth::ensure_supabase_session(&state).await;
+        let api = state.network.read().await.api_snapshot();
         for (idx, channel_id) in ordered.iter().enumerate() {
-            let res = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .update(
-                        "channels",
-                        &format!("id=eq.{}&space_id=eq.{}", channel_id, space_id),
-                        &serde_json::json!({ "position": idx as i32 }),
-                    )
-                    .await
-            };
+            let res = api
+                .update(
+                    "channels",
+                    &format!("id=eq.{}&space_id=eq.{}", channel_id, space_id),
+                    &serde_json::json!({ "position": idx as i32 }),
+                )
+                .await;
             if let Err(err) = res {
                 let db = state.db.read().await;
                 let _ = db.reorder_channels(&space_id, &previous_order);
@@ -2130,9 +2437,8 @@ pub async fn roles_create(
     };
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
+        let api = state.network.read().await.api_snapshot();
+        let _ = api
             .insert(
                 "roles",
                 &serde_json::json!({
@@ -2203,7 +2509,7 @@ pub async fn roles_update(
     };
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let mut patch = serde_json::Map::new();
         if let Some(n) = &input.name {
             patch.insert("name".into(), serde_json::Value::String(n.clone()));
@@ -2218,8 +2524,7 @@ pub async fn roles_update(
             // Canonical format: the Permissions JSON object (never a bare id array).
             patch.insert("permissions".into(), permissions_to_value(perm));
         }
-        let _ = network
-            .api
+        let _ = api
             .update("roles", &format!("id=eq.{}", role_id), &serde_json::Value::Object(patch))
             .await;
     }
@@ -2287,11 +2592,10 @@ pub async fn roles_reorder(
         let mut applied: Vec<(Uuid, i32)> = Vec::new();
         let mut failure: Option<VeilError> = None;
         {
-            let network = state.network.read().await;
+            let api = state.network.read().await.api_snapshot();
             for (idx, role_id) in role_uuids.iter().enumerate() {
                 let position = total - idx as i32;
-                let res = network
-                    .api
+                let res = api
                     .update(
                         "roles",
                         &format!("id=eq.{}&space_id=eq.{}", role_id, space_id),
@@ -2311,8 +2615,7 @@ pub async fn roles_reorder(
                 // order, so indexing into `old_positions` by position is wrong.
                 for (role_id, _) in &applied {
                     if let Some((_, old_pos)) = old_positions.iter().find(|(id, _)| id == role_id) {
-                        let _ = network
-                            .api
+                        let _ = api
                             .update(
                                 "roles",
                                 &format!("id=eq.{}&space_id=eq.{}", role_id, space_id),
@@ -2375,11 +2678,8 @@ pub async fn roles_delete(role_id: String, state: State<'_, AppState>) -> Result
     };
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .delete("roles", &format!("id=eq.{}", role_id))
-            .await;
+        let api = state.network.read().await.api_snapshot();
+        let _ = api.delete("roles", &format!("id=eq.{}", role_id)).await;
     }
 
     let _ = state.app.emit("roles:changed", serde_json::json!({ "spaceId": role_space_id.to_string() }));
@@ -2488,6 +2788,15 @@ pub async fn invites_create(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&input.space_id)?;
 
+    {
+        let db = state.db.read().await;
+        let can_invite = can_moderate(&db, &space_id, &identity.id, "manage_invites")?
+            || can_moderate(&db, &space_id, &identity.id, "manage_space")?;
+        if !can_invite {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
     // Normalize max_uses: None or 0 means unlimited (Supabase CHECK requires NULL or > 0)
     let max_uses = input.max_uses.filter(|&m| m > 0);
 
@@ -2532,9 +2841,8 @@ pub async fn invites_create(
         if let Some(dt) = expires_at {
             payload.insert("expires_at".into(), serde_json::json!(dt.to_rfc3339()));
         }
-        let network = state.network.read().await;
-        if let Err(e) = network
-            .api
+        let api = state.network.read().await.api_snapshot();
+        if let Err(e) = api
             .insert("invites", &serde_json::Value::Object(payload))
             .await
         {
@@ -2569,10 +2877,8 @@ pub async fn invites_list(
             space_id
         );
         let remote_result = {
-            let network = state.network.read().await;
-            network
-                .api
-                .select::<serde_json::Value>("invites", &filter, Some("created_at.desc"), Some(200))
+            let api = state.network.read().await.api_snapshot();
+            api.select::<serde_json::Value>("invites", &filter, Some("created_at.desc"), Some(200))
                 .await
         };
         match remote_result {
@@ -2637,10 +2943,8 @@ pub async fn invites_list(
                         creator_ids.join(",")
                     );
                     let users_result = {
-                        let network = state.network.read().await;
-                        network
-                            .api
-                            .select::<serde_json::Value>("users", &users_filter, None, Some(100))
+                        let api = state.network.read().await.api_snapshot();
+                        api.select::<serde_json::Value>("users", &users_filter, None, Some(100))
                             .await
                     };
                     if let Ok(users) = users_result {
@@ -2692,10 +2996,7 @@ pub async fn invites_revoke(
     let identity = state.get_or_restore_identity().await;
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
-    let clean_code = code.trim().to_uppercase();
-    if clean_code.is_empty() {
-        return Err(VeilError::InvalidInput("Geçersiz davet kodu".into()));
-    }
+    let clean_code = validate_invite_or_link_token(&code)?.to_uppercase();
 
     // Verify permission: server owner, admin/manage_invites/manage_space, or invite creator
     let authorized = {
@@ -2703,7 +3004,7 @@ pub async fn invites_revoke(
         let space = db
             .get_space(&space_id)?
             .ok_or(VeilError::InvalidInput("Topluluk bulunamadı".into()))?;
-        let is_owner = space.owner_id == identity.id || space.is_owner;
+        let is_owner = space.owner_id == identity.id;
         let has_manage_perm = can_moderate(&db, &space_id, &identity.id, "manage_invites")?
             || can_moderate(&db, &space_id, &identity.id, "manage_space")?;
         let is_creator = db
@@ -2723,9 +3024,13 @@ pub async fn invites_revoke(
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let filter = format!("space_id=eq.{}&code=eq.{}", space_id, clean_code);
-        if let Err(e) = network.api.delete("invites", &filter).await {
+        let api = state.network.read().await.api_snapshot();
+        let filter = format!(
+            "space_id=eq.{}&code=eq.{}",
+            space_id,
+            encode_postgrest_value(&clean_code)
+        );
+        if let Err(e) = api.delete("invites", &filter).await {
             warn!("Supabase invite delete failed for {}: {}", clean_code, e);
         }
     }
@@ -2789,7 +3094,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
     if let Some(pos) = clean.find('#') {
         clean = &clean[..pos];
     }
-    let clean_code = clean.trim_end_matches('/').trim();
+    let clean_code = validate_invite_or_link_token(clean.trim_end_matches('/').trim())?;
 
     let mut space_id_opt: Option<Uuid> = None;
     let mut matched_invite_code: Option<(String, u32)> = None;
@@ -2803,14 +3108,12 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
     if config::configured("VEILANON_SUPABASE_URL") {
         super::auth::ensure_supabase_session(&state).await;
         let redeem = {
-            let network = state.network.read().await;
-            network
-                .api
-                .rpc::<serde_json::Value>(
-                    "redeem_space_invite",
-                    &serde_json::json!({ "p_code": clean_code }),
-                )
-                .await
+            let api = state.network.read().await.api_snapshot();
+            api.rpc::<serde_json::Value>(
+                "redeem_space_invite",
+                &serde_json::json!({ "p_code": clean_code }),
+            )
+            .await
         };
         match redeem {
             Ok(value) => {
@@ -2863,7 +3166,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
         // A. invites tablosunda ara
         let inv_filter = format!(
             "code=eq.{}&select=space_id,code,max_uses,used_count,expires_at",
-            clean_code.to_uppercase()
+            encode_postgrest_value(&clean_code.to_uppercase())
         );
         if let Ok(rows) = super::auth::select_authenticated::<serde_json::Value>(
             &state,
@@ -2903,7 +3206,10 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
             let sp_filter = if let Ok(uuid) = Uuid::parse_str(clean_code) {
                 format!("id=eq.{}&select=id", uuid)
             } else {
-                format!("custom_link=eq.{}&select=id", clean_code.to_lowercase())
+                format!(
+                    "custom_link=eq.{}&select=id",
+                    encode_postgrest_value(&clean_code.to_lowercase())
+                )
             };
             if let Ok(rows) = super::auth::select_authenticated::<serde_json::Value>(
                 &state,
@@ -3559,10 +3865,13 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
         );
 
         let modified = state.role_members_modified.read().await;
-        let db = state.db.read().await;
+        let mut profile_items: Vec<crate::db::MemberProfileSyncItem> = Vec::new();
+        let mut role_assignments: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+        let mut presence_updates: Vec<(Uuid, String)> = Vec::new();
 
         if !user_ids.is_empty() {
             if let Ok(users) = users_res {
+                profile_items.reserve(users.len());
                 for u in users {
                     if let (Some(uid_str), Some(uname), Some(disp)) = (
                         u.get("id").and_then(|v| v.as_str()),
@@ -3570,27 +3879,32 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                         u.get("display_name").and_then(|v| v.as_str()),
                     ) {
                         if let Ok(uid) = Uuid::parse_str(uid_str) {
-                            let av = u.get("avatar_hash").and_then(|v| v.as_str());
-                            let banner = u.get("banner_hash").and_then(|v| v.as_str());
-                            let bio = u.get("bio").and_then(|v| v.as_str());
-                            let status = u.get("custom_status").and_then(|v| v.as_str());
-                            let _ = db.upsert_profile(&uid, uname, disp, av, None, None, banner, bio, status);
-                            if u.get("profile_gradient").is_some() {
-                                let grad = u
-                                    .get("profile_gradient")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty() && *s != "none");
-                                let _ = db.set_user_profile_gradient(&uid, grad);
-                            }
-                            let (bg, bm, bshow) = super::auth::extract_user_badge_fields(&u);
-                            if bg.is_some() || bm.is_some() || bshow.is_some() {
-                                let _ = db.set_user_profile_activity_badges(&uid, bg, bm, bshow);
-                            }
-                            let (bug, bua) = super::auth::extract_user_discovery_counts(&u);
-                            if bug.is_some() || bua.is_some() {
-                                let _ = db.set_user_profile_discovery_counts(&uid, bug, bua);
-                            }
-                            let _ = db.add_space_member(&space_id, &uid);
+                            let has_gradient = u.get("profile_gradient").is_some();
+                            let profile_gradient = u
+                                .get("profile_gradient")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty() && *s != "none")
+                                .map(str::to_string);
+                            let (game_seconds, music_seconds, show_badges) =
+                                super::auth::extract_user_badge_fields(&u);
+                            let (unique_games, unique_artists) =
+                                super::auth::extract_user_discovery_counts(&u);
+                            profile_items.push(crate::db::MemberProfileSyncItem {
+                                user_id: uid,
+                                username: uname.to_string(),
+                                display_name: disp.to_string(),
+                                avatar_hash: u.get("avatar_hash").and_then(|v| v.as_str()).map(str::to_string),
+                                banner_hash: u.get("banner_hash").and_then(|v| v.as_str()).map(str::to_string),
+                                bio: u.get("bio").and_then(|v| v.as_str()).map(str::to_string),
+                                custom_status: u.get("custom_status").and_then(|v| v.as_str()).map(str::to_string),
+                                has_gradient,
+                                profile_gradient,
+                                game_seconds,
+                                music_seconds,
+                                show_badges,
+                                unique_games,
+                                unique_artists,
+                            });
                         }
                     }
                 }
@@ -3624,13 +3938,14 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                                 continue;
                             }
                         }
-                        let _ = db.update_space_member_roles(&space_id, &uid, &rids);
+                        role_assignments.push((uid, rids));
                     }
                 }
             }
 
             if let Ok(presences) = presences_res {
                 let now_utc = chrono::Utc::now();
+                presence_updates.reserve(presences.len());
                 for p in presences {
                     if let Some(uid_str) = p.get("user_id").and_then(|v| v.as_str()) {
                         if let Ok(uid) = Uuid::parse_str(uid_str) {
@@ -3662,11 +3977,22 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                             if status_str == "invisible" {
                                 status_str = "offline";
                             }
-                            let _ = db.update_presence(&uid, status_str);
+                            presence_updates.push((uid, status_str.to_string()));
                         }
                     }
                 }
             }
+        }
+        drop(modified);
+
+        let db = state.db.read().await;
+        if !profile_items.is_empty() || !role_assignments.is_empty() || !presence_updates.is_empty() {
+            let _ = db.apply_members_sync_batch(
+                &space_id,
+                &profile_items,
+                &role_assignments,
+                &presence_updates,
+            );
         }
 
         if bot_installs_opt.is_some() {
@@ -3742,10 +4068,9 @@ pub async fn members_update(
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         if !space_role_ids.is_empty() {
-            if let Err(e) = network
-                .api
+            if let Err(e) = api
                 .delete("role_members", &format!("user_id=eq.{}&role_id=in.({})", user_id, space_role_ids.join(",")))
                 .await
             {
@@ -3753,8 +4078,7 @@ pub async fn members_update(
             }
         }
         for r_id in &role_ids {
-            if let Err(e) = network
-                .api
+            if let Err(e) = api
                 .upsert(
                     "role_members",
                     &serde_json::json!({
@@ -3807,6 +4131,7 @@ pub async fn spaces_kick_member(
     drop(db);
 
     best_effort_delete(&state, "memberships", &format!("user_id=eq.{}&space_id=eq.{}", user_id, space_id)).await;
+    super::mls::revoke_member_from_space_channels(&state, &space_id, &user_id).await;
     info!("Member kicked");
     Ok(())
 }
@@ -3851,6 +4176,7 @@ pub async fn spaces_ban_member(
     )
     .await;
     best_effort_delete(&state, "memberships", &format!("user_id=eq.{}&space_id=eq.{}", user_id, space_id)).await;
+    super::mls::revoke_member_from_space_channels(&state, &space_id, &user_id).await;
     info!("Member banned");
     Ok(())
 }
@@ -3954,7 +4280,7 @@ pub async fn spaces_search_public(
     let mut discovered: std::collections::HashMap<Uuid, SpaceInfo> = std::collections::HashMap::new();
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let sanitized_q: String = q
             .chars()
             .filter(|c| !matches!(c, ',' | '(' | ')' | '*' | '%' | '&' | '=' | '\\'))
@@ -3976,12 +4302,12 @@ pub async fn spaces_search_public(
                 encoded_q, encoded_q
             )
         };
-        if let Ok(remote_spaces) = network.api.select::<serde_json::Value>("spaces", &filter, None, Some(50)).await {
+        if let Ok(remote_spaces) = api.select::<serde_json::Value>("spaces", &filter, None, Some(50)).await {
             let space_ids: Vec<String> = remote_spaces.iter().filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect();
             let mut member_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
             if !space_ids.is_empty() {
                 let m_filter = format!("space_id=in.({})&select=space_id", space_ids.join(","));
-                if let Ok(memberships) = network.api.select::<serde_json::Value>("memberships", &m_filter, None, Some(500)).await {
+                if let Ok(memberships) = api.select::<serde_json::Value>("memberships", &m_filter, None, Some(500)).await {
                     for m in &memberships {
                         if let Some(sid) = m.get("space_id").and_then(|v| v.as_str()) {
                             *member_counts.entry(sid.to_string()).or_insert(0) += 1;
@@ -4129,6 +4455,8 @@ pub async fn spaces_join_public(
         trimmed
     };
 
+    let trimmed = validate_invite_or_link_token(trimmed)?;
+
     let mut space_id_opt: Option<Uuid> = None;
     let mut join_space: Option<JoinSpace> = None;
 
@@ -4151,13 +4479,16 @@ pub async fn spaces_join_public(
 
     // 2. Yerelde bulunamazsa Supabase üzerinden sorgula
     if space_id_opt.is_none() && config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let filter = if let Ok(uuid) = Uuid::parse_str(trimmed) {
             format!("id=eq.{}&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public", uuid)
         } else {
-            format!("custom_link=eq.{}&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public", trimmed.to_lowercase())
+            format!(
+                "custom_link=eq.{}&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public",
+                encode_postgrest_value(&trimmed.to_lowercase())
+            )
         };
-        if let Ok(rows) = network.api.select::<serde_json::Value>("spaces", &filter, None, Some(1)).await {
+        if let Ok(rows) = api.select::<serde_json::Value>("spaces", &filter, None, Some(1)).await {
             if let Some(s) = rows.first() {
                 let is_pub = s.get("is_public").and_then(|v| v.as_bool()).unwrap_or(true);
                 let owner_str = s.get("owner_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -4193,14 +4524,14 @@ pub async fn spaces_join_public(
     let mut join_channels: Vec<JoinChannel> = Vec::new();
     let mut join_roles: Vec<JoinRole> = Vec::new();
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let ch_filter = format!("space_id=eq.{}&select=id,name,channel_type,position,is_nsfw,is_e2ee", space_id);
-        if let Ok(ch_rows) = network.api.select::<serde_json::Value>("channels", &ch_filter, Some("position.asc"), Some(100)).await {
+        if let Ok(ch_rows) = api.select::<serde_json::Value>("channels", &ch_filter, Some("position.asc"), Some(100)).await {
             join_channels.extend(ch_rows.iter().filter_map(join_channel_from_remote));
         }
 
         let r_filter = format!("space_id=eq.{}&select=id,name,color,permissions,position", space_id);
-        if let Ok(r_rows) = network.api.select::<serde_json::Value>("roles", &r_filter, Some("position.asc"), Some(100)).await {
+        if let Ok(r_rows) = api.select::<serde_json::Value>("roles", &r_filter, Some("position.asc"), Some(100)).await {
             join_roles.extend(r_rows.iter().filter_map(join_role_from_remote));
         }
     }
@@ -4490,6 +4821,27 @@ mod tests {
         assert_eq!(bot_view.unique_games_count, 0);
         assert_eq!(bot_view.unique_artists_count, 0);
         assert!(!bot_view.show_activity_badges);
+    }
+
+    #[test]
+    fn postgrest_invite_and_link_validator_blocks_filter_injection() {
+        assert_eq!(validate_invite_or_link_token("ABCD1234_ef-9").unwrap(), "ABCD1234_ef-9");
+        for bad in [
+            "",
+            "   ",
+            "abc,or(id.eq.1)",
+            "code&select=*",
+            "code.eq.1",
+            "code=1",
+            "code%20space",
+            "a/b",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_invite_or_link_token(bad).is_err(),
+                "expected PostgREST injection token `{bad}` to be rejected"
+            );
+        }
     }
 }
 

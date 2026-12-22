@@ -430,14 +430,16 @@ impl ApiClient {
     ///
     /// All storage requests keep the long [`STORAGE_TRANSFER_TIMEOUT`] (an
     /// encrypted file upload is not a control-plane call).
-    pub async fn upload_blob(&self, path: &str, bytes: Vec<u8>) -> VeilResult<()> {
+    pub async fn upload_blob(&self, path: &str, bytes: impl Into<bytes::Bytes>) -> VeilResult<()> {
         let url = format!("{}/storage/v1/object/{}", self.base_url, path);
         // The `avatars`/`banners` buckets only accept image/* MIME types, so the
         // content type must match the file, not the generic octet-stream.
         let content_type = content_type_for_path(path);
+        // Ref-counted zero-copy buffer shared across POST and optional PUT fallback.
+        let payload: bytes::Bytes = bytes.into();
 
         let resp = self
-            .storage_write(reqwest::Method::POST, &url, content_type, &bytes)
+            .storage_write(reqwest::Method::POST, &url, content_type, payload.clone())
             .await?;
         let status = resp.status();
         if status.is_success() {
@@ -446,7 +448,7 @@ impl ApiClient {
 
         if storage_write_fallback(status.as_u16()) {
             let put_resp = self
-                .storage_write(reqwest::Method::PUT, &url, content_type, &bytes)
+                .storage_write(reqwest::Method::PUT, &url, content_type, payload)
                 .await?;
             let put_status = put_resp.status();
             if put_status.is_success() {
@@ -470,12 +472,14 @@ impl ApiClient {
     }
 
     /// One storage write attempt. Every call carries the long transfer timeout.
+    /// Uses `bytes::Bytes` directly (zero-copy `reqwest::Body`) to avoid duplicating
+    /// multi-megabyte encrypted attachments in RAM.
     async fn storage_write(
         &self,
         method: reqwest::Method,
         url: &str,
         content_type: &str,
-        bytes: &[u8],
+        bytes: bytes::Bytes,
     ) -> VeilResult<reqwest::Response> {
         let request = if method == reqwest::Method::PUT {
             self.client.put(url)
@@ -487,7 +491,7 @@ impl ApiClient {
             .header("Authorization", self.auth_header())
             .header("Content-Type", content_type)
             .header("x-upsert", "true")
-            .body(bytes.to_vec())
+            .body(bytes)
             .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await?;
@@ -658,13 +662,25 @@ impl ApiClient {
             ));
         }
 
+        let base_trimmed = self.base_url.trim_end_matches('/');
+        let base_parsed = url::Url::parse(base_trimmed)
+            .map_err(|_| VeilError::NotConfigured("Geçersiz sunucu adresi.".into()))?;
+        let clean_fn = function_name.trim().trim_matches('/');
+        if clean_fn.is_empty() || clean_fn.contains('/') || clean_fn.contains("..") {
+            return Err(VeilError::InvalidInput("Geçersiz fonksiyon adı.".into()));
+        }
         let normalized_path = if path.starts_with('/') { path.to_string() } else { format!("/{}", path) };
-        let url = format!(
-            "{}/functions/v1/{}{}",
-            self.base_url.trim_end_matches('/'),
-            function_name.trim_start_matches('/'),
-            normalized_path
-        );
+        let url_str = format!("{}/functions/v1/{}{}", base_trimmed, clean_fn, normalized_path);
+        let parsed_url = url::Url::parse(&url_str)
+            .map_err(|_| VeilError::InvalidInput("Geçersiz fonksiyon URL'si.".into()))?;
+        let expected_prefix = format!("/functions/v1/{clean_fn}");
+        if parsed_url.origin() != base_parsed.origin()
+            || !(parsed_url.path() == expected_prefix
+                || parsed_url.path().starts_with(&format!("{expected_prefix}/")))
+        {
+            return Err(VeilError::InvalidInput("Fonksiyon yolu sınırı aşıldı.".into()));
+        }
+        let url = parsed_url.to_string();
         let http_method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
             .map_err(|_| VeilError::InvalidInput("Geçersiz HTTP metodu".into()))?;
 

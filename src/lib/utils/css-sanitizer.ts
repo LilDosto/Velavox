@@ -11,35 +11,50 @@ export interface SanitizationResult {
 
 export const MAX_CSS_LENGTH = 24_000;
 
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+/**
+ * Validates a CSS hex color string before interpolating into inline `style`
+ * attributes or CSS custom properties (prevents CSS injection via remote roleColor/accentColor).
+ */
+export function sanitizeHexColor(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : null;
+}
+
 const BLOCKED_PATTERNS: Array<{ regex: RegExp; message: string }> = [
-  { regex: /@import\s+[^;]+;/gi, message: '@import kuralı güvenlik nedeniyle engellendi.' },
+  // Matches `@import "..."`, `@import url(...)`, with or without whitespace or trailing semicolon.
+  { regex: /@import(?:\s+|(?=["'(]))[^;]*(?:;|$)/gi, message: '@import kuralı güvenlik nedeniyle engellendi.' },
+  { regex: /@import\b/gi, message: '@import kuralı güvenlik nedeniyle engellendi.' },
   { regex: /javascript\s*:/gi, message: 'javascript: protokolü engellendi.' },
   { regex: /vbscript\s*:/gi, message: 'vbscript: protokolü engellendi.' },
   { regex: /expression\s*\([^)]*\)/gi, message: 'CSS expression() engellendi.' },
-  { regex: /behavior\s*:[^;]+;/gi, message: 'behavior kuralı engellendi.' },
-  { regex: /-moz-binding\s*:[^;]+;/gi, message: '-moz-binding kuralı engellendi.' },
+  { regex: /behavior\s*:[^;]*(?:;|$)/gi, message: 'behavior kuralı engellendi.' },
+  { regex: /-moz-binding\s*:[^;]*(?:;|$)/gi, message: '-moz-binding kuralı engellendi.' },
   { regex: /<\s*script[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, message: '<script> etiketleri engellendi.' },
   { regex: /<\s*(script|iframe|object|embed|style|svg|img|link|meta)\b[^>]*>/gi, message: 'HTML etiketleri engellendi.' },
 ];
 
 /**
- * Validates URLs used inside `url(...)` to ensure they only use safe protocols.
+ * Validates URLs used inside `url(...)` to block external CSS exfiltration
+ * (`http(s)://`) and quote/backslash escapes.
  */
 function sanitizeUrls(css: string, warnings: string[]): string {
-  return css.replace(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi, (match, rawUrl: string) => {
+  return css.replace(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi, (_match, rawUrl: string) => {
     const trimmed = rawUrl.trim();
-    if (
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('http://') ||
-      trimmed.startsWith('data:image/') ||
-      trimmed.startsWith('blob:') ||
-      trimmed.startsWith('tauri://') ||
-      trimmed.startsWith('/') ||
-      trimmed.startsWith('./')
-    ) {
+    const hasUnsafeChars = /[\\'"\r\n\0]/.test(trimmed);
+    const isSafeLocal =
+      !hasUnsafeChars &&
+      (trimmed.startsWith('data:image/') ||
+        trimmed.startsWith('blob:') ||
+        trimmed.startsWith('tauri://') ||
+        (trimmed.startsWith('/') && !trimmed.startsWith('//')) ||
+        trimmed.startsWith('./'));
+    if (isSafeLocal) {
       return `url("${trimmed}")`;
     }
-    warnings.push(`Güvensiz URL protokolü engellendi: ${trimmed.slice(0, 30)}...`);
+    warnings.push(`Güvensiz veya harici CSS URL engellendi: ${trimmed.slice(0, 30)}...`);
     return 'none';
   });
 }
@@ -91,17 +106,20 @@ export function validateMediaUrl(url: string): { isValid: boolean; error: string
     return { isValid: false, error: 'URL uzunluğu 2048 karakter sınırını aşıyor.' };
   }
 
+  if (/[\\'"\r\n\0<>]/.test(trimmed)) {
+    return { isValid: false, error: 'URL geçersiz karakterler içeriyor.' };
+  }
+
   const isSafe =
     trimmed.startsWith('https://') ||
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('data:') ||
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('data:video/') ||
     trimmed.startsWith('blob:') ||
     trimmed.startsWith('tauri://') ||
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('file://');
+    (trimmed.startsWith('/') && !trimmed.startsWith('//'));
 
   if (!isSafe) {
-    return { isValid: false, error: 'Yalnızca güvenli protokoller (https, data, blob, file) desteklenir.' };
+    return { isValid: false, error: 'Yalnızca güvenli medya protokolleri (https, data:image/video, blob) desteklenir.' };
   }
 
   return { isValid: true, error: null };

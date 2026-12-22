@@ -154,11 +154,15 @@ pub async fn fetch_myinstants(
         _ => return Err(crate::error::VeilError::InvalidInput("Geçersiz MyInstants ucu".into())),
     };
     let page = page.max(1);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LD-Chat/1.0")
-        .build()
-        .map_err(|e| crate::error::VeilError::Network(e.to_string()))?;
+    static SHARED_SOUNDBOARD_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LD-Chat/1.0")
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+    let client = &*SHARED_SOUNDBOARD_CLIENT;
 
     // 1) Our cached VPS proxy.
     let proxy_url = format!(

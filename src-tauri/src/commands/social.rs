@@ -740,8 +740,8 @@ pub async fn friends_add(
             db.upsert_friend(&friend_id, &identity.id, "friends")?;
         }
         if config::configured("VEILANON_SUPABASE_URL") {
-            let network = state.network.read().await;
-            network.realtime.broadcast(serde_json::json!({
+            let realtime = state.network.read().await.realtime.clone();
+            realtime.broadcast(serde_json::json!({
                 "type": "friend_request",
                 "action": "accepted",
                 "sender_id": identity.id.to_string(),
@@ -761,8 +761,8 @@ pub async fn friends_add(
             let _ = db.upsert_friend(&identity.id, &friend_id, "pending_outgoing");
         }
         if config::configured("VEILANON_SUPABASE_URL") {
-            let network = state.network.read().await;
-            network.realtime.broadcast(serde_json::json!({
+            let realtime = state.network.read().await.realtime.clone();
+            realtime.broadcast(serde_json::json!({
                 "type": "friend_request",
                 "action": "incoming",
                 "sender_id": identity.id.to_string(),
@@ -796,9 +796,9 @@ pub async fn friends_add(
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let realtime = state.network.read().await.realtime.clone();
         // Broadcast friend request signal over realtime so recipient is notified instantly
-        network.realtime.broadcast(serde_json::json!({
+        realtime.broadcast(serde_json::json!({
             "type": "friend_request",
             "action": "incoming",
             "sender_id": identity.id.to_string(),
@@ -1737,6 +1737,8 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                     // membership/channel sync is still propagating. Stale
                     // entries are hidden explicitly by the UI instead.
                     let _ = memberships.len();
+                    let mut parsed_channels: Vec<Channel> = Vec::with_capacity(channels.len());
+                    let mut dm_cid_strs: Vec<String> = Vec::with_capacity(channels.len());
                     for ch in channels {
                         if let (Some(cid_str), Some(cname)) = (
                             ch.get("id").and_then(|v| v.as_str()),
@@ -1749,7 +1751,8 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                                 } else {
                                     ChannelType::DirectMessage
                                 };
-                                let channel = Channel {
+                                dm_cid_strs.push(cid.to_string());
+                                parsed_channels.push(Channel {
                                     id: cid,
                                     space_id: None,
                                     name: cname.to_string(),
@@ -1764,36 +1767,53 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                                     last_message_id: None,
                                     unread_count: 0,
                                     mentioned: false,
-                                };
-
-                                // Pull other members for this channel before acquiring DB lock
-                                let cm_filter = format!("channel_id=eq.{}", cid);
-                                let fetched_members: Vec<Uuid> =
-                                    select_with_auth_retry::<serde_json::Value>(
-                                        &state,
-                                        "channel_members",
-                                        &cm_filter,
-                                        None,
-                                        Some(50),
-                                    )
-                                    .await
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .filter_map(|row| {
-                                        row.get("user_id")
-                                            .and_then(|v| v.as_str())
-                                            .and_then(|s| Uuid::parse_str(s).ok())
-                                    })
-                                    .collect();
-
-                                let db = state.db.read().await;
-                                let _ = db.upsert_channel(&channel, db_key.as_ref());
-                                let _ = db.add_channel_member(&cid, &identity.id);
-                                for uid in fetched_members {
-                                    let _ = db.add_channel_member(&cid, &uid);
-                                }
+                                });
                             }
                         }
+                    }
+
+                    // Single batched HTTP query for all DM channel members (replaces N+1 loop).
+                    let mut members_by_channel: std::collections::HashMap<Uuid, Vec<Uuid>> =
+                        std::collections::HashMap::new();
+                    if !dm_cid_strs.is_empty() {
+                        let cm_filter = format!(
+                            "channel_id=in.({})&select=channel_id,user_id",
+                            dm_cid_strs.join(",")
+                        );
+                        let cm_rows = select_with_auth_retry::<serde_json::Value>(
+                            &state,
+                            "channel_members",
+                            &cm_filter,
+                            None,
+                            Some(1000),
+                        )
+                        .await
+                        .unwrap_or_default();
+                        for row in cm_rows {
+                            if let (Some(cid), Some(uid)) = (
+                                row.get("channel_id")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| Uuid::parse_str(s).ok()),
+                                row.get("user_id")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| Uuid::parse_str(s).ok()),
+                            ) {
+                                members_by_channel.entry(cid).or_default().push(uid);
+                            }
+                        }
+                    }
+
+                    // Persist all synced DM channels & members in a single SQLite transaction.
+                    let batch_items: Vec<(Channel, Vec<Uuid>)> = parsed_channels
+                        .into_iter()
+                        .map(|ch| {
+                            let ms = members_by_channel.remove(&ch.id).unwrap_or_default();
+                            (ch, ms)
+                        })
+                        .collect();
+                    if !batch_items.is_empty() {
+                        let db = state.db.read().await;
+                        let _ = db.upsert_dm_channels_batch(&batch_items, &identity.id, db_key.as_ref());
                     }
                 }
             }
@@ -1915,8 +1935,8 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
             )
             .await
             {
-                let db = state.db.read().await;
                 let now = chrono::Utc::now();
+                let mut presence_updates: Vec<(Uuid, String)> = Vec::with_capacity(presences.len());
                 for p in presences {
                     if let Some(uid_str) = p.get("user_id").and_then(|v| v.as_str()) {
                         if let Ok(uid) = Uuid::parse_str(uid_str) {
@@ -1936,9 +1956,13 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                             } else if raw_status == "invisible" {
                                 status_str = "offline";
                             }
-                            let _ = db.update_presence(&uid, status_str);
+                            presence_updates.push((uid, status_str.to_string()));
                         }
                     }
+                }
+                if !presence_updates.is_empty() {
+                    let db = state.db.read().await;
+                    let _ = db.update_presences_batch(&presence_updates);
                 }
             }
         }

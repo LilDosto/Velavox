@@ -9,6 +9,7 @@
 //! helper methods below — never touch `Connection` directly outside this module.
 
 pub mod channels;
+pub use channels::MemberProfileSyncItem;
 pub mod cipher;
 pub mod messages;
 pub mod migrations;
@@ -30,6 +31,9 @@ use uuid::Uuid;
 pub struct Database {
     conn: Mutex<Connection>,
     link_cache_ready: AtomicBool,
+    mls_tables_ready: AtomicBool,
+    activity_tables_ready: AtomicBool,
+    roles_normalized: AtomicBool,
 }
 
 impl Database {
@@ -46,6 +50,7 @@ impl Database {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.pragma_update(None, "cache_size", -32000i32)?; // 32MB cache
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64); // 128MB mmap (best-effort)
@@ -54,6 +59,9 @@ impl Database {
         Ok(Self {
             conn: Mutex::new(conn),
             link_cache_ready: AtomicBool::new(false),
+            mls_tables_ready: AtomicBool::new(false),
+            activity_tables_ready: AtomicBool::new(false),
+            roles_normalized: AtomicBool::new(false),
         })
     }
 
@@ -63,6 +71,9 @@ impl Database {
     pub fn force_close(&mut self) -> VeilResult<()> {
         self.conn = Mutex::new(Connection::open_in_memory()?);
         self.link_cache_ready.store(false, Ordering::Release);
+        self.mls_tables_ready.store(false, Ordering::Release);
+        self.activity_tables_ready.store(false, Ordering::Release);
+        self.roles_normalized.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -72,6 +83,30 @@ impl Database {
 
     pub fn mark_link_cache_ready(&self) {
         self.link_cache_ready.store(true, Ordering::Release);
+    }
+
+    pub fn is_mls_tables_ready(&self) -> bool {
+        self.mls_tables_ready.load(Ordering::Acquire)
+    }
+
+    pub fn mark_mls_tables_ready(&self) {
+        self.mls_tables_ready.store(true, Ordering::Release);
+    }
+
+    pub fn is_activity_tables_ready(&self) -> bool {
+        self.activity_tables_ready.load(Ordering::Acquire)
+    }
+
+    pub fn mark_activity_tables_ready(&self) {
+        self.activity_tables_ready.store(true, Ordering::Release);
+    }
+
+    pub fn is_roles_normalized(&self) -> bool {
+        self.roles_normalized.load(Ordering::Acquire)
+    }
+
+    pub fn mark_roles_normalized(&self) {
+        self.roles_normalized.store(true, Ordering::Release);
     }
 
     /// Legacy hook for SQLCipher-style key setting — kept for API stability.
@@ -90,7 +125,11 @@ impl Database {
     /// Run all pending migrations
     pub fn run_migrations(&self) -> VeilResult<()> {
         let mut conn = self.lock()?;
-        migrations::run(&mut conn)
+        migrations::run(&mut conn)?;
+        self.link_cache_ready.store(true, Ordering::Release);
+        self.mls_tables_ready.store(true, Ordering::Release);
+        self.activity_tables_ready.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Locked access to the underlying connection for advanced callers.
@@ -345,34 +384,70 @@ impl Database {
         Ok((tot_g, tot_a))
     }
 
-    /// Persist the Supabase refresh token so the SAME anonymous control-plane
-    /// user is reused across app restarts (no MAU bloat / orphaned rows).
-    pub fn save_supabase_refresh_token(&self, id: &Uuid, refresh_token: &str) -> VeilResult<()> {
+    const REFRESH_TOKEN_ENC_PREFIX: &'static str = "enc:v1:";
+
+    /// Persist the Supabase refresh token encrypted at rest using `db_key`
+    /// (`enc:v1:<ct_b64>:<nonce_b64>`). Refuses to store plaintext when `db_key`
+    /// is missing so a locked vault can never downgrade at-rest security.
+    pub fn save_supabase_refresh_token(
+        &self,
+        id: &Uuid,
+        refresh_token: &str,
+        db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<()> {
+        let key = db_key.ok_or(VeilError::Unauthenticated)?;
+        let (ct, nonce) = cipher::encrypt(key, refresh_token.as_bytes())?;
+        let stored = format!("{}{}:{}", Self::REFRESH_TOKEN_ENC_PREFIX, ct, nonce);
         let updated = self.execute(
             "UPDATE local_identity SET supabase_refresh_token = ?1 WHERE id = ?2",
-            rusqlite::params![refresh_token, id.to_string()],
+            rusqlite::params![stored, id.to_string()],
         )?;
         if updated == 0 {
             let _ = self.execute(
                 "UPDATE local_identity SET id = ?1, supabase_refresh_token = ?2",
-                rusqlite::params![id.to_string(), refresh_token],
+                rusqlite::params![id.to_string(), stored],
             );
         }
         Ok(())
     }
 
     /// Read the persisted Supabase refresh token for this identity.
-    pub fn supabase_refresh_token(&self, id: &Uuid) -> VeilResult<Option<String>> {
-        match self.query_row(
+    /// Transparently decrypts `enc:v1:` rows and automatically migrates legacy
+    /// plaintext rows to encrypted storage when `db_key` is available.
+    pub fn supabase_refresh_token(
+        &self,
+        id: &Uuid,
+        db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<Option<String>> {
+        let raw = match self.query_row(
             "SELECT supabase_refresh_token FROM local_identity WHERE id = ?1",
             rusqlite::params![id.to_string()],
             |row| row.get::<_, Option<String>>(0),
         ) {
-            Ok(token) => Ok(token),
+            Ok(token) => token,
             // Missing column on pre-0007 databases: treat as no token.
-            Err(VeilError::DatabaseError(rusqlite::Error::SqliteFailure(_, _))) => Ok(None),
-            Err(e) => Err(e),
+            Err(VeilError::DatabaseError(rusqlite::Error::SqliteFailure(_, _))) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(rest) = raw.strip_prefix(Self::REFRESH_TOKEN_ENC_PREFIX) {
+            let Some(key) = db_key else {
+                return Err(VeilError::Unauthenticated);
+            };
+            let Some((ct, nonce)) = rest.split_once(':') else {
+                return Err(VeilError::DecryptionError);
+            };
+            let plain = cipher::decrypt(key, ct, nonce)?;
+            let token = String::from_utf8(plain).map_err(|_| VeilError::DecryptionError)?;
+            return Ok(Some(token));
         }
+        // Legacy plaintext row from older builds: transparently migrate to encrypted form.
+        if let Some(key) = db_key {
+            let _ = self.save_supabase_refresh_token(id, &raw, Some(key));
+        }
+        Ok(Some(raw))
     }
 
     /// Execute a statement expecting exactly one result row
@@ -602,6 +677,8 @@ const EXPORT_TABLES: &[&str] = &[
     "activity_tracks",
     "activity_discovered_games",
     "activity_discovered_artists",
+    "link_security_cache",
+    "embed_preview_cache",
 ];
 
 /// Every user-data table — used by the identity reset command to wipe the
@@ -668,6 +745,9 @@ mod tests {
         let db = Database {
             conn: Mutex::new(conn),
             link_cache_ready: AtomicBool::new(false),
+            mls_tables_ready: AtomicBool::new(false),
+            activity_tables_ready: AtomicBool::new(false),
+            roles_normalized: AtomicBool::new(false),
         };
         db.run_migrations().unwrap();
         db
@@ -1027,6 +1107,239 @@ mod tests {
             .unwrap();
         assert_eq!(has_is_bot, 1);
         assert_eq!(has_applied, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_enables_secure_delete_and_encrypts_refresh_token_with_migration() {
+        let dir = std::env::temp_dir().join(format!("velavox_vault_p2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        db.run_migrations().unwrap();
+
+        // 1. PRAGMA secure_delete = ON is active.
+        let secure_delete: i64 = db
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure_delete, 1, "PRAGMA secure_delete must be ON");
+
+        // 2. Seed a local_identity row with a legacy plaintext refresh token.
+        let uid = Uuid::new_v4();
+        let db_key = [0x33u8; 32];
+        db.execute(
+            "INSERT INTO local_identity (id, username, display_name, dh_public_key, signing_public_key, device_id, created_at, supabase_refresh_token)
+             VALUES (?1, 'tester', 'Tester', 'pk', 'sk', ?2, unixepoch(), 'legacy-plain-refresh-tok')",
+            rusqlite::params![uid.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+
+        // Reading with db_key returns the legacy token AND transparently migrates it to enc:v1:.
+        let read1 = db.supabase_refresh_token(&uid, Some(&db_key)).unwrap();
+        assert_eq!(read1.as_deref(), Some("legacy-plain-refresh-tok"));
+
+        let raw_after_migrate: String = db
+            .query_row(
+                "SELECT supabase_refresh_token FROM local_identity WHERE id = ?1",
+                rusqlite::params![uid.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            raw_after_migrate.starts_with("enc:v1:"),
+            "legacy refresh token must be transparently re-encrypted on read"
+        );
+        assert!(!raw_after_migrate.contains("legacy-plain-refresh-tok"));
+
+        // Reading encrypted token without db_key fails closed.
+        assert!(db.supabase_refresh_token(&uid, None).is_err());
+
+        // Saving without db_key fails closed (never writes plaintext).
+        assert!(db.save_supabase_refresh_token(&uid, "new-tok", None).is_err());
+
+        // Saving with db_key encrypts and round-trips cleanly.
+        db.save_supabase_refresh_token(&uid, "rotated-refresh-tok", Some(&db_key))
+            .unwrap();
+        assert_eq!(
+            db.supabase_refresh_token(&uid, Some(&db_key)).unwrap().as_deref(),
+            Some("rotated-refresh-tok")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_0029_creates_tables_and_indexes_used_by_query_planner() {
+        let dir = std::env::temp_dir().join(format!("velavox_v29_plan_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        assert!(!db.is_mls_tables_ready());
+        assert!(!db.is_activity_tables_ready());
+        assert!(!db.is_link_cache_ready());
+        assert!(!db.is_roles_normalized());
+
+        db.run_migrations().unwrap();
+
+        // One-shot AtomicBool guards are flipped immediately by run_migrations().
+        assert!(db.is_mls_tables_ready());
+        assert!(db.is_activity_tables_ready());
+        assert!(db.is_link_cache_ready());
+
+        // Role normalization flips its one-shot guard on first read.
+        let dummy_space = Uuid::new_v4();
+        let _ = db.list_roles(&dummy_space).unwrap();
+        assert!(db.is_roles_normalized());
+
+        // Verify SQLite query planner selects every new v29 index via EXPLAIN QUERY PLAN.
+        let checks = [
+            (
+                "SELECT id FROM messages ORDER BY created_at DESC LIMIT 20",
+                "idx_messages_created_at_desc",
+            ),
+            (
+                "SELECT id FROM messages WHERE channel_id = 'c1' AND pinned = 1 AND deleted_at IS NULL ORDER BY created_at DESC",
+                "idx_messages_pinned_channel",
+            ),
+            (
+                "SELECT code FROM invites WHERE space_id = 's1' ORDER BY created_at DESC",
+                "idx_invites_space_created",
+            ),
+            (
+                "SELECT id FROM dm_sessions WHERE peer_id = 'p1'",
+                "idx_dm_sessions_peer",
+            ),
+            (
+                "SELECT id FROM user_profiles WHERE lower(username) = 'alice'",
+                "idx_user_profiles_username_lower",
+            ),
+            (
+                "SELECT id FROM user_profiles WHERE lower(display_name) = 'alice'",
+                "idx_user_profiles_display_name_lower",
+            ),
+            (
+                "SELECT id FROM mls_local_key_packages WHERE user_id = 'u1' ORDER BY created_at DESC",
+                "idx_mls_local_kp_user_created",
+            ),
+            (
+                "SELECT url FROM link_security_cache ORDER BY cached_at ASC LIMIT 10",
+                "idx_link_security_cache_cached_at",
+            ),
+            (
+                "SELECT url FROM embed_preview_cache ORDER BY cached_at ASC LIMIT 10",
+                "idx_embed_preview_cache_cached_at",
+            ),
+        ];
+
+        for (sql, expected_idx) in checks {
+            let plan_rows: Vec<String> = db
+                .query_map(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get::<_, String>(3))
+                .unwrap();
+            let joined = plan_rows.join(" | ");
+            assert!(
+                joined.contains(expected_idx),
+                "expected query `{sql}` to use `{expected_idx}`, got plan: {joined}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_transaction_helpers_persist_dm_channels_and_members_atomically() {
+        let dir = std::env::temp_dir().join(format!("velavox_batch_tx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        db.run_migrations().unwrap();
+
+        let me = Uuid::new_v4();
+        let peer_a = Uuid::new_v4();
+        let peer_b = Uuid::new_v4();
+        let ch_a = Uuid::new_v4();
+        let ch_b = Uuid::new_v4();
+        let make_dm = |id: Uuid, name: &str| crate::models::channel::Channel {
+            id,
+            space_id: None,
+            name: name.to_string(),
+            channel_type: crate::models::channel::ChannelType::DirectMessage,
+            position: 0,
+            topic: None,
+            is_nsfw: false,
+            is_e2ee: true,
+            slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
+            created_at: chrono::Utc::now(),
+            last_message_id: None,
+            unread_count: 0,
+            mentioned: false,
+        };
+
+        db.upsert_dm_channels_batch(
+            &[
+                (make_dm(ch_a, "Peer A"), vec![peer_a]),
+                (make_dm(ch_b, "Peer B"), vec![peer_b]),
+            ],
+            &me,
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.list_channel_members(&ch_a).unwrap().len(), 2);
+        assert_eq!(db.list_channel_members(&ch_b).unwrap().len(), 2);
+
+        let space_id = Uuid::new_v4();
+        let role_id = Uuid::new_v4();
+        db.insert_space(&space_id, "BatchSpace", None, &me).unwrap();
+        db.apply_members_sync_batch(
+            &space_id,
+            &[
+                MemberProfileSyncItem {
+                    user_id: peer_a,
+                    username: "alice".into(),
+                    display_name: "Alice".into(),
+                    avatar_hash: None,
+                    banner_hash: None,
+                    bio: None,
+                    custom_status: None,
+                    has_gradient: true,
+                    profile_gradient: Some("sunset".into()),
+                    game_seconds: Some(7200),
+                    music_seconds: Some(3600),
+                    show_badges: Some(true),
+                    unique_games: Some(3),
+                    unique_artists: Some(5),
+                },
+                MemberProfileSyncItem {
+                    user_id: peer_b,
+                    username: "bob".into(),
+                    display_name: "Bob".into(),
+                    avatar_hash: None,
+                    banner_hash: None,
+                    bio: None,
+                    custom_status: None,
+                    has_gradient: false,
+                    profile_gradient: None,
+                    game_seconds: None,
+                    music_seconds: None,
+                    show_badges: None,
+                    unique_games: None,
+                    unique_artists: None,
+                },
+            ],
+            &[(peer_a, vec![role_id])],
+            &[(peer_a, "online".into()), (peer_b, "away".into())],
+        )
+        .unwrap();
+
+        let members = db.list_space_members(&space_id).unwrap();
+        // Owner (`me`) is auto-inserted by `insert_space`, plus `peer_a` and `peer_b`.
+        assert_eq!(members.len(), 3);
+        let alice = members.iter().find(|m| m.user_id == peer_a).unwrap();
+        assert_eq!(alice.role_ids, vec![role_id]);
+        assert_eq!(alice.online_status, "online");
+        assert_eq!(alice.total_game_seconds, 7200);
+        assert_eq!(alice.unique_artists_count, 5);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

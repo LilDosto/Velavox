@@ -12,8 +12,12 @@
   import BannerCropModal from '$lib/components/ui/BannerCropModal.svelte';
   import ImageCropModal from '$lib/components/ui/ImageCropModal.svelte';
   import MediaPickerModal from '$lib/components/ui/MediaPickerModal.svelte';
-  import GifPicker from '$lib/components/chat/GifPicker.svelte';
   import type { GiphyGif } from '$lib/utils/giphy';
+
+  let accountGifPickerPromise: Promise<typeof import('$lib/components/chat/GifPicker.svelte')> | null = null;
+  function loadGifPicker() {
+    return (accountGifPickerPromise ??= import('$lib/components/chat/GifPicker.svelte'));
+  }
   import { addRecentMedia } from '$lib/utils/recentMedia';
   import Icon from '$lib/components/ui/Icon.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
@@ -782,11 +786,13 @@
 
   {#if gifPickerOpen}
     <div class="veil-gif-picker-anchor">
-      <GifPicker
-        quality={gifPickerOpen}
-        onSelect={handleGifSelect}
-        onClose={() => (gifPickerOpen = null)}
-      />
+      {#await loadGifPicker() then { default: GifPicker }}
+        <GifPicker
+          quality={gifPickerOpen}
+          onSelect={handleGifSelect}
+          onClose={() => (gifPickerOpen = null)}
+        />
+      {/await}
     </div>
   {/if}
 

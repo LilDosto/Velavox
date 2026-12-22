@@ -28,6 +28,24 @@ pub fn dm_pair_key(a: &Uuid, b: &Uuid) -> String {
 
 // ── Lightweight row views (IPC-shaped, built by the command layer) ──────────
 
+/// One remote member profile row for batched `apply_members_sync_batch` writes.
+pub struct MemberProfileSyncItem {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_hash: Option<String>,
+    pub banner_hash: Option<String>,
+    pub bio: Option<String>,
+    pub custom_status: Option<String>,
+    pub has_gradient: bool,
+    pub profile_gradient: Option<String>,
+    pub game_seconds: Option<i64>,
+    pub music_seconds: Option<i64>,
+    pub show_badges: Option<bool>,
+    pub unique_games: Option<i64>,
+    pub unique_artists: Option<i64>,
+}
+
 pub struct SpaceRow {
     pub id: Uuid,
     pub name: String,
@@ -243,7 +261,11 @@ fn parse_uuids(json: &str) -> Vec<Uuid> {
 impl Database {
     // ── Channels ────────────────────────────────────────────────────────────
 
-    pub fn upsert_channel(&self, channel: &Channel, db_key: Option<&[u8; 32]>) -> VeilResult<()> {
+    fn upsert_channel_on_conn(
+        conn: &rusqlite::Connection,
+        channel: &Channel,
+        db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<()> {
         let overrides_json = serde_json::to_string(&channel.permission_overrides)
             .map_err(|_| VeilError::SerializationError)?;
 
@@ -255,16 +277,7 @@ impl Database {
             _ => None,
         };
 
-        self.execute(
-            // ON CONFLICT DO UPDATE, not INSERT OR REPLACE: REPLACE deletes the
-            // old row first, and `ON DELETE CASCADE` would then wipe the
-            // channel's messages and channel_members on every resync.
-            //
-            // Field-preserving update: this model is also fed by remote sync
-            // payloads that carry fabricated defaults (unread 0, mentioned
-            // false, empty overrides, no topic). Those columns are LOCAL-ONLY
-            // and are never overwritten here. Topic / slow mode / last message
-            // are only advanced when the caller actually supplies a value.
+        conn.execute(
             r#"INSERT INTO channels
                (id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
                 slow_mode_seconds, permission_overrides, last_message_id,
@@ -273,10 +286,6 @@ impl Database {
                ON CONFLICT (id) DO UPDATE SET
                    space_id = excluded.space_id,
                    name = excluded.name,
-                   -- `text` is the default used by sync payloads that do not
-                   -- know (or omit) the real type. Never downgrade a local
-                   -- category/voice/announcement/forum/DM row to it, but do
-                   -- honor every other explicit type change.
                    channel_type = CASE
                        WHEN excluded.channel_type = 'text'
                             AND channels.channel_type <> 'text'
@@ -314,6 +323,41 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn upsert_channel(&self, channel: &Channel, db_key: Option<&[u8; 32]>) -> VeilResult<()> {
+        let conn = self.lock()?;
+        Self::upsert_channel_on_conn(&conn, channel, db_key)
+    }
+
+    /// Persist a batch of synced DM channels and their member lists in ONE SQLite transaction.
+    pub fn upsert_dm_channels_batch(
+        &self,
+        items: &[(Channel, Vec<Uuid>)],
+        self_id: &Uuid,
+        db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let self_id_str = self_id.to_string();
+        self.transaction(|tx| {
+            for (channel, members) in items {
+                Self::upsert_channel_on_conn(tx, channel, db_key)?;
+                let cid_str = channel.id.to_string();
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?1, ?2)",
+                    params![cid_str, self_id_str],
+                )?;
+                for uid in members {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?1, ?2)",
+                        params![cid_str, uid.to_string()],
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn update_channel_details(
@@ -861,6 +905,128 @@ impl Database {
     }
 
     // ── Members ─────────────────────────────────────────────────────────────
+
+    /// Batch-write space member profiles, memberships, role assignments, and
+    /// presence updates inside a SINGLE SQLite immediate transaction (1 WAL commit).
+    pub fn apply_members_sync_batch(
+        &self,
+        space_id: &Uuid,
+        profiles: &[MemberProfileSyncItem],
+        role_assignments: &[(Uuid, Vec<Uuid>)],
+        presences: &[(Uuid, String)],
+    ) -> VeilResult<()> {
+        let _ = self.ensure_profile_activity_badge_columns();
+        let space_id_str = space_id.to_string();
+        self.transaction(|tx| {
+            for p in profiles {
+                let uid_str = p.user_id.to_string();
+                tx.execute(
+                    r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, dh_public_key, signing_public_key, banner_hash, bio_ciphertext, custom_status, updated_at)
+                       VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?6, ?7, unixepoch())
+                       ON CONFLICT(id) DO UPDATE SET
+                         username = CASE WHEN ?2 != '' THEN ?2 ELSE user_profiles.username END,
+                         display_name = CASE WHEN ?3 != '' THEN ?3 ELSE user_profiles.display_name END,
+                         avatar_hash = COALESCE(?4, user_profiles.avatar_hash),
+                         banner_hash = COALESCE(?5, user_profiles.banner_hash),
+                         bio_ciphertext = COALESCE(?6, user_profiles.bio_ciphertext),
+                         custom_status = COALESCE(?7, user_profiles.custom_status),
+                         updated_at = unixepoch()"#,
+                    params![
+                        uid_str,
+                        p.username,
+                        p.display_name,
+                        p.avatar_hash,
+                        p.banner_hash,
+                        p.bio,
+                        p.custom_status,
+                    ],
+                )?;
+                if p.has_gradient {
+                    tx.execute(
+                        "UPDATE user_profiles SET profile_gradient = ?1, updated_at = unixepoch() WHERE id = ?2",
+                        params![p.profile_gradient, uid_str],
+                    )?;
+                }
+                if p.game_seconds.is_some() || p.music_seconds.is_some() || p.show_badges.is_some() {
+                    let g = p.game_seconds.map(|v| v.max(0));
+                    let m = p.music_seconds.map(|v| v.max(0));
+                    let show = p.show_badges.map(|v| if v { 1i64 } else { 0i64 });
+                    let _ = tx.execute(
+                        "UPDATE user_profiles
+                         SET total_game_seconds = CASE WHEN ?1 IS NOT NULL THEN MAX(COALESCE(total_game_seconds, 0), ?1) ELSE total_game_seconds END,
+                             total_music_seconds = CASE WHEN ?2 IS NOT NULL THEN MAX(COALESCE(total_music_seconds, 0), ?2) ELSE total_music_seconds END,
+                             show_activity_badges = COALESCE(?3, show_activity_badges),
+                             updated_at = unixepoch()
+                         WHERE id = ?4",
+                        params![g, m, show, uid_str],
+                    );
+                }
+                if p.unique_games.is_some() || p.unique_artists.is_some() {
+                    let ug = p.unique_games.map(|v| v.max(0));
+                    let ua = p.unique_artists.map(|v| v.max(0));
+                    let _ = tx.execute(
+                        "UPDATE user_profiles
+                         SET unique_games_count = CASE WHEN ?1 IS NOT NULL THEN MAX(COALESCE(unique_games_count, 0), ?1) ELSE unique_games_count END,
+                             unique_artists_count = CASE WHEN ?2 IS NOT NULL THEN MAX(COALESCE(unique_artists_count, 0), ?2) ELSE unique_artists_count END,
+                             updated_at = unixepoch()
+                         WHERE id = ?3",
+                        params![ug, ua, uid_str],
+                    );
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO space_members (space_id, user_id) VALUES (?1, ?2)",
+                    params![space_id_str, uid_str],
+                )?;
+            }
+
+            for (uid, rids) in role_assignments {
+                let uid_str = uid.to_string();
+                let ids: Vec<String> = rids.iter().map(|id| id.to_string()).collect();
+                let json = serde_json::to_string(&ids).map_err(|_| VeilError::SerializationError)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO space_members (space_id, user_id) VALUES (?1, ?2)",
+                    params![space_id_str, uid_str],
+                )?;
+                tx.execute(
+                    "UPDATE space_members SET role_ids = ?1 WHERE space_id = ?2 AND user_id = ?3",
+                    params![json, space_id_str, uid_str],
+                )?;
+            }
+
+            for (uid, status) in presences {
+                let _ = tx.execute(
+                    "UPDATE user_profiles SET online_status = ?1, updated_at = unixepoch() WHERE id = ?2",
+                    params![status, uid.to_string()],
+                );
+            }
+
+            if !profiles.is_empty() || !role_assignments.is_empty() {
+                let _ = tx.execute(
+                    r#"UPDATE spaces SET member_count = (
+                           SELECT COUNT(*) FROM space_members WHERE space_id = ?1
+                       ), updated_at = unixepoch() WHERE id = ?1"#,
+                    params![space_id_str],
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Batch-write presence status updates in a single SQLite transaction.
+    pub fn update_presences_batch(&self, updates: &[(Uuid, String)]) -> VeilResult<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            for (uid, status) in updates {
+                let _ = tx.execute(
+                    "UPDATE user_profiles SET online_status = ?1, updated_at = unixepoch() WHERE id = ?2",
+                    params![status, uid.to_string()],
+                );
+            }
+            Ok(())
+        })
+    }
 
     pub fn add_space_member(&self, space_id: &Uuid, user_id: &Uuid) -> VeilResult<()> {
         self.execute(
@@ -1424,6 +1590,9 @@ impl Database {
     /// paths parse both shapes anyway; this persists the migration so every
     /// future reader (and export) sees one format.
     fn normalize_legacy_role_permissions(&self) -> VeilResult<()> {
+        if self.is_roles_normalized() {
+            return Ok(());
+        }
         let rows = self.query_map(
             "SELECT id, permissions FROM roles",
             [],
@@ -1447,6 +1616,7 @@ impl Database {
                 params![canonical, id],
             );
         }
+        self.mark_roles_normalized();
         Ok(())
     }
 
@@ -2379,6 +2549,9 @@ mod tests {
         let db = Database {
             conn: Mutex::new(conn),
             link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+            mls_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            activity_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            roles_normalized: std::sync::atomic::AtomicBool::new(false),
         };
         db.run_migrations().unwrap();
         db
@@ -2896,6 +3069,9 @@ mod tests {
         let db = Database {
             conn: Mutex::new(conn),
             link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+            mls_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            activity_tables_ready: std::sync::atomic::AtomicBool::new(false),
+            roles_normalized: std::sync::atomic::AtomicBool::new(false),
         };
         db.run_migrations().unwrap();
 

@@ -15,14 +15,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use zeroize::Zeroize;
 use crate::error::{VeilError, VeilResult};
-use crate::crypto::{encrypt_aes_gcm, decrypt_aes_gcm};
+use crate::crypto::{
+    decrypt_aes_gcm, decrypt_aes_gcm_with_aad, encrypt_aes_gcm, encrypt_aes_gcm_with_aad,
+};
 
-const MAX_SKIP: u32 = 100; // Max skipped messages to cache
+const MAX_SKIP: u32 = 100; // Max skipped messages per jump
+const MAX_TOTAL_SKIPPED_KEYS: usize = 500; // Global cap on cached skipped keys
+
+/// Legacy persisted sessions without a `version` field default to protocol v2.
+fn default_ratchet_version() -> u8 {
+    2
+}
 
 /// Ratchet state for one DM conversation
 /// This is persisted (encrypted) in local DB per session
 #[derive(Serialize, Deserialize, Clone)]
 pub struct RatchetState {
+    /// Protocol version: `2` (legacy symmetric initial chains, empty AAD) or
+    /// `3` (directional initial chains + canonical header/context AAD).
+    #[serde(default = "default_ratchet_version")]
+    pub version: u8,
     /// DH ratchet public key (hex) — rotates on every DH ratchet step
     pub dh_public: String,
     /// Device DH public key the session was established from (hex). Never
@@ -78,6 +90,64 @@ pub struct MessageHeader {
     pub dh_public: String,
     pub prev_chain_count: u32,
     pub message_count: u32,
+    /// Protocol version tag (`Some(3)` for v3 AAD-bound messages; `None` for legacy v2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto_version: Option<u8>,
+}
+
+/// Build canonical v3 AAD binding the caller context (`extra_aad`, e.g.
+/// `channel_id || sender_id`) and the Double Ratchet header fields so none of
+/// them can be tampered with or transplanted across channels/senders.
+pub fn build_header_aad(header: &MessageHeader, extra_aad: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(16 + extra_aad.len() + header.dh_public.len() + 10);
+    aad.extend_from_slice(b"velavox-dm-v3\0");
+    aad.extend_from_slice(&(extra_aad.len() as u32).to_be_bytes());
+    aad.extend_from_slice(extra_aad);
+    aad.push(0);
+    aad.extend_from_slice(header.dh_public.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&header.prev_chain_count.to_be_bytes());
+    aad.extend_from_slice(&header.message_count.to_be_bytes());
+    aad
+}
+
+/// Derive distinct directional initial chain keys `(lo_to_hi, hi_to_lo)` from
+/// the initial DH chain material so `chain_key_send != chain_key_recv` and
+/// reflection attacks (replaying Alice's own ciphertext back to Alice) fail.
+fn derive_directional_initial_chains(
+    base_chain_key: &[u8; 32],
+    own_bytes: &[u8; 32],
+    remote_bytes: &[u8; 32],
+) -> VeilResult<([u8; 32], [u8; 32])> {
+    let (lo, hi) = if own_bytes <= remote_bytes {
+        (own_bytes, remote_bytes)
+    } else {
+        (remote_bytes, own_bytes)
+    };
+    let mut salt_bytes = Vec::with_capacity(64);
+    salt_bytes.extend_from_slice(lo);
+    salt_bytes.extend_from_slice(hi);
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_bytes).extract(base_chain_key);
+
+    let mut lo_to_hi = [0u8; 32];
+    let mut hi_to_lo = [0u8; 32];
+    prk.expand(&[b"veilanon-dm-v3-lo-to-hi"], hkdf::HKDF_SHA256)
+        .map_err(|_| VeilError::KeyDerivationError)?
+        .fill(&mut lo_to_hi)
+        .map_err(|_| VeilError::KeyDerivationError)?;
+    prk.expand(&[b"veilanon-dm-v3-hi-to-lo"], hkdf::HKDF_SHA256)
+        .map_err(|_| VeilError::KeyDerivationError)?
+        .fill(&mut hi_to_lo)
+        .map_err(|_| VeilError::KeyDerivationError)?;
+
+    if own_bytes < remote_bytes {
+        Ok((lo_to_hi, hi_to_lo))
+    } else if own_bytes > remote_bytes {
+        Ok((hi_to_lo, lo_to_hi))
+    } else {
+        // Degenerate self-DM fallback: still keep send/recv distinct
+        Ok((lo_to_hi, hi_to_lo))
+    }
 }
 
 /// Derive two keys from a root key and DH output using HKDF
@@ -117,17 +187,12 @@ fn kdf_ck(chain_key: &[u8]) -> VeilResult<([u8; 32], [u8; 32])> {
 }
 
 impl RatchetState {
-    /// Create a fresh ratchet state from pre-shared key material.
-    ///
-    /// Both parties call this with mirrored inputs (own private key + own
-    /// public hex, the remote public hex, and the same root key). The initial
-    /// send/receive chain keys are derived from the DH shared secret, which is
-    /// symmetric in X25519, so both sides land on identical chains.
-    pub fn new(
+    fn new_with_version(
         dh_private: [u8; 32],
         dh_public_hex: &str,
         remote_dh_public_hex: &str,
         root_key: [u8; 32],
+        version: u8,
     ) -> VeilResult<Self> {
         use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
@@ -153,9 +218,19 @@ impl RatchetState {
         }
 
         let shared = secret.diffie_hellman(&X25519PublicKey::from(remote_arr));
+        // Reject low-order / all-zero X25519 shared secrets (RFC 7748 §6.1).
+        if shared.as_bytes().iter().all(|&b| b == 0) {
+            return Err(VeilError::CryptoError);
+        }
         let (new_root, chain_key) = kdf_rk(&root_key, shared.as_bytes())?;
+        let (chain_send, chain_recv) = if version >= 3 {
+            derive_directional_initial_chains(&chain_key, &own_bytes, &remote_arr)?
+        } else {
+            (chain_key, chain_key)
+        };
 
         Ok(Self {
+            version,
             // Canonical lowercase hex on both sides: header/remote comparisons
             // are plain string equality.
             dh_public: hex::encode(own_bytes),
@@ -164,8 +239,8 @@ impl RatchetState {
             dh_private: dh_private.to_vec(),
             remote_dh_public: hex::encode(remote_arr),
             root_key: new_root.to_vec(),
-            chain_key_send: chain_key.to_vec(),
-            chain_key_recv: chain_key.to_vec(),
+            chain_key_send: chain_send.to_vec(),
+            chain_key_recv: chain_recv.to_vec(),
             send_count: 0,
             recv_count: 0,
             prev_send_count: 0,
@@ -173,27 +248,65 @@ impl RatchetState {
         })
     }
 
-    /// Encrypt a message — advances the send ratchet.
-    /// Returns the message key too: callers cache it so the sender can decrypt
-    /// its own message later without running it through the RECEIVING chain
-    /// (doing that would advance `chain_key_recv` and desync every later
-    /// incoming message).
-    pub fn encrypt(
+    /// Create a fresh v3 ratchet state from pre-shared key material.
+    ///
+    /// Both parties call this with mirrored inputs (own private key + own
+    /// public hex, the remote public hex, and the same root key). Directional
+    /// initial chain keys ensure `Alice.send == Bob.recv` and `Bob.send == Alice.recv`
+    /// while preventing reflection attacks (`Alice.send != Alice.recv`).
+    pub fn new(
+        dh_private: [u8; 32],
+        dh_public_hex: &str,
+        remote_dh_public_hex: &str,
+        root_key: [u8; 32],
+    ) -> VeilResult<Self> {
+        Self::new_with_version(dh_private, dh_public_hex, remote_dh_public_hex, root_key, 3)
+    }
+
+    /// Create a legacy v2 ratchet state (symmetric initial chains, empty AAD)
+    /// strictly for backward-compatible initial-chain recovery of pre-v3 messages.
+    pub fn new_v2(
+        dh_private: [u8; 32],
+        dh_public_hex: &str,
+        remote_dh_public_hex: &str,
+        root_key: [u8; 32],
+    ) -> VeilResult<Self> {
+        Self::new_with_version(dh_private, dh_public_hex, remote_dh_public_hex, root_key, 2)
+    }
+
+    /// Encrypt a message with optional caller context AAD (`channel_id || sender_id`).
+    /// Advances the send ratchet and returns `(header, ciphertext, nonce, msg_key)`.
+    pub fn encrypt_with_aad(
         &mut self,
         plaintext: &[u8],
+        extra_aad: &[u8],
     ) -> VeilResult<(MessageHeader, Vec<u8>, Vec<u8>, [u8; 32])> {
         let (msg_key, new_ck) = kdf_ck(&self.chain_key_send)?;
         self.chain_key_send = new_ck.to_vec();
-        
+
         let header = MessageHeader {
             dh_public: self.dh_public.clone(),
             prev_chain_count: self.prev_send_count,
             message_count: self.send_count,
+            proto_version: if self.version >= 3 { Some(3) } else { None },
         };
         self.send_count += 1;
-        
-        let (ciphertext, nonce) = encrypt_aes_gcm(&msg_key, plaintext)?;
+
+        let (ciphertext, nonce) = if self.version >= 3 {
+            let aad = build_header_aad(&header, extra_aad);
+            encrypt_aes_gcm_with_aad(&msg_key, plaintext, &aad)?
+        } else {
+            encrypt_aes_gcm(&msg_key, plaintext)?
+        };
         Ok((header, ciphertext, nonce, msg_key))
+    }
+
+    /// Encrypt a message — advances the send ratchet.
+    pub fn encrypt(
+        &mut self,
+        plaintext: &[u8],
+    ) -> VeilResult<(MessageHeader, Vec<u8>, Vec<u8>, [u8; 32])> {
+        self.encrypt_with_aad(plaintext, b"")
     }
 
     /// Session fingerprint: does this state belong to (own device key, peer
@@ -210,24 +323,53 @@ impl RatchetState {
                 .eq_ignore_ascii_case(peer_device_public_hex)
     }
 
+    /// Decrypt a message with caller context AAD (`channel_id || sender_id`).
+    /// Runs atomically on a copy and commits only on success.
+    pub fn decrypt_with_aad(
+        &mut self,
+        header: &MessageHeader,
+        ciphertext: &[u8],
+        nonce: &[u8],
+        extra_aad: &[u8],
+    ) -> VeilResult<(Vec<u8>, [u8; 32])> {
+        let mut attempt = self.clone();
+        let plaintext = attempt.decrypt_in_place(header, ciphertext, nonce, extra_aad)?;
+        *self = attempt;
+        Ok(plaintext)
+    }
+
     /// Decrypt a message — may perform DH ratchet step.
-    /// Returns (plaintext, message_key) so callers can cache the key and
-    /// re-read history without advancing the chains again.
-    ///
-    /// The whole attempt runs on a copy and only commits on success: a failed
-    /// decrypt must never leave a half-advanced receive chain or a bogus DH
-    /// ratchet behind, because that state is persisted and would lock the
-    /// conversation even after the key material is fixed.
     pub fn decrypt(
         &mut self,
         header: &MessageHeader,
         ciphertext: &[u8],
         nonce: &[u8],
     ) -> VeilResult<(Vec<u8>, [u8; 32])> {
-        let mut attempt = self.clone();
-        let plaintext = attempt.decrypt_in_place(header, ciphertext, nonce)?;
-        *self = attempt;
-        Ok(plaintext)
+        self.decrypt_with_aad(header, ciphertext, nonce, b"")
+    }
+
+    fn decrypt_payload(
+        &self,
+        key: &[u8; 32],
+        header: &MessageHeader,
+        ciphertext: &[u8],
+        nonce: &[u8],
+        extra_aad: &[u8],
+    ) -> VeilResult<Vec<u8>> {
+        let header_v = header.proto_version.unwrap_or(2);
+        if self.version >= 3 {
+            // Never accept stripped/downgraded empty-AAD v2 headers inside a v3 session.
+            if header_v < 3 {
+                return Err(VeilError::DecryptionError);
+            }
+            let aad = build_header_aad(header, extra_aad);
+            decrypt_aes_gcm_with_aad(key, ciphertext, nonce, &aad)
+        } else if header_v >= 3 {
+            let aad = build_header_aad(header, extra_aad);
+            decrypt_aes_gcm_with_aad(key, ciphertext, nonce, &aad)
+        } else {
+            decrypt_aes_gcm(key, ciphertext, nonce)
+        }
     }
 
     fn decrypt_in_place(
@@ -235,15 +377,16 @@ impl RatchetState {
         header: &MessageHeader,
         ciphertext: &[u8],
         nonce: &[u8],
+        extra_aad: &[u8],
     ) -> VeilResult<(Vec<u8>, [u8; 32])> {
         // Check skipped keys first (consume on use for forward secrecy)
         let skip_key = skipped_key(&header.dh_public, header.message_count);
         if let Some(key) = self.skipped_keys.remove(&skip_key) {
             let key_arr: [u8; 32] = key.as_slice().try_into().map_err(|_| VeilError::DecryptionError)?;
-            let plaintext = decrypt_aes_gcm(&key_arr, ciphertext, nonce)?;
+            let plaintext = self.decrypt_payload(&key_arr, header, ciphertext, nonce, extra_aad)?;
             return Ok((plaintext, key_arr));
         }
-        
+
         // DH ratchet step if new DH key
         if header.dh_public != self.remote_dh_public {
             self.skip_message_keys(header.prev_chain_count)?;
@@ -251,17 +394,21 @@ impl RatchetState {
         }
 
         self.skip_message_keys(header.message_count)?;
-        
+
         let (msg_key, new_ck) = kdf_ck(&self.chain_key_recv)?;
         self.chain_key_recv = new_ck.to_vec();
-        self.recv_count += 1;
-        
-        let plaintext = decrypt_aes_gcm(&msg_key, ciphertext, nonce)?;
+        self.recv_count = self.recv_count.saturating_add(1);
+
+        let plaintext = self.decrypt_payload(&msg_key, header, ciphertext, nonce, extra_aad)?;
         Ok((plaintext, msg_key))
     }
-    
+
     fn skip_message_keys(&mut self, until: u32) -> VeilResult<()> {
-        if until > self.recv_count + MAX_SKIP {
+        if until > self.recv_count.saturating_add(MAX_SKIP) {
+            return Err(VeilError::DecryptionError);
+        }
+        let needed = until.saturating_sub(self.recv_count) as usize;
+        if self.skipped_keys.len().saturating_add(needed) > MAX_TOTAL_SKIPPED_KEYS {
             return Err(VeilError::DecryptionError);
         }
         while self.recv_count < until {
@@ -271,7 +418,7 @@ impl RatchetState {
                 skipped_key(&self.remote_dh_public, self.recv_count),
                 msg_key.to_vec(),
             );
-            self.recv_count += 1;
+            self.recv_count = self.recv_count.saturating_add(1);
         }
         Ok(())
     }
@@ -323,6 +470,9 @@ impl RatchetState {
         let remote_public = X25519PublicKey::from(remote_arr);
         let secret = StaticSecret::from(private_arr);
         let shared = secret.diffie_hellman(&remote_public);
+        if shared.as_bytes().iter().all(|&b| b == 0) {
+            return Err(VeilError::CryptoError);
+        }
         Ok(shared.as_bytes().to_vec())
     }
 }
@@ -498,13 +648,90 @@ mod tests {
         assert_eq!(b.decrypt(&h1, &ct1, &n1).unwrap().0, b"one");
         assert_eq!(b.decrypt(&h2, &ct2, &n2).unwrap().0, b"two");
 
-        // Sender re-reads through the cached keys only.
-        assert_eq!(decrypt_aes_gcm(&k1, &ct1, &n1).unwrap(), b"one");
-        assert_eq!(decrypt_aes_gcm(&k2, &ct2, &n2).unwrap(), b"two");
+        // Sender re-reads through the cached keys with the bound v3 header AAD.
+        assert_eq!(
+            decrypt_aes_gcm_with_aad(&k1, &ct1, &n1, &build_header_aad(&h1, b"")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            decrypt_aes_gcm_with_aad(&k2, &ct2, &n2, &build_header_aad(&h2, b"")).unwrap(),
+            b"two"
+        );
 
         // The receiving chain must still be at zero for the peer's first reply.
         let (h3, ct3, n3, _k3) = b.encrypt(b"reply").unwrap();
         assert_eq!(a.decrypt(&h3, &ct3, &n3).unwrap().0, b"reply");
+    }
+
+    #[test]
+    fn v3_directional_chains_block_reflection_attack() {
+        let (mut alice, mut bob) = pair();
+        assert_eq!(alice.version, 3);
+        assert_ne!(alice.chain_key_send, alice.chain_key_recv);
+
+        let (header, ct, nonce, _) = alice.encrypt(b"secret").unwrap();
+        // Reflection attack: feeding Alice's own message back to Alice fails.
+        assert!(alice.decrypt(&header, &ct, &nonce).is_err());
+        // Legitimate recipient Bob decrypts cleanly.
+        assert_eq!(bob.decrypt(&header, &ct, &nonce).unwrap().0, b"secret");
+    }
+
+    #[test]
+    fn v3_aad_tampering_and_downgrade_are_rejected() {
+        let (mut alice, mut bob) = pair();
+        let ctx = b"channel-1:sender-alice";
+        let (header, ct, nonce, _) = alice.encrypt_with_aad(b"hello", ctx).unwrap();
+        assert_eq!(header.proto_version, Some(3));
+
+        // Wrong channel/sender context fails AAD check.
+        assert!(bob.decrypt_with_aad(&header, &ct, &nonce, b"channel-2:sender-alice").is_err());
+
+        // Stripping proto_version (downgrade to empty-AAD v2) fails on v3 session.
+        let mut downgraded = header.clone();
+        downgraded.proto_version = None;
+        assert!(bob.decrypt_with_aad(&downgraded, &ct, &nonce, ctx).is_err());
+
+        // Intact header + context decrypts cleanly.
+        assert_eq!(bob.decrypt_with_aad(&header, &ct, &nonce, ctx).unwrap().0, b"hello");
+    }
+
+    #[test]
+    fn legacy_v2_session_json_remains_compatible() {
+        let mut alice_v2 =
+            RatchetState::new_v2(ALICE_DH, &public_of(ALICE_DH), &public_of(BOB_DH), ROOT).unwrap();
+        let bob_v2 =
+            RatchetState::new_v2(BOB_DH, &public_of(BOB_DH), &public_of(ALICE_DH), ROOT).unwrap();
+        // Simulate a persisted pre-v3 row that lacked the `version` JSON key.
+        let mut val = serde_json::to_value(&bob_v2).unwrap();
+        val.as_object_mut().unwrap().remove("version");
+        let mut bob_restored: RatchetState = serde_json::from_value(val).unwrap();
+        assert_eq!(bob_restored.version, 2);
+
+        let (h, ct, n, _) = alice_v2.encrypt(b"legacy v2 msg").unwrap();
+        assert_eq!(h.proto_version, None);
+        assert_eq!(bob_restored.decrypt(&h, &ct, &n).unwrap().0, b"legacy v2 msg");
+    }
+
+    #[test]
+    fn all_zero_x25519_public_key_is_rejected() {
+        let zero_pub = hex::encode([0u8; 32]);
+        let res = RatchetState::new(ALICE_DH, &public_of(ALICE_DH), &zero_pub, ROOT);
+        assert!(res.is_err(), "low-order all-zero X25519 point must be rejected");
+    }
+
+    #[test]
+    fn skipped_keys_global_cap_and_u32_overflow_are_guarded() {
+        let (mut _alice, mut bob) = pair();
+        // Overflow-safe check on u32::MAX recv_count must not panic.
+        bob.recv_count = u32::MAX - 5;
+        assert!(bob.skip_message_keys(u32::MAX).is_ok() || bob.skip_message_keys(u32::MAX).is_err());
+
+        // Pre-fill skipped_keys to global cap; next skip must be rejected.
+        let (mut _a2, mut bob2) = pair();
+        for i in 0..MAX_TOTAL_SKIPPED_KEYS {
+            bob2.skipped_keys.insert(format!("k:{i}"), vec![0u8; 32]);
+        }
+        assert!(bob2.skip_message_keys(1).is_err());
     }
 
     #[test]

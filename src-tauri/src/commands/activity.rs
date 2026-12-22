@@ -46,15 +46,18 @@ static ENGINE_STATE: Lazy<StdMutex<EngineRuntimeState>> =
     Lazy::new(|| StdMutex::new(EngineRuntimeState::default()));
 
 const ART_CACHE_MAX_ENTRIES: usize = 256;
+const ART_POSITIVE_TTL: Duration = Duration::from_secs(86_400);
+const ART_NEGATIVE_TTL: Duration = Duration::from_secs(300);
 
-fn insert_bounded_cache<K: Eq + std::hash::Hash + Clone, V>(
+fn insert_bounded_cache_at<K: Eq + std::hash::Hash + Clone, V>(
     map: &mut std::collections::HashMap<K, (V, Instant)>,
     key: K,
     value: V,
     ttl: Duration,
+    now: Instant,
 ) {
-    if map.len() >= ART_CACHE_MAX_ENTRIES {
-        map.retain(|_, (_, at)| at.elapsed() < ttl);
+    if map.len() >= ART_CACHE_MAX_ENTRIES && !map.contains_key(&key) {
+        map.retain(|_, (_, at)| now.saturating_duration_since(*at) < ttl);
         if map.len() >= ART_CACHE_MAX_ENTRIES {
             let mut entries: Vec<(K, Instant)> = map.iter().map(|(k, (_, at))| (k.clone(), *at)).collect();
             entries.sort_by_key(|(_, at)| *at);
@@ -64,7 +67,56 @@ fn insert_bounded_cache<K: Eq + std::hash::Hash + Clone, V>(
             }
         }
     }
-    map.insert(key, (value, Instant::now()));
+    map.insert(key, (value, now));
+}
+
+/// Stale-While-Revalidate cache reader:
+/// - Fresh positive (`Some(url)` within `positive_ttl`) -> `(Some(url), false)`
+/// - Stale positive (`Some(url)` past `positive_ttl`)   -> `(Some(url), true)` (keep showing while refreshing!)
+/// - Fresh negative (`None` within `negative_ttl`)      -> `(None, false)`
+/// - Missing or expired negative                        -> `(None, true)`
+fn read_art_cache_swr<K: Eq + std::hash::Hash>(
+    map: &std::collections::HashMap<K, (Option<String>, Instant)>,
+    key: &K,
+    positive_ttl: Duration,
+    negative_ttl: Duration,
+    now: Instant,
+) -> (Option<String>, bool) {
+    match map.get(key) {
+        Some((Some(url), at)) => {
+            let needs_refresh = now.saturating_duration_since(*at) >= positive_ttl;
+            (Some(url.clone()), needs_refresh)
+        }
+        Some((None, at)) => {
+            let needs_refresh = now.saturating_duration_since(*at) >= negative_ttl;
+            (None, needs_refresh)
+        }
+        None => (None, true),
+    }
+}
+
+/// Stale-While-Revalidate cache writer:
+/// - New `Some(url)` replaces the entry with a fresh timestamp.
+/// - Transient refresh failure (`None`) NEVER erases or overwrites an existing
+///   positive `Some(url)` with a negative cache entry; it preserves the valid
+///   cover and bumps the timestamp so retries back off cleanly.
+fn write_art_cache_swr<K: Eq + std::hash::Hash + Clone>(
+    map: &mut std::collections::HashMap<K, (Option<String>, Instant)>,
+    key: K,
+    fetched: Option<String>,
+    positive_ttl: Duration,
+    now: Instant,
+) -> Option<String> {
+    if let Some(url) = fetched {
+        insert_bounded_cache_at(map, key, Some(url.clone()), positive_ttl, now);
+        return Some(url);
+    }
+    if let Some((Some(existing), at)) = map.get_mut(&key) {
+        *at = now;
+        return Some(existing.clone());
+    }
+    insert_bounded_cache_at(map, key, None, positive_ttl, now);
+    None
 }
 
 pub(crate) fn clear_activity_caches() {
@@ -868,7 +920,10 @@ pub(crate) async fn resolve_steam_cover(app_id: u32) -> Option<String> {
     if let Some(url) = windows_sources::steam_vertical_capsule(app_id).await {
         return Some(url);
     }
-    windows_sources::steam_appdetails_cover(app_id).await
+    if let Some(url) = windows_sources::steam_appdetails_cover(app_id).await {
+        return Some(url);
+    }
+    windows_sources::steam_header_fallback(app_id).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1619,6 +1674,11 @@ impl SessionTracker {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) async fn resolve_game_art_by_name(name: &str) -> Option<String> {
+    windows_sources::game_art(name, None).await
+}
+
+#[cfg(target_os = "windows")]
 mod windows_sources {
     use super::{builtin_cover, normalize_win_path, now_unix, path_matches_install_dir, steam_install_path, LocalActivity, GAMES};
     use once_cell::sync::Lazy;
@@ -1647,7 +1707,7 @@ mod windows_sources {
     }
 
     /// Collect ALL visible top-level window titles grouped by PID (never first-wins).
-    fn window_titles_by_pid() -> HashMap<u32, Vec<String>> {
+    pub(super) fn window_titles_by_pid() -> HashMap<u32, Vec<String>> {
         use windows::core::BOOL;
         use windows::Win32::Foundation::{HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1687,10 +1747,6 @@ mod windows_sources {
             )
         };
         titles
-    }
-
-    fn all_visible_titles() -> Vec<String> {
-        window_titles_by_pid().into_values().flatten().collect()
     }
 
     pub(super) fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
@@ -1846,9 +1902,28 @@ mod windows_sources {
         None
     }
 
-    /// One in-process `sysinfo` scan paired with multi-window `EnumWindows` titles.
-    /// Reuses a persistent `sysinfo::System` instance to avoid full allocations every 15s.
-    fn process_snapshot() -> Vec<ProcessInfo> {
+    /// Cache of PIDs where `OpenProcess`/`NtQueryInformationProcess` failed
+    /// (typically protected Windows system/anti-cheat processes) so we do not
+    /// hammer the kernel with doomed syscalls every 4 s.
+    static FAILED_PID_CACHE: Lazy<Mutex<HashMap<u32, Instant>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+    const FAILED_PID_TTL: Duration = Duration::from_secs(120);
+
+    /// Pure helper for testing/pruning the failed-PID negative cache.
+    pub(super) fn should_skip_failed_pid(
+        cache: &HashMap<u32, Instant>,
+        pid: u32,
+        now: Instant,
+    ) -> bool {
+        cache
+            .get(&pid)
+            .map(|seen| now.saturating_duration_since(*seen) < FAILED_PID_TTL)
+            .unwrap_or(false)
+    }
+
+    /// One in-process `sysinfo` scan paired with a caller-supplied `EnumWindows`
+    /// title map (shared with SMTC music detection so `EnumWindows` runs once per tick).
+    fn process_snapshot_with_titles(mut titles: HashMap<u32, Vec<String>>) -> Vec<ProcessInfo> {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
 
         let mut system = PROCESS_SYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1858,7 +1933,18 @@ mod windows_sources {
                 .with_exe(UpdateKind::OnlyIfNotSet)
                 .with_cmd(UpdateKind::OnlyIfNotSet),
         );
-        let mut titles = window_titles_by_pid();
+        let now = Instant::now();
+        let mut failed_pids = FAILED_PID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune expired or exited PIDs so the negative cache stays tiny.
+        let live_pids: std::collections::HashSet<u32> = system
+            .processes()
+            .keys()
+            .map(|p| p.as_u32())
+            .collect();
+        failed_pids.retain(|pid, seen| {
+            live_pids.contains(pid) && now.saturating_duration_since(*seen) < FAILED_PID_TTL
+        });
+
         system
             .processes()
             .values()
@@ -1876,7 +1962,10 @@ mod windows_sources {
                     .collect();
                 let process_titles = titles.remove(&pid).unwrap_or_default();
                 let mut name = process.name().to_string_lossy().to_ascii_lowercase();
-                if pid > 4 && (path.is_empty() || cmd.is_empty()) {
+                if pid > 4
+                    && (path.is_empty() || cmd.is_empty())
+                    && !should_skip_failed_pid(&failed_pids, pid, now)
+                {
                     if let Some((fb_path, fb_cmd)) =
                         query_process_fallback(pid, path.is_empty(), cmd.is_empty())
                     {
@@ -1890,6 +1979,8 @@ mod windows_sources {
                                 cmd = c;
                             }
                         }
+                    } else {
+                        failed_pids.insert(pid, now);
                     }
                 }
                 if name.is_empty() && !path.is_empty() {
@@ -2324,31 +2415,127 @@ mod windows_sources {
         saw_music_web && !song_is_plain_youtube_or_stream
     }
 
-    /// Run WinRT on a dedicated MTA thread. The Tauri main thread is STA and
-    /// SMTC calls there can fail with RPC_E_CHANGED_MODE.
-    pub fn detect_music() -> Option<LocalActivity> {
-        match std::thread::Builder::new()
-            .name("smtc-music".into())
-            .spawn(detect_music_inner)
-        {
-            Ok(handle) => handle.join().unwrap_or(None),
-            Err(_) => None,
+    type SmtcRequest = (Vec<String>, std::sync::mpsc::SyncSender<Option<LocalActivity>>);
+
+    /// Number of consecutive SMTC timeouts or full-channel stalls before we
+    /// assume the COM MTA worker thread is wedged inside a WinRT call and
+    /// respawn a fresh worker.
+    pub(crate) const SMTC_MAX_CONSECUTIVE_TIMEOUTS: u8 = 3;
+
+    #[derive(Debug)]
+    struct SmtcWorker {
+        tx: std::sync::mpsc::SyncSender<SmtcRequest>,
+        consecutive_timeouts: u8,
+    }
+
+    pub(crate) fn smtc_should_respawn(consecutive_timeouts: u8) -> bool {
+        consecutive_timeouts >= SMTC_MAX_CONSECUTIVE_TIMEOUTS
+    }
+
+    fn spawn_smtc_worker() -> Option<SmtcWorker> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SmtcRequest>(1);
+        let spawned = std::thread::Builder::new()
+            .name("smtc-music-worker".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                while let Ok((browser_titles, reply_tx)) = rx.recv() {
+                    let res = detect_music_inner(&browser_titles);
+                    let _ = reply_tx.send(res);
+                }
+            });
+        spawned.ok().map(|_| SmtcWorker {
+            tx,
+            consecutive_timeouts: 0,
+        })
+    }
+
+    /// Single persistent COM MTA worker thread for SMTC polling, guarded by a
+    /// mutex so wedged or exited workers are automatically respawned.
+    /// Avoids spawning ~900 OS threads/hour while keeping WinRT off Tauri's STA thread.
+    static SMTC_WORKER: Lazy<std::sync::Mutex<Option<SmtcWorker>>> =
+        Lazy::new(|| std::sync::Mutex::new(spawn_smtc_worker()));
+
+    /// Query SMTC on the persistent MTA worker using pre-collected window titles.
+    pub fn detect_music_with_titles(browser_titles: Vec<String>) -> Option<LocalActivity> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let sent_ok = {
+            let mut guard = SMTC_WORKER.lock().ok()?;
+            if guard.is_none() {
+                *guard = spawn_smtc_worker();
+            }
+            let Some(worker) = guard.as_mut() else {
+                return None;
+            };
+            match worker.tx.try_send((browser_titles, reply_tx)) {
+                Ok(()) => true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(req)) => {
+                    tracing::warn!("SMTC worker thread disconnected — respawning");
+                    *guard = spawn_smtc_worker();
+                    guard
+                        .as_ref()
+                        .and_then(|w| w.tx.try_send(req).ok())
+                        .is_some()
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    worker.consecutive_timeouts = worker.consecutive_timeouts.saturating_add(1);
+                    if smtc_should_respawn(worker.consecutive_timeouts) {
+                        tracing::warn!(
+                            "SMTC worker wedged ({} consecutive stalls) — respawning",
+                            worker.consecutive_timeouts
+                        );
+                        *guard = spawn_smtc_worker();
+                    }
+                    false
+                }
+            }
+        };
+        if !sent_ok {
+            return None;
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(activity) => {
+                if let Ok(mut guard) = SMTC_WORKER.lock() {
+                    if let Some(worker) = guard.as_mut() {
+                        worker.consecutive_timeouts = 0;
+                    }
+                }
+                activity
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::warn!("SMTC worker exited mid-request — respawning");
+                if let Ok(mut guard) = SMTC_WORKER.lock() {
+                    *guard = spawn_smtc_worker();
+                }
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut guard) = SMTC_WORKER.lock() {
+                    if let Some(worker) = guard.as_mut() {
+                        worker.consecutive_timeouts = worker.consecutive_timeouts.saturating_add(1);
+                        if smtc_should_respawn(worker.consecutive_timeouts) {
+                            tracing::warn!(
+                                "SMTC worker timed out {} times consecutively — respawning",
+                                worker.consecutive_timeouts
+                            );
+                            *guard = spawn_smtc_worker();
+                        }
+                    }
+                }
+                None
+            }
         }
     }
 
     /// Pick the first actively playing SMTC session from dedicated music apps or
     /// YouTube Music / Spotify Web browser tabs.
-    fn detect_music_inner() -> Option<LocalActivity> {
+    fn detect_music_inner(browser_titles: &[String]) -> Option<LocalActivity> {
         use std::future::IntoFuture;
         use windows::Media::Control::{
             GlobalSystemMediaTransportControlsSessionManager as Manager,
             GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         };
         use windows::Media::MediaPlaybackType;
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let browser_titles = all_visible_titles();
 
         let manager = Manager::RequestAsync()
             .ok()
@@ -3285,8 +3472,8 @@ mod windows_sources {
         None
     }
 
-    pub fn detect_game() -> Option<LocalActivity> {
-        let snapshot = process_snapshot();
+    pub fn detect_game_with_titles(titles: HashMap<u32, Vec<String>>) -> Option<LocalActivity> {
+        let snapshot = process_snapshot_with_titles(titles);
         let games = steam_games();
         let running_appid =
             reg_read_dword_hkcu(r"Software\Valve\Steam", "RunningAppID").unwrap_or(0);
@@ -3320,17 +3507,18 @@ mod windows_sources {
         Lazy::new(|| Mutex::new(HashMap::new()));
 
     pub(crate) async fn steam_vertical_capsule(app_id: u32) -> Option<String> {
+        let now = Instant::now();
         {
             let cache = CAPSULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((value, at)) = cache.get(&app_id).cloned() {
-                let ttl = if value.is_some() {
-                    Duration::from_secs(86_400)
-                } else {
-                    Duration::from_secs(300)
-                };
-                if at.elapsed() < ttl {
-                    return value;
-                }
+            let (cached, needs_refresh) = super::read_art_cache_swr(
+                &cache,
+                &app_id,
+                super::ART_POSITIVE_TTL,
+                super::ART_NEGATIVE_TTL,
+                now,
+            );
+            if !needs_refresh {
+                return cached;
             }
         }
         let found = if let Some(client) = HTTP.as_ref() {
@@ -3354,8 +3542,13 @@ mod windows_sources {
             None
         };
         let mut cache = CAPSULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        super::insert_bounded_cache(&mut cache, app_id, found.clone(), Duration::from_secs(86_400));
-        found
+        super::write_art_cache_swr(
+            &mut cache,
+            app_id,
+            found,
+            super::ART_POSITIVE_TTL,
+            Instant::now(),
+        )
     }
 
     pub(crate) fn parse_appdetails_cover(body: &serde_json::Value, app_id: u32) -> Option<String> {
@@ -3371,17 +3564,18 @@ mod windows_sources {
     }
 
     pub(crate) async fn steam_appdetails_cover(app_id: u32) -> Option<String> {
+        let now = Instant::now();
         {
             let cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((value, at)) = cache.get(&app_id).cloned() {
-                let ttl = if value.is_some() {
-                    Duration::from_secs(86_400)
-                } else {
-                    Duration::from_secs(300)
-                };
-                if at.elapsed() < ttl {
-                    return value;
-                }
+            let (cached, needs_refresh) = super::read_art_cache_swr(
+                &cache,
+                &app_id,
+                super::ART_POSITIVE_TTL,
+                super::ART_NEGATIVE_TTL,
+                now,
+            );
+            if !needs_refresh {
+                return cached;
             }
         }
         let found = if let Some(client) = HTTP.as_ref() {
@@ -3413,11 +3607,44 @@ mod windows_sources {
             None
         };
         let mut cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        super::insert_bounded_cache(&mut cache, app_id, found.clone(), Duration::from_secs(86_400));
-        found
+        super::write_art_cache_swr(
+            &mut cache,
+            app_id,
+            found,
+            super::ART_POSITIVE_TTL,
+            Instant::now(),
+        )
     }
 
-    /// Steam Store vertical capsule / verified header cover art. Cached; any failure is None.
+    /// Last-resort Steam Store `header.jpg` check when both `IStoreBrowseService`
+    /// and `appdetails` fail or rate-limit. Only returns URLs verified with HTTP 2xx.
+    pub(crate) async fn steam_header_fallback(app_id: u32) -> Option<String> {
+        let candidate = format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
+        );
+        let client = HTTP.as_ref()?;
+        let ok = client
+            .head(&candidate)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if ok {
+            let mut cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            super::write_art_cache_swr(
+                &mut cache,
+                app_id,
+                Some(candidate.clone()),
+                super::ART_POSITIVE_TTL,
+                Instant::now(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Steam Store vertical capsule / verified header cover art. Cached with SWR;
+    /// refresh errors never wipe a previously valid cover.
     pub async fn game_art(name: &str, steam_app_id: Option<u32>) -> Option<String> {
         if let Some(url) = builtin_cover(name) {
             return Some(url.to_string());
@@ -3430,19 +3657,23 @@ mod windows_sources {
             return None;
         }
         let key = format!("game|{}", term.to_lowercase());
-        if let Some((cached, at)) = ART_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
         {
-            if at.elapsed() < Duration::from_secs(600) {
+            let cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let (cached, needs_refresh) = super::read_art_cache_swr(
+                &cache,
+                &key,
+                super::ART_POSITIVE_TTL,
+                super::ART_NEGATIVE_TTL,
+                Instant::now(),
+            );
+            if !needs_refresh {
                 return cached;
             }
         }
 
         let mut found: Option<String> = None;
         let mut store_id: Option<u64> = None;
+        let mut tiny_fallback: Option<String> = None;
         if let Some(client) = HTTP.as_ref() {
             let response = client
                 .get("https://store.steampowered.com/api/storesearch/")
@@ -3452,15 +3683,36 @@ mod windows_sources {
             if let Ok(response) = response {
                 if let Ok(body) = response.json::<serde_json::Value>().await {
                     let wanted = super::normalize_game_name(term);
+                    let wanted_prefix = format!("{wanted} ");
                     if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
+                        let mut prefix_match: Option<(u64, Option<String>)> = None;
                         for item in items {
                             let candidate =
                                 item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            if super::normalize_game_name(candidate) == wanted {
-                                store_id = item.get("id").and_then(|v| v.as_u64());
+                            let norm = super::normalize_game_name(candidate);
+                            let id = item.get("id").and_then(|v| v.as_u64());
+                            let tiny = item
+                                .get("tiny_image")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            if norm == wanted {
+                                store_id = id;
+                                tiny_fallback = tiny;
                                 if store_id.is_some() {
                                     break;
                                 }
+                            } else if prefix_match.is_none()
+                                && norm.starts_with(&wanted_prefix)
+                                && id.is_some()
+                            {
+                                prefix_match = Some((id.unwrap(), tiny));
+                            }
+                        }
+                        if store_id.is_none() {
+                            if let Some((id, tiny)) = prefix_match {
+                                store_id = Some(id);
+                                tiny_fallback = tiny;
                             }
                         }
                     }
@@ -3469,28 +3721,37 @@ mod windows_sources {
         }
 
         if let Some(id) = store_id {
-            found = super::resolve_steam_cover(id as u32).await;
+            found = super::resolve_steam_cover(id as u32).await.or(tiny_fallback);
         }
 
         let mut cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        super::insert_bounded_cache(&mut cache, key, found.clone(), Duration::from_secs(600));
-        found
+        super::write_art_cache_swr(
+            &mut cache,
+            key,
+            found,
+            super::ART_POSITIVE_TTL,
+            Instant::now(),
+        )
     }
 
-    /// iTunes Search API cover art, 600x600. Cached for 10 minutes; any failure is None.
+    /// iTunes Search API cover art, 600x600. Cached with SWR; refresh errors
+    /// preserve any previously valid cover.
     pub async fn album_art(artist: &str, title: &str) -> Option<String> {
         let term = format!("{artist} {title}").trim().to_string();
         if term.is_empty() {
             return None;
         }
         let key = format!("{artist}|{title}");
-        if let Some((cached, at)) = ART_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
         {
-            if at.elapsed() < Duration::from_secs(600) {
+            let cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let (cached, needs_refresh) = super::read_art_cache_swr(
+                &cache,
+                &key,
+                super::ART_POSITIVE_TTL,
+                super::ART_NEGATIVE_TTL,
+                Instant::now(),
+            );
+            if !needs_refresh {
                 return cached;
             }
         }
@@ -3513,42 +3774,44 @@ mod windows_sources {
         }
 
         let mut cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        super::insert_bounded_cache(&mut cache, key, found.clone(), Duration::from_secs(600));
-        found
+        super::write_art_cache_swr(
+            &mut cache,
+            key,
+            found,
+            super::ART_POSITIVE_TTL,
+            Instant::now(),
+        )
     }
 
-    fn fresh_steam_cover_status(app_id: u32) -> Option<Option<String>> {
-        let cap_cached = CAPSULE_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&app_id)
-            .cloned()
-            .and_then(|(value, at)| {
-                let ttl = if value.is_some() {
-                    Duration::from_secs(86_400)
-                } else {
-                    Duration::from_secs(300)
-                };
-                (at.elapsed() < ttl).then_some(value)
-            });
-        match cap_cached {
-            Some(Some(url)) => return Some(Some(url)),
-            None => return None,
-            Some(None) => {}
+    fn fresh_steam_cover_status(app_id: u32) -> (Option<String>, bool) {
+        let now = Instant::now();
+        let (cap_val, cap_refresh) = {
+            let cache = CAPSULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            super::read_art_cache_swr(
+                &cache,
+                &app_id,
+                super::ART_POSITIVE_TTL,
+                super::ART_NEGATIVE_TTL,
+                now,
+            )
+        };
+        if cap_val.is_some() {
+            return (cap_val, cap_refresh);
         }
-        APPDETAILS_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&app_id)
-            .cloned()
-            .and_then(|(value, at)| {
-                let ttl = if value.is_some() {
-                    Duration::from_secs(86_400)
-                } else {
-                    Duration::from_secs(300)
-                };
-                (at.elapsed() < ttl).then_some(value)
-            })
+        let (app_val, app_refresh) = {
+            let cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            super::read_art_cache_swr(
+                &cache,
+                &app_id,
+                super::ART_POSITIVE_TTL,
+                super::ART_NEGATIVE_TTL,
+                now,
+            )
+        };
+        if app_val.is_some() {
+            return (app_val, app_refresh);
+        }
+        (None, cap_refresh || app_refresh)
     }
 
     pub(super) fn cached_game_art(name: &str, steam_app_id: Option<u32>) -> (Option<String>, bool) {
@@ -3556,27 +3819,21 @@ mod windows_sources {
             return (Some(url.to_string()), false);
         }
         if let Some(id) = steam_app_id.or_else(|| super::known_steam_app_id_by_name(name)) {
-            return match fresh_steam_cover_status(id) {
-                Some(val) => (val, false),
-                None => (None, true),
-            };
+            return fresh_steam_cover_status(id);
         }
         let term = name.trim();
         if term.is_empty() {
             return (None, false);
         }
         let key = format!("game|{}", term.to_lowercase());
-        if let Some((cached, at)) = ART_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            if at.elapsed() < Duration::from_secs(600) {
-                return (cached, false);
-            }
-        }
-        (None, true)
+        let cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        super::read_art_cache_swr(
+            &cache,
+            &key,
+            super::ART_POSITIVE_TTL,
+            super::ART_NEGATIVE_TTL,
+            Instant::now(),
+        )
     }
 
     pub(super) fn cached_album_art(artist: &str, title: &str) -> (Option<String>, bool) {
@@ -3585,17 +3842,14 @@ mod windows_sources {
             return (None, false);
         }
         let key = format!("{artist}|{title}");
-        if let Some((cached, at)) = ART_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            if at.elapsed() < Duration::from_secs(600) {
-                return (cached, false);
-            }
-        }
-        (None, true)
+        let cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        super::read_art_cache_swr(
+            &cache,
+            &key,
+            super::ART_POSITIVE_TTL,
+            super::ART_NEGATIVE_TTL,
+            Instant::now(),
+        )
     }
 }
 
@@ -3727,9 +3981,14 @@ fn spawn_artwork_prefetch(game: Option<&LocalActivity>, music: Option<&LocalActi
 async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivity>) {
     #[cfg(target_os = "windows")]
     {
+        // Share ONE EnumWindows snapshot across game detection and SMTC music detection.
+        let titles_by_pid = tauri::async_runtime::spawn_blocking(windows_sources::window_titles_by_pid)
+            .await
+            .unwrap_or_default();
+        let flat_titles: Vec<String> = titles_by_pid.values().flatten().cloned().collect();
         let (game_res, music_res) = tokio::join!(
-            tauri::async_runtime::spawn_blocking(windows_sources::detect_game),
-            tauri::async_runtime::spawn_blocking(windows_sources::detect_music),
+            tauri::async_runtime::spawn_blocking(move || windows_sources::detect_game_with_titles(titles_by_pid)),
+            tauri::async_runtime::spawn_blocking(move || windows_sources::detect_music_with_titles(flat_titles)),
         );
 
         let mut need_game_art = false;
@@ -5585,5 +5844,73 @@ mod tests {
         assert!(tracker.tick(None, None, t0 + Duration::from_secs(125)).is_empty());
         assert!(tracker.tick(None, None, t0 + Duration::from_secs(1265)).is_empty());
         assert!(tracker.flush_all(t0 + Duration::from_secs(1300)).is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn failed_pid_cache_skips_recent_failures_and_expires_after_ttl() {
+        let t0 = Instant::now();
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(4242u32, t0);
+
+        assert!(windows_sources::should_skip_failed_pid(&cache, 4242, t0 + Duration::from_secs(30)));
+        assert!(!windows_sources::should_skip_failed_pid(&cache, 9999, t0 + Duration::from_secs(30)));
+        assert!(!windows_sources::should_skip_failed_pid(&cache, 4242, t0 + Duration::from_secs(125)));
+    }
+
+    #[test]
+    fn art_cache_swr_preserves_existing_cover_on_refresh_failure() {
+        let t0 = Instant::now();
+        let key = "game|back 4 blood".to_string();
+        let cover = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/library_600x900_2x.jpg".to_string();
+        let mut cache = std::collections::HashMap::new();
+
+        // Store initial positive cover
+        assert_eq!(
+            write_art_cache_swr(&mut cache, key.clone(), Some(cover.clone()), ART_POSITIVE_TTL, t0),
+            Some(cover.clone())
+        );
+
+        // Fresh read -> returns cover, no refresh needed
+        let (val, refresh) = read_art_cache_swr(&cache, &key, ART_POSITIVE_TTL, ART_NEGATIVE_TTL, t0 + Duration::from_secs(600));
+        assert_eq!(val.as_deref(), Some(cover.as_str()));
+        assert!(!refresh);
+
+        // Past positive TTL -> Stale-While-Revalidate STILL serves valid cover while requesting refresh
+        let stale_at = t0 + ART_POSITIVE_TTL + Duration::from_secs(5);
+        let (val, refresh) = read_art_cache_swr(&cache, &key, ART_POSITIVE_TTL, ART_NEGATIVE_TTL, stale_at);
+        assert_eq!(val.as_deref(), Some(cover.as_str()));
+        assert!(refresh);
+
+        // Refresh fails (rate limit / network blip -> None): MUST preserve existing cover, never poison with None
+        let preserved = write_art_cache_swr(&mut cache, key.clone(), None, ART_POSITIVE_TTL, stale_at);
+        assert_eq!(preserved.as_deref(), Some(cover.as_str()));
+        let (after_val, after_refresh) = read_art_cache_swr(&cache, &key, ART_POSITIVE_TTL, ART_NEGATIVE_TTL, stale_at + Duration::from_secs(10));
+        assert_eq!(after_val.as_deref(), Some(cover.as_str()));
+        assert!(!after_refresh);
+
+        // Unknown game with no prior cover caches negative result for ART_NEGATIVE_TTL only
+        let unknown = "game|nonexistent-title".to_string();
+        assert_eq!(write_art_cache_swr(&mut cache, unknown.clone(), None, ART_POSITIVE_TTL, t0), None);
+        assert_eq!(
+            read_art_cache_swr(&cache, &unknown, ART_POSITIVE_TTL, ART_NEGATIVE_TTL, t0 + Duration::from_secs(60)),
+            (None, false)
+        );
+        assert_eq!(
+            read_art_cache_swr(&cache, &unknown, ART_POSITIVE_TTL, ART_NEGATIVE_TTL, t0 + ART_NEGATIVE_TTL + Duration::from_secs(1)),
+            (None, true)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn m8_smtc_worker_respawn_threshold_triggers_at_three_consecutive_stalls() {
+        assert!(!windows_sources::smtc_should_respawn(0));
+        assert!(!windows_sources::smtc_should_respawn(1));
+        assert!(!windows_sources::smtc_should_respawn(2));
+        assert!(windows_sources::smtc_should_respawn(
+            windows_sources::SMTC_MAX_CONSECUTIVE_TIMEOUTS
+        ));
+        assert!(windows_sources::smtc_should_respawn(5));
     }
 }

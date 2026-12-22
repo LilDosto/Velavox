@@ -47,8 +47,12 @@
   const loadUserProfile = () => (userProfilePromise ??= import('../social/UserProfile.svelte'));
   const loadQuickSwitcher = () => (quickSwitcherPromise ??= import('../ui/QuickSwitcher.svelte'));
 
-  import FloatingVideoPiP from '../media/FloatingVideoPiP.svelte';
   import BottomUserBar from './BottomUserBar.svelte';
+
+  let floatingPipPromise: Promise<typeof import('../media/FloatingVideoPiP.svelte')> | null = null;
+  function loadFloatingVideoPiP() {
+    return (floatingPipPromise ??= import('../media/FloatingVideoPiP.svelte'));
+  }
   import Modal from '../ui/Modal.svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
   import InputDialog from '../ui/InputDialog.svelte';
@@ -744,7 +748,11 @@
   {/if}
 </div>
 
-<FloatingVideoPiP />
+{#if media.isInCall}
+  {#await loadFloatingVideoPiP() then { default: FloatingVideoPiP }}
+    <FloatingVideoPiP />
+  {/await}
+{/if}
 
 <!-- Modals -->
 {#if ui.openModal === 'settings'}

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { portal } from '$lib/actions/portal';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaStatsStore } from '$lib/stores/mediaLiveState';
   import { computePopoverPosition } from '$lib/utils/popoverPosition';
   import type { VideoStreamDiag } from '$lib/utils/rtcStats';
 
@@ -15,7 +16,8 @@
   } = $props();
 
   const media = $derived($mediaStore);
-  const stats = $derived(media.webrtcStats);
+  const mediaStats = $derived($mediaStatsStore);
+  const stats = $derived(mediaStats.webrtcStats);
 
   let posStyle = $state('');
 
@@ -125,7 +127,7 @@
       <div class="veil-rtc-row">
         <span class="veil-rtc-k">Ping (RTT)</span>
         <span class="veil-rtc-v mono">
-          {media.latencyMs !== null ? `${media.latencyMs} ms` : 'Ölçülüyor…'}
+          {mediaStats.latencyMs !== null ? `${mediaStats.latencyMs} ms` : 'Ölçülüyor…'}
         </span>
       </div>
 

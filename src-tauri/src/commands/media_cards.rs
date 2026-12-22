@@ -316,11 +316,15 @@ fn anilist_badge(media: &serde_json::Value, kind: &str, score: Option<f64>) -> O
 // ── Yardımcılar ────────────────────────────────────────────────────────────
 
 fn http_client() -> Result<reqwest::Client, VeilError> {
-    reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(VeilError::NetworkError)
+    static SHARED_MEDIA_CARD_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(|| {
+            reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .user_agent(USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+    Ok(SHARED_MEDIA_CARD_CLIENT.clone())
 }
 
 async fn get_json(url: &str, service: &str) -> Result<serde_json::Value, VeilError> {

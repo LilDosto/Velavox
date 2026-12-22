@@ -52,4 +52,27 @@ describe('UserProfile state helpers', () => {
     expect(loadRolesBody).toContain('get(authStore)');
     expect(loadRolesBody).toContain('rolesRequestGen');
   });
+
+  it('places action buttons directly under identity, above tabs, and activity showcase directly under tabs', () => {
+    const source = readFileSync(
+      resolve(process.cwd(), 'src/lib/components/social/UserProfile.svelte'),
+      'utf8',
+    );
+    const identityIdx = source.indexOf('<div class="ldp-identity-block">');
+    const actionsIdx = source.indexOf('<div class="ldp-actions">');
+    const tabsIdx = source.indexOf('<div class="ldp-tabs" role="tablist">');
+    const overviewIdx = source.indexOf("{#if activeTab === 'overview' || isSelf}");
+    const showcaseIdx = source.indexOf('<div class="ldp-activity-showcase">');
+
+    expect(identityIdx).toBeGreaterThan(-1);
+    expect(actionsIdx).toBeGreaterThan(identityIdx);
+    expect(tabsIdx).toBeGreaterThan(actionsIdx);
+    expect(overviewIdx).toBeGreaterThan(tabsIdx);
+    expect(showcaseIdx).toBeGreaterThan(overviewIdx);
+
+    expect(source).toMatch(/\.ldp-btn\s*\{[^}]*height:\s*38px;/);
+    expect(source).toMatch(/\.ldp-btn\.primary\s*\{[^}]*background:\s*#10b981;[^}]*color:\s*#08110d;/);
+    expect(source).toMatch(/\.ldp-tabs\s*\{[^}]*margin-top:\s*16px;/);
+    expect(source).toMatch(/\.ldp-btn\s*\{[^}]*min-width:\s*0;/);
+  });
 });

@@ -503,7 +503,15 @@ impl RealtimeManager {
                 request.headers_mut().insert("Authorization", val);
             }
         }
-        debug!("Realtime request: {} {:?}", request.method(), request.headers());
+        debug!(
+            "{}",
+            format_realtime_handshake_log(
+                request.method().as_str(),
+                request.uri().host(),
+                request.uri().path(),
+                token.is_some(),
+            )
+        );
         let connect_res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_ws(request))
             .await
             .map_err(|_| anyhow::anyhow!("realtime handshake timed out"))?;
@@ -642,10 +650,10 @@ impl RealtimeManager {
                                     reply_ref,
                                     std::time::Instant::now(),
                                 );
+                                self.handle_frame(app, parsed).await;
                             } else {
                                 watchdog.on_inbound_activity(std::time::Instant::now());
                             }
-                            self.handle_frame(app, &text).await;
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
                             watchdog.on_inbound_activity(std::time::Instant::now());
@@ -664,10 +672,7 @@ impl RealtimeManager {
         }
     }
 
-    async fn handle_frame(&self, app: &AppHandle, text: &str) {
-        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
-            return;
-        };
+    async fn handle_frame(&self, app: &AppHandle, parsed: Value) {
         let topic = parsed.get("topic").and_then(|v| v.as_str()).unwrap_or("");
         let event = parsed.get("event").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -914,13 +919,209 @@ impl RealtimeManager {
 
         if topic.starts_with("realtime:broadcast") && event == "broadcast" {
             let raw_payload = parsed.get("payload").cloned().unwrap_or(Value::Null);
-            let unwrapped = if let Some(inner) = raw_payload.get("payload") {
+            let mut unwrapped = if let Some(inner) = raw_payload.get("payload") {
                 inner.clone()
             } else {
                 raw_payload
             };
+            // Never trust a client-supplied `_verified` flag on raw broadcasts.
+            if let Some(obj) = unwrapped.as_object_mut() {
+                obj.remove("_verified");
+            }
+            let event_type = unwrapped
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if event_type == "voice:moderate_member" || event_type == "voice:move_member" {
+                let authorized = if let Some(state) = app.try_state::<crate::state::AppState>() {
+                    if let Some(identity) = state.get_or_restore_identity().await {
+                        let local_ok = {
+                            let db = state.db.read().await;
+                            authorize_voice_broadcast_event(&db, &identity.id, &unwrapped)
+                        };
+                        if local_ok {
+                            true
+                        } else if let Some((space_id, actor_id)) =
+                            extract_voice_moderation_actor(&identity.id, &unwrapped)
+                        {
+                            // Local SQLite roles may be stale (e.g. newly promoted moderator or
+                            // unvisited space). Refresh actor/target roles from Supabase ONCE
+                            // before deciding to drop the moderation event.
+                            if crate::commands::spaces::refresh_actor_space_roles(
+                                &state,
+                                &space_id,
+                                &actor_id,
+                                &identity.id,
+                            )
+                            .await
+                            {
+                                let db = state.db.read().await;
+                                authorize_voice_broadcast_event(&db, &identity.id, &unwrapped)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !authorized {
+                    warn!("Dropped unauthorized {} broadcast event", event_type);
+                    return;
+                }
+                if let Some(obj) = unwrapped.as_object_mut() {
+                    obj.insert("_verified".to_string(), Value::Bool(true));
+                }
+            }
             let _ = app.emit("veilanon:broadcast", unwrapped);
         }
+    }
+}
+
+/// Format a sanitized Realtime handshake debug line that NEVER includes
+/// `Authorization` headers, JWTs, or `apikey` query parameters.
+pub(crate) fn format_realtime_handshake_log(
+    method: &str,
+    host: Option<&str>,
+    path: &str,
+    has_auth: bool,
+) -> String {
+    format!(
+        "Realtime handshake: {} {}{} (auth={})",
+        method,
+        host.unwrap_or("<unknown>"),
+        path,
+        has_auth
+    )
+}
+
+/// Extract `(space_id, actor_id)` for a voice moderation broadcast targeting
+/// `local_user_id`. Returns `None` if the event targets someone else or has
+/// malformed identifiers, preventing arbitrary remote lookups.
+pub(crate) fn extract_voice_moderation_actor(
+    local_user_id: &uuid::Uuid,
+    payload: &Value,
+) -> Option<(uuid::Uuid, uuid::Uuid)> {
+    let event_type = payload.get("type")?.as_str()?;
+    let space_id = payload
+        .get("spaceId")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())?;
+    let target_user_id = payload
+        .get("targetUserId")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())?;
+    if target_user_id != *local_user_id {
+        return None;
+    }
+    let actor_field = match event_type {
+        "voice:moderate_member" => "actorId",
+        "voice:move_member" => "movedById",
+        _ => return None,
+    };
+    let actor_id = payload
+        .get(actor_field)
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())?;
+    Some((space_id, actor_id))
+}
+
+/// Security (P0-7): verify that an inbound `voice:moderate_member` or
+/// `voice:move_member` broadcast targets the local user and comes from an
+/// actor who actually holds the required moderation permission (and outranks
+/// the target) in `spaceId` according to local authoritative space/role state.
+pub(crate) fn authorize_voice_broadcast_event(
+    db: &crate::db::Database,
+    local_user_id: &uuid::Uuid,
+    payload: &Value,
+) -> bool {
+    let Some(event_type) = payload.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(space_id) = payload
+        .get("spaceId")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+    else {
+        return false;
+    };
+    let Some(target_user_id) = payload
+        .get("targetUserId")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+    else {
+        return false;
+    };
+    if target_user_id != *local_user_id {
+        return false;
+    }
+
+    match event_type {
+        "voice:moderate_member" => {
+            let Some(actor_id) = payload
+                .get("actorId")
+                .and_then(|v| v.as_str())
+                .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+            else {
+                return false;
+            };
+            let req_perm = match payload.get("action").and_then(|v| v.as_str()) {
+                Some("server_mute" | "server_unmute") => "mute_members",
+                Some("server_deafen" | "server_undeafen") => "deafen_members",
+                Some("disconnect") => "move_members",
+                _ => return false,
+            };
+            crate::commands::spaces::can_moderate_target(
+                db,
+                &space_id,
+                &actor_id,
+                &target_user_id,
+                req_perm,
+            )
+            .unwrap_or(false)
+        }
+        "voice:move_member" => {
+            let Some(moved_by_id) = payload
+                .get("movedById")
+                .and_then(|v| v.as_str())
+                .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+            else {
+                return false;
+            };
+            if moved_by_id == target_user_id {
+                crate::commands::spaces::can_moderate(db, &space_id, &moved_by_id, "move_members")
+                    .unwrap_or(false)
+                    || crate::commands::spaces::can_moderate(
+                        db,
+                        &space_id,
+                        &moved_by_id,
+                        "manage_channels",
+                    )
+                    .unwrap_or(false)
+            } else {
+                crate::commands::spaces::can_moderate_target(
+                    db,
+                    &space_id,
+                    &moved_by_id,
+                    &target_user_id,
+                    "move_members",
+                )
+                .unwrap_or(false)
+                    || crate::commands::spaces::can_moderate_target(
+                        db,
+                        &space_id,
+                        &moved_by_id,
+                        &target_user_id,
+                        "manage_channels",
+                    )
+                    .unwrap_or(false)
+            }
+        }
+        _ => false,
     }
 }
 
@@ -1133,6 +1334,166 @@ mod tests {
             &format!("{header}.{fresh_payload}.sig"),
             60
         ));
+    }
+
+    #[test]
+    fn p0_2_realtime_handshake_log_never_leaks_jwt_or_apikey() {
+        let line = super::format_realtime_handshake_log(
+            "GET",
+            Some("api.example.com"),
+            "/realtime/v1/websocket",
+            true,
+        );
+        assert!(line.contains("api.example.com"));
+        assert!(line.contains("auth=true"));
+        assert!(!line.contains("Bearer"));
+        assert!(!line.contains("apikey"));
+        assert!(!line.contains("eyJ"));
+    }
+
+    #[test]
+    fn p0_7_voice_broadcast_authorization_enforces_actor_permissions_and_hierarchy() {
+        use crate::db::Database;
+        use crate::models::space::Permissions;
+        use uuid::Uuid;
+
+        let tmp_dir = std::env::temp_dir().join(format!("velavox-p07-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("test.db");
+        let db = Database::open(&db_path).expect("temp db");
+        db.run_migrations().expect("migrations");
+        let space_id = Uuid::new_v4();
+        let owner_id = Uuid::new_v4();
+        let mod_id = Uuid::new_v4();
+        let victim_id = Uuid::new_v4();
+        let attacker_id = Uuid::new_v4();
+
+        // Insert space owned by `owner_id` and deliberately set `is_owner = 1`
+        // to prove local-owner flag cannot elevate an unprivileged attacker.
+        db.execute(
+            "INSERT INTO spaces (id, name, owner_id, member_count, is_owner) VALUES (?1, 'Test', ?2, 4, 1)",
+            rusqlite::params![space_id.to_string(), owner_id.to_string()],
+        )
+        .unwrap();
+        for uid in [owner_id, mod_id, victim_id, attacker_id] {
+            db.add_space_member(&space_id, &uid).unwrap();
+        }
+
+        let mod_role_id = Uuid::new_v4();
+        let mut mod_perms = Permissions::default();
+        mod_perms.mute_members = true;
+        mod_perms.move_members = true;
+        db.upsert_role(&mod_role_id, &space_id, "VoiceMod", None, &mod_perms, 10)
+            .unwrap();
+        db.execute(
+            "UPDATE space_members SET role_ids = ?1 WHERE space_id = ?2 AND user_id = ?3",
+            rusqlite::params![
+                serde_json::to_string(&vec![mod_role_id.to_string()]).unwrap(),
+                space_id.to_string(),
+                mod_id.to_string()
+            ],
+        )
+        .unwrap();
+
+        // 1. Unprivileged attacker trying to mute victim -> REJECTED.
+        let forged_mute = serde_json::json!({
+            "type": "voice:moderate_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": victim_id.to_string(),
+            "actorId": attacker_id.to_string(),
+            "action": "server_mute",
+        });
+        assert!(!super::authorize_voice_broadcast_event(&db, &victim_id, &forged_mute));
+
+        // 2. Unprivileged attacker trying to force-move owner (when is_owner=1) -> REJECTED.
+        let forged_move_owner = serde_json::json!({
+            "type": "voice:move_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": owner_id.to_string(),
+            "movedById": attacker_id.to_string(),
+        });
+        assert!(!super::authorize_voice_broadcast_event(&db, &owner_id, &forged_move_owner));
+
+        // 3. Moderator trying to mute the space owner -> REJECTED (hierarchy).
+        let mod_vs_owner = serde_json::json!({
+            "type": "voice:moderate_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": owner_id.to_string(),
+            "actorId": mod_id.to_string(),
+            "action": "server_mute",
+        });
+        assert!(!super::authorize_voice_broadcast_event(&db, &owner_id, &mod_vs_owner));
+
+        // 4. Moderator muting lower-ranked victim -> ALLOWED.
+        let mod_vs_victim = serde_json::json!({
+            "type": "voice:moderate_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": victim_id.to_string(),
+            "actorId": mod_id.to_string(),
+            "action": "server_mute",
+        });
+        assert!(super::authorize_voice_broadcast_event(&db, &victim_id, &mod_vs_victim));
+
+        // 5. Space owner moving victim -> ALLOWED.
+        let owner_moves_victim = serde_json::json!({
+            "type": "voice:move_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": victim_id.to_string(),
+            "movedById": owner_id.to_string(),
+        });
+        assert!(super::authorize_voice_broadcast_event(&db, &victim_id, &owner_moves_victim));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn m6_extract_voice_moderation_actor_only_accepts_targeted_moderation_events() {
+        let local_id = uuid::Uuid::new_v4();
+        let other_id = uuid::Uuid::new_v4();
+        let space_id = uuid::Uuid::new_v4();
+        let actor_id = uuid::Uuid::new_v4();
+
+        let targeted_mod = serde_json::json!({
+            "type": "voice:moderate_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": local_id.to_string(),
+            "actorId": actor_id.to_string(),
+            "action": "server_mute",
+        });
+        assert_eq!(
+            super::extract_voice_moderation_actor(&local_id, &targeted_mod),
+            Some((space_id, actor_id))
+        );
+
+        let targeted_move = serde_json::json!({
+            "type": "voice:move_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": local_id.to_string(),
+            "movedById": actor_id.to_string(),
+        });
+        assert_eq!(
+            super::extract_voice_moderation_actor(&local_id, &targeted_move),
+            Some((space_id, actor_id))
+        );
+
+        // Event targeting a different user must never trigger a remote lookup.
+        let other_target = serde_json::json!({
+            "type": "voice:moderate_member",
+            "spaceId": space_id.to_string(),
+            "targetUserId": other_id.to_string(),
+            "actorId": actor_id.to_string(),
+        });
+        assert_eq!(super::extract_voice_moderation_actor(&local_id, &other_target), None);
+
+        // Unrelated event type must return None.
+        let unrelated = serde_json::json!({
+            "type": "voice_presence",
+            "spaceId": space_id.to_string(),
+            "targetUserId": local_id.to_string(),
+            "actorId": actor_id.to_string(),
+        });
+        assert_eq!(super::extract_voice_moderation_actor(&local_id, &unrelated), None);
     }
 }
 

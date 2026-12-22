@@ -147,7 +147,7 @@ pub fn run() {
                     use webview2_com::Microsoft::Web::WebView2::Win32::{
                         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
                         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-                        COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
                         ICoreWebView2SetPermissionStateCompletedHandler, ICoreWebView2Profile6,
                         ICoreWebView2_13,
                     };
@@ -178,11 +178,22 @@ pub fn run() {
                                             p6.SetIsGeneralAutofillEnabled(false).ok();
                                             p6.SetIsPasswordAutosaveEnabled(false).ok();
                                         }
-                                        // İzinler uygulama orijini için kalıcı önceden tanımlanır.
+                                        // İzinler yalnızca güvenilir uygulama orijinleri için önceden tanımlanır.
                                         if let Ok(p7) =
                                             profile.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7>()
                                         {
-                                            for origin in ["http://localhost:1420", "http://tauri.localhost"] {
+                                            #[cfg(debug_assertions)]
+                                            let pregrant_origins = [
+                                                "http://localhost:1420",
+                                                "http://tauri.localhost",
+                                                "https://tauri.localhost",
+                                            ];
+                                            #[cfg(not(debug_assertions))]
+                                            let pregrant_origins = [
+                                                "http://tauri.localhost",
+                                                "https://tauri.localhost",
+                                            ];
+                                            for origin in pregrant_origins {
                                                 let _ = p7.SetPermissionState(
                                                     COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
                                                     &windows_core::HSTRING::from(origin),
@@ -204,13 +215,29 @@ pub fn run() {
                                         let Some(args) = args else { return Ok(()) };
                                         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                                         args.PermissionKind(&mut kind)?;
-                                        if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                                        let is_media = kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
                                             || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
                                             || kind == COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE
                                             || kind == COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE_WITH_AUDIO
-                                            || kind == COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE_WITHOUT_AUDIO
-                                        {
+                                            || kind == COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE_WITHOUT_AUDIO;
+                                        if !is_media {
+                                            return Ok(());
+                                        }
+                                        let mut uri_ptr = windows_core::PWSTR::null();
+                                        args.Uri(&mut uri_ptr)?;
+                                        let uri_str = if !uri_ptr.is_null() {
+                                            let s = uri_ptr.to_string().unwrap_or_default();
+                                            windows::Win32::System::Com::CoTaskMemFree(Some(
+                                                uri_ptr.0 as *const core::ffi::c_void,
+                                            ));
+                                            s
+                                        } else {
+                                            String::new()
+                                        };
+                                        if is_trusted_webview_origin(&uri_str) {
                                             args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                                        } else {
+                                            args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
                                         }
                                         Ok(())
                                     },
@@ -438,6 +465,7 @@ pub fn run() {
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_secs(3),
                                         async {
+                                            crate::commands::media::broadcast_voice_leave(&state).await;
                                             crate::commands::activity::flush_and_shutdown(&state).await;
                                             let _ = crate::commands::social::broadcast_presence_inner(
                                                 &state,
@@ -677,11 +705,42 @@ pub fn run() {
         .expect("Velavox: fatal error while running application");
 }
 
+/// Strict origin check for WebView2 auto-granted media permissions.
+/// Subframes (YouTube, Twitch, WatchTogether, etc.) are explicitly denied
+/// camera, microphone, and desktop screen-capture access.
+pub(crate) fn is_trusted_webview_origin(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
+    let scheme = parsed.scheme();
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("tauri.localhost")
+        && (scheme == "http" || scheme == "https")
+        && parsed.port().is_none()
+    {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if scheme == "http"
+        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+        && parsed.port() == Some(1420)
+    {
+        return true;
+    }
+    false
+}
+
 /// Initialize tracing: console output plus a rolling daily file log in the
 /// app data directory. No PII, keys, tokens or plaintext content is logged.
 fn init_logging() {
+    #[cfg(debug_assertions)]
+    let default_filter = "ld_chat=debug,tauri=warn,tokio=warn";
+    #[cfg(not(debug_assertions))]
+    let default_filter = "ld_chat=info,tauri=warn,tokio=warn";
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "ld_chat=debug,tauri=warn,tokio=warn".into());
+        .unwrap_or_else(|_| default_filter.into());
     let log_dir = default_log_dir();
     // Rolling daily file appender producing `ld-chat.YYYY-MM-DD.log`; the file
     // layer must be ANSI-free so escape codes never corrupt the log file.
@@ -775,5 +834,32 @@ mod mojibake_guard {
             }
         }
         assert!(bad.is_empty(), "UTF-8 mojibake found: {bad:?}");
+    }
+
+    #[test]
+    fn p0_8_trusted_webview_origin_allows_only_app_origins() {
+        assert!(crate::is_trusted_webview_origin("http://tauri.localhost/"));
+        assert!(crate::is_trusted_webview_origin("https://tauri.localhost/chat"));
+        assert!(!crate::is_trusted_webview_origin("https://ttmadethat.shop/watch-player.html"));
+        assert!(!crate::is_trusted_webview_origin("https://www.youtube.com/embed/dQw4w9WgXcQ"));
+        assert!(!crate::is_trusted_webview_origin("https://tauri.localhost.evil.com/"));
+        assert!(!crate::is_trusted_webview_origin("https://tauri.localhost:8443/"));
+        assert!(!crate::is_trusted_webview_origin("data:text/html,<script>alert(1)</script>"));
+        assert!(!crate::is_trusted_webview_origin("file:///C:/Windows/win.ini"));
+        assert!(!crate::is_trusted_webview_origin(""));
+    }
+
+    #[test]
+    fn p0_3_and_p0_5_capabilities_and_mls_ipc_invariants() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cap = std::fs::read_to_string(root.join("capabilities/default.json")).unwrap();
+        assert!(!cap.contains("opener:allow-open-path"), "opener:allow-open-path must remain removed");
+        assert!(cap.contains("$APPDATA/com.ldchat.desktop/logs/**"));
+
+        let mls_src = std::fs::read_to_string(root.join("src/commands/mls.rs")).unwrap();
+        let fn_start = mls_src.find("pub async fn mls_create_key_package").unwrap();
+        let fn_slice = &mls_src[fn_start..fn_start + 900];
+        assert!(!fn_slice.contains("\"signerPrivate\""), "mls_create_key_package must not expose signerPrivate");
+        assert!(!fn_slice.contains("\"storage\""), "mls_create_key_package must not expose storage");
     }
 }

@@ -79,6 +79,9 @@ impl ActivitySummary {
 }
 
 pub(crate) fn ensure_tables(db: &Database) -> VeilResult<()> {
+    if db.is_activity_tables_ready() {
+        return Ok(());
+    }
     db.execute(
         "CREATE TABLE IF NOT EXISTS activity_games (
             game_key TEXT PRIMARY KEY,
@@ -142,6 +145,7 @@ pub(crate) fn ensure_tables(db: &Database) -> VeilResult<()> {
         )",
         [],
     )?;
+    db.mark_activity_tables_ready();
     Ok(())
 }
 
@@ -240,7 +244,12 @@ pub(crate) fn record_game_to_db(
            cover_url = CASE
              WHEN excluded.cover_url IS NOT NULL
                AND excluded.cover_url NOT LIKE '%/library_600x900%'
-               AND (activity_games.cover_url IS NULL OR excluded.cover_url NOT LIKE '%/header.jpg%')
+               AND (
+                 activity_games.cover_url IS NULL
+                 OR activity_games.cover_url = ''
+                 OR activity_games.cover_url LIKE '%/library_600x900%'
+                 OR excluded.cover_url NOT LIKE '%/header.jpg%'
+               )
              THEN excluded.cover_url
              ELSE activity_games.cover_url
            END,
@@ -732,7 +741,27 @@ pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
 
             let Some(target) = backfill_target_appid(app_id.as_deref(), cover_url.as_deref(), &name)
             else {
-                // Unknown game (not Steam) or broken builtin without AppID: clear broken placeholder if any.
+                // Non-Steam / unknown AppID game (e.g. Epic Games, standalone titles):
+                // try name-based game_art lookup before giving up or clearing broken builtin URLs.
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(resolved) = super::activity::resolve_game_art_by_name(&name).await {
+                        if !resolved.is_empty() && cover_url.as_deref() != Some(resolved.as_str()) {
+                            let resolved_appid =
+                                backfill_target_appid(None, Some(&resolved), &name)
+                                    .map(|id| id.to_string());
+                            let db = state.db.read().await;
+                            let _ = db.execute(
+                                "UPDATE activity_games SET cover_url = ?1, app_id = COALESCE(?2, app_id) WHERE game_key = ?3",
+                                rusqlite::params![resolved, resolved_appid, game_key],
+                            );
+                            updated += 1;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
                 if cover_url
                     .as_deref()
                     .map(cover_is_broken_builtin)
@@ -976,12 +1005,29 @@ pub async fn get_activity_summary(
 /// are updated in tandem with a single network lookup.
 pub(crate) async fn resolve_summary_covers_with<F, Fut>(
     summary: &mut ActivitySummary,
-    mut resolver: F,
+    resolver: F,
 ) where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
+    resolve_summary_covers_with_fallback(summary, resolver, |_name| async { None }).await;
+}
+
+/// Resolve missing/stale covers across BOTH `recent_games` and `top_games` using
+/// memoized AppID and name-fallback lookups so both Steam and non-Steam (e.g. Epic)
+/// titles are healed in tandem with a single network lookup per distinct game.
+pub(crate) async fn resolve_summary_covers_with_fallback<F, Fut, NF, NFut>(
+    summary: &mut ActivitySummary,
+    mut resolver: F,
+    mut name_resolver: NF,
+) where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Option<String>>,
+    NF: FnMut(String) -> NFut,
+    NFut: Future<Output = Option<String>>,
+{
     let mut resolved: HashMap<u32, Option<String>> = HashMap::new();
+    let mut resolved_by_name: HashMap<String, Option<String>> = HashMap::new();
     let mut lookups = 0usize;
 
     for game in summary
@@ -1001,8 +1047,32 @@ pub(crate) async fn resolve_summary_covers_with<F, Fut>(
             game.cover_url.as_deref(),
             &game.name,
         );
-        let Some(app_id) = app_id else {
-            if game
+        if let Some(app_id) = app_id {
+            if let Some(cached) = resolved.get(&app_id) {
+                if let Some(url) = cached {
+                    game.cover_url = Some(url.clone());
+                }
+                continue;
+            }
+
+            if lookups >= 6 {
+                continue;
+            }
+            lookups += 1;
+            let url = resolver(app_id).await;
+            resolved.insert(app_id, url.clone());
+            if let Some(url) = url {
+                game.cover_url = Some(url);
+            }
+            continue;
+        }
+
+        // No Steam AppID (e.g. Epic Games or non-Steam title): try name-based art lookup.
+        let key = game_key(&game.name, None);
+        if let Some(cached) = resolved_by_name.get(&key) {
+            if let Some(url) = cached {
+                game.cover_url = Some(url.clone());
+            } else if game
                 .cover_url
                 .as_deref()
                 .map(cover_is_broken_builtin)
@@ -1011,23 +1081,25 @@ pub(crate) async fn resolve_summary_covers_with<F, Fut>(
                 game.cover_url = None;
             }
             continue;
-        };
+        }
 
-        if let Some(cached) = resolved.get(&app_id) {
-            if let Some(url) = cached {
-                game.cover_url = Some(url.clone());
+        if lookups < 6 && !game.name.trim().is_empty() {
+            lookups += 1;
+            let url = name_resolver(game.name.clone()).await;
+            resolved_by_name.insert(key, url.clone());
+            if let Some(url) = url {
+                game.cover_url = Some(url);
+                continue;
             }
-            continue;
         }
 
-        if lookups >= 6 {
-            continue;
-        }
-        lookups += 1;
-        let url = resolver(app_id).await;
-        resolved.insert(app_id, url.clone());
-        if let Some(url) = url {
-            game.cover_url = Some(url);
+        if game
+            .cover_url
+            .as_deref()
+            .map(cover_is_broken_builtin)
+            .unwrap_or(false)
+        {
+            game.cover_url = None;
         }
     }
 }
@@ -1035,8 +1107,12 @@ pub(crate) async fn resolve_summary_covers_with<F, Fut>(
 async fn resolve_summary_covers(summary: &mut ActivitySummary) {
     #[cfg(target_os = "windows")]
     {
-        resolve_summary_covers_with(summary, |app_id| super::activity::resolve_steam_cover(app_id))
-            .await;
+        resolve_summary_covers_with_fallback(
+            summary,
+            |app_id| super::activity::resolve_steam_cover(app_id),
+            |name| async move { super::activity::resolve_game_art_by_name(&name).await },
+        )
+        .await;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1702,6 +1778,86 @@ mod tests {
         assert_eq!(summary.top_tracks[0].play_count, 15);
         assert_eq!(summary.top_tracks[1].title, "Second Favorite");
         assert_eq!(summary.top_tracks[1].play_count, 9);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn m5_record_game_heals_empty_and_library600_with_header_and_summary_uses_name_fallback() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+
+        // Empty cover -> healed by header.jpg
+        let header = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg";
+        assert!(record_game_to_db(&db, "Back 4 Blood", 120, Some(String::new()), None, 60).unwrap());
+        assert!(record_game_to_db(&db, "Back 4 Blood", 60, Some(header.into()), None, 60).unwrap());
+        let cover_after_empty: Option<String> = db
+            .query_row(
+                "SELECT cover_url FROM activity_games WHERE game_key = ?1",
+                rusqlite::params![game_key("Back 4 Blood", None)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cover_after_empty.as_deref(), Some(header));
+
+        // Stale library_600x900 cover -> healed by header.jpg
+        let stale = "https://cdn.cloudflare.steamstatic.com/steam/apps/1172470/library_600x900.jpg";
+        let apex_header = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1172470/header.jpg";
+        db.execute(
+            "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, cover_url, app_id)
+             VALUES (?1, 'Apex Legends', 300, unixepoch(), ?2, '1172470')",
+            rusqlite::params![game_key("Apex Legends", None), stale],
+        )
+        .unwrap();
+        assert!(record_game_to_db(&db, "Apex Legends", 60, Some(apex_header.into()), None, 60).unwrap());
+        let cover_after_stale: Option<String> = db
+            .query_row(
+                "SELECT cover_url FROM activity_games WHERE game_key = ?1",
+                rusqlite::params![game_key("Apex Legends", None)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cover_after_stale.as_deref(), Some(apex_header));
+
+        // Non-Steam / Epic title with no Steam AppID resolves via name_resolver fallback in summary
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let name_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = name_hits.clone();
+        let mut summary = ActivitySummary {
+            recent_games: vec![GameStat {
+                name: "Back 4 Blood".into(),
+                total_minutes: 10,
+                last_played_at: 1000,
+                cover_url: None,
+                app_id: None,
+            }],
+            top_games: vec![GameStat {
+                name: "Back 4 Blood".into(),
+                total_minutes: 10,
+                last_played_at: 1000,
+                cover_url: None,
+                app_id: None,
+            }],
+            recent_tracks: vec![],
+            top_tracks: vec![],
+        };
+        rt.block_on(resolve_summary_covers_with_fallback(
+            &mut summary,
+            |_app_id| async { None },
+            move |_name| {
+                let c = hits_clone.clone();
+                async move {
+                    c.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some(header.to_string())
+                }
+            },
+        ));
+        assert_eq!(name_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(summary.recent_games[0].cover_url.as_deref(), Some(header));
+        assert_eq!(summary.top_games[0].cover_url.as_deref(), Some(header));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

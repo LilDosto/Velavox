@@ -182,6 +182,62 @@ fn is_dm_header_meta(meta: &str) -> bool {
     serde_json::from_str::<MessageHeader>(meta).is_ok()
 }
 
+/// Context AAD bytes for a DM message (`channel_id || sender_id`), bound into
+/// v3 AES-GCM authentication alongside the Double Ratchet header fields.
+fn dm_context_aad(channel_id: &Uuid, sender_id: &Uuid) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(channel_id.as_bytes());
+    out[16..].copy_from_slice(sender_id.as_bytes());
+    out
+}
+
+/// Short human-readable key fingerprint (`XXXX-XXXX-XXXX-XXXX`) for peer key
+/// change security notices. Never contains private key material.
+fn short_device_key_fingerprint(public_key_hex: &str) -> String {
+    use ring::digest;
+    let hash = digest::digest(&digest::SHA256, public_key_hex.as_bytes());
+    let hex_str = hex::encode_upper(&hash.as_ref()[..8]);
+    format!(
+        "{}-{}-{}-{}",
+        &hex_str[0..4],
+        &hex_str[4..8],
+        &hex_str[8..12],
+        &hex_str[12..16]
+    )
+}
+
+/// Emit a visible UI security alert whenever a DM peer's device public key
+/// changes so key rotations / potential MITM substitutions are never silent.
+fn emit_dm_peer_key_changed(
+    state: &AppState,
+    channel_id: &Uuid,
+    peer_id: &Uuid,
+    old_public_hex: &str,
+    new_public_hex: &str,
+) {
+    if old_public_hex.is_empty()
+        || new_public_hex.is_empty()
+        || old_public_hex.eq_ignore_ascii_case(new_public_hex)
+    {
+        return;
+    }
+    let old_fp = short_device_key_fingerprint(old_public_hex);
+    let new_fp = short_device_key_fingerprint(new_public_hex);
+    warn!(
+        "DM_PEER_KEY_CHANGED channel={} peer={} old_fp={} new_fp={}",
+        channel_id, peer_id, old_fp, new_fp
+    );
+    let _ = state.app.emit(
+        "veilanon:dm-peer-key-changed",
+        serde_json::json!({
+            "channelId": channel_id.to_string(),
+            "peerId": peer_id.to_string(),
+            "oldKeyFingerprint": old_fp,
+            "newKeyFingerprint": new_fp,
+        }),
+    );
+}
+
 /// Fetch the peer's registered device DH public key from Supabase and cache it
 /// in the local profile. `None` when offline / not registered (best-effort).
 async fn refresh_peer_device_key(
@@ -281,6 +337,14 @@ async fn load_or_create_ratchet(
     state: &AppState,
     channel_id: &uuid::Uuid,
 ) -> VeilResult<(RatchetState, uuid::Uuid, Option<i64>)> {
+    load_or_create_ratchet_with_version(state, channel_id, false).await
+}
+
+async fn load_or_create_ratchet_with_version(
+    state: &AppState,
+    channel_id: &uuid::Uuid,
+    use_legacy_v2: bool,
+) -> VeilResult<(RatchetState, uuid::Uuid, Option<i64>)> {
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
     let identity = state
         .identity
@@ -306,7 +370,8 @@ async fn load_or_create_ratchet(
         db.load_dm_session(channel_id, Some(&db_key))?
     };
     if let Some((peer, json, version, updated_at)) = loaded {
-        let version_ok = version == crate::db::Database::DM_SESSION_VERSION;
+        // Accept both v2 (existing legacy sessions) and v3 (current) seamlessly.
+        let version_ok = version == 2 || version == crate::db::Database::DM_SESSION_VERSION;
         match serde_json::from_str::<RatchetState>(&json) {
             Ok(ratchet) if version_ok && ratchet.own_device_public.eq_ignore_ascii_case(&own_dh_public) => {
                 let mut peer_pub = {
@@ -323,13 +388,22 @@ async fn load_or_create_ratchet(
                     Some(peer_pub) if matches(&ratchet, &peer_pub) => {
                         return Ok((ratchet, peer, Some(updated_at)))
                     }
-                    Some(_) => {
+                    Some(changed_pub) => {
                         // The cached peer key may be the stale one: refresh once.
+                        let mut final_new_pub = changed_pub;
                         if let Ok(Some(fresh)) = refresh_peer_device_key(state, &peer).await {
                             if matches(&ratchet, &fresh) {
                                 return Ok((ratchet, peer, Some(updated_at)));
                             }
+                            final_new_pub = fresh;
                         }
+                        emit_dm_peer_key_changed(
+                            state,
+                            channel_id,
+                            &peer,
+                            &ratchet.peer_device_public,
+                            &final_new_pub,
+                        );
                         reset_dm_session(state, channel_id, "peer_key_changed", false).await;
                     }
                 }
@@ -433,7 +507,11 @@ async fn load_or_create_ratchet(
     // key, never the stored identity row. A peer verifies `header.dh_public`
     // against the device key it fetched for us; a mismatch triggers a bogus DH
     // ratchet and an "invalid tag" on every single message.
-    let ratchet = RatchetState::new(device.dh_private_bytes(), &own_dh_public, &peer_dh, root)?;
+    let ratchet = if use_legacy_v2 {
+        RatchetState::new_v2(device.dh_private_bytes(), &own_dh_public, &peer_dh, root)?
+    } else {
+        RatchetState::new(device.dh_private_bytes(), &own_dh_public, &peer_dh, root)?
+    };
     // Persist immediately: a concurrent read must load this session instead of
     // creating a second one. The "key ready" UI event is emitted by
     // `decrypt_batch` only when a rebuild actually decrypts something — emitting
@@ -508,8 +586,14 @@ async fn ratchet_encrypt(
     let lock = dm_session_lock(channel_id);
     let _guard = lock.lock().await;
 
+    let sender_id = state
+        .get_or_restore_identity()
+        .await
+        .map(|id| id.id)
+        .ok_or(VeilError::Unauthenticated)?;
     let (mut ratchet, peer, loaded_at) = load_or_create_ratchet(state, channel_id).await?;
-    let (header, ciphertext, nonce, msg_key) = ratchet.encrypt(plaintext)?;
+    let extra_aad = dm_context_aad(channel_id, &sender_id);
+    let (header, ciphertext, nonce, msg_key) = ratchet.encrypt_with_aad(plaintext, &extra_aad)?;
     let header_json =
         serde_json::to_string(&header).map_err(|_| VeilError::SerializationError)?;
     let db_key = state.get_db_key().await;
@@ -525,6 +609,21 @@ async fn ratchet_encrypt(
     Ok((B64.encode(&ciphertext), B64.encode(&nonce), header_json))
 }
 
+fn decrypt_dm_cached_payload(key: &[u8; 32], msg: &Message, ct: &[u8], nonce: &[u8]) -> VeilResult<Vec<u8>> {
+    if let Some(header) = msg
+        .crypto_meta
+        .as_deref()
+        .and_then(|meta| serde_json::from_str::<MessageHeader>(meta).ok())
+    {
+        if header.proto_version.unwrap_or(2) >= 3 {
+            let extra_aad = dm_context_aad(&msg.channel_id, &msg.sender_id);
+            let aad = crate::crypto::ratchet::build_header_aad(&header, &extra_aad);
+            return crate::crypto::decrypt_aes_gcm_with_aad(key, ct, nonce, &aad);
+        }
+    }
+    decrypt_aes_gcm(key, ct, nonce)
+}
+
 /// Decrypt a message from the locally cached per-message key only.
 /// Used for our OWN messages: the send chain key was cached at send time, and
 /// running them through `RatchetState::decrypt` would advance the RECEIVING
@@ -538,26 +637,31 @@ fn decrypt_with_cached_key(
     let key = db.get_message_key(&msg.id, Some(db_key)).ok().flatten()?;
     let ct = B64.decode(&msg.ciphertext).ok()?;
     let nonce = B64.decode(&msg.iv).ok()?;
-    let plaintext = decrypt_aes_gcm(&key, &ct, &nonce).ok()?;
+    let plaintext = decrypt_dm_cached_payload(&key, msg, &ct, &nonce).ok()?;
     String::from_utf8(plaintext).ok()
 }
 
 /// Decrypt one message through a loaded ratchet session (may advance chains).
-/// The derived message key is cached so later reads don't advance the chain.
+/// Returns `(plaintext, ratchet_mutated)` where `ratchet_mutated` is `true`
+/// whenever `ratchet.decrypt_with_aad` ran (consuming a `skipped_key`,
+/// opening a DM edit with an advanced header, or advancing the live receive
+/// chain) and `false` when the cached per-message key opened it without
+/// touching `RatchetState`.
 /// `Err(reason)` carries the real failure for `DM_DECRYPT_FAILED` logging.
 fn ratchet_decrypt(
     db: &crate::db::Database,
     db_key: &[u8; 32],
     ratchet: &mut RatchetState,
     msg: &Message,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let b64 = |s: &str| B64.decode(s).map_err(|e| format!("bad_base64:{e}"));
     if let Ok(Some(key)) = db.get_message_key(&msg.id, Some(db_key)) {
         let ct = b64(&msg.ciphertext)?;
         let nonce = b64(&msg.iv)?;
-        match decrypt_aes_gcm(&key, &ct, &nonce) {
+        match decrypt_dm_cached_payload(&key, msg, &ct, &nonce) {
             Ok(plaintext) => {
-                return String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())
+                let text = String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())?;
+                return Ok((text, false));
             }
             // A cached key that no longer opens its message must not shadow the
             // ratchet forever: drop it and fall through to a live attempt.
@@ -573,11 +677,13 @@ fn ratchet_decrypt(
         serde_json::from_str(meta).map_err(|e| format!("bad_header:{e}"))?;
     let ct = b64(&msg.ciphertext)?;
     let nonce = b64(&msg.iv)?;
+    let extra_aad = dm_context_aad(&msg.channel_id, &msg.sender_id);
     let (plaintext, msg_key) = ratchet
-        .decrypt(&header, &ct, &nonce)
+        .decrypt_with_aad(&header, &ct, &nonce, &extra_aad)
         .map_err(|e| e.to_string())?;
     let _ = db.save_message_key(&msg.id, &msg_key, Some(db_key));
-    String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())
+    let text = String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())?;
+    Ok((text, true))
 }
 
 /// True when a message's ratchet counter sits behind the live session's receive
@@ -696,14 +802,57 @@ fn try_initial_chain_recovery_decrypt(
     }
     let shared = device.dh_agree(&state.peer_device_public).ok()?;
     let root = derive_dm_root_key(&shared, own_id, peer_id).ok()?;
-    let mut probe = RatchetState::new(
-        device.dh_private_bytes(),
-        &device.dh_public_hex(),
-        &state.peer_device_public,
-        root,
-    )
-    .ok()?;
-    ratchet_decrypt(db, db_key, &mut probe, msg).ok()
+    let mut probe = if header.proto_version.unwrap_or(2) >= 3 {
+        RatchetState::new(
+            device.dh_private_bytes(),
+            &device.dh_public_hex(),
+            &state.peer_device_public,
+            root,
+        )
+        .ok()?
+    } else {
+        RatchetState::new_v2(
+            device.dh_private_bytes(),
+            &device.dh_public_hex(),
+            &state.peer_device_public,
+            root,
+        )
+        .ok()?
+    };
+    ratchet_decrypt(db, db_key, &mut probe, msg)
+        .ok()
+        .map(|(plaintext, _)| plaintext)
+}
+
+/// Decide whether a failing DM rebuild may fall back to a v2 `RatchetState`
+/// for interoperability with a peer still running v2 (or holding a persisted v2
+/// session).
+///
+/// Security invariant: once a v3 session has verified at least one v3 message
+/// (`recv_count > 0`), downgrade to v2 is ALWAYS refused. Controlled v2
+/// compatibility is allowed ONLY while `recv_count == 0` AND every failing
+/// message in the batch carries a legacy v2 header (`proto_version < 3`).
+fn should_fallback_rebuild_to_v2(failed_messages: &[&Message], current_state: &RatchetState) -> bool {
+    if current_state.version >= 3 && current_state.recv_count > 0 {
+        return false;
+    }
+    if failed_messages.is_empty() {
+        return false;
+    }
+    let mut saw_v2 = false;
+    for msg in failed_messages {
+        let Some(meta) = msg.crypto_meta.as_deref() else {
+            return false;
+        };
+        let Ok(header) = serde_json::from_str::<MessageHeader>(meta) else {
+            return false;
+        };
+        if header.proto_version.unwrap_or(2) >= 3 {
+            return false;
+        }
+        saw_v2 = true;
+    }
+    saw_v2
 }
 
 fn populate_attachment_names(
@@ -773,12 +922,44 @@ pub struct SenderInfo {
     pub unique_artists_count: i64,
 }
 
-/// Resolve a sender's display name, avatar and (in space channels) their
-/// highest-coloured role for the channel's space. Best-effort: any missing
-/// piece falls back to None and the UI renders the sender id.
-fn resolve_sender_info(
+/// Preloaded per-channel member + role-color maps so resolving senders for a
+/// 50-message batch runs O(1) lookups instead of re-querying `list_space_members`
+/// and `list_roles` for every distinct sender.
+struct SenderResolutionContext {
+    members: HashMap<Uuid, crate::db::channels::MemberRow>,
+    role_colors: HashMap<Uuid, String>,
+}
+
+impl SenderResolutionContext {
+    fn for_channel(db: &crate::db::Database, channel_id: &Uuid) -> Self {
+        let mut members = HashMap::new();
+        let mut role_colors = HashMap::new();
+        if let Ok(Some(channel)) = db.get_channel(channel_id, None) {
+            if let Some(space_id) = channel.space_id {
+                if let Ok(space_members) = db.list_space_members(&space_id) {
+                    members.reserve(space_members.len());
+                    for m in space_members {
+                        members.insert(m.user_id, m);
+                    }
+                }
+                if let Ok(roles) = db.list_roles(&space_id) {
+                    for r in roles {
+                        if let Some(color) = r.color {
+                            if !color.is_empty() {
+                                role_colors.insert(r.id, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self { members, role_colors }
+    }
+}
+
+fn resolve_sender_info_with_ctx(
     db: &crate::db::Database,
-    channel_id: &Uuid,
+    ctx: &SenderResolutionContext,
     sender_id: &Uuid,
     identity: Option<&crate::models::user::Identity>,
 ) -> SenderInfo {
@@ -815,35 +996,36 @@ fn resolve_sender_info(
             info.avatar_hash = avatar_hash;
         }
     }
-    if let Ok(Some(channel)) = db.get_channel(channel_id, None) {
-        if let Some(space_id) = channel.space_id {
-            if let Ok(members) = db.list_space_members(&space_id) {
-                if let Some(member) = members.iter().find(|m| m.user_id == *sender_id) {
-                    if info.name.is_none() && !member.display_name.is_empty() {
-                        info.name = Some(member.display_name.clone());
-                    } else if info.name.is_none() && !member.username.is_empty() {
-                        info.name = Some(member.username.clone());
-                    }
-                    if info.avatar_hash.is_none() && member.avatar_hash.is_some() {
-                        info.avatar_hash = member.avatar_hash.clone();
-                    }
-                    if let Ok(roles) = db.list_roles(&space_id) {
-                        for role_id in &member.role_ids {
-                            if let Some(role) = roles.iter().find(|r| r.id == *role_id) {
-                                if let Some(color) = &role.color {
-                                    if !color.is_empty() {
-                                        info.role_color = Some(color.clone());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    if let Some(member) = ctx.members.get(sender_id) {
+        if info.name.is_none() && !member.display_name.is_empty() {
+            info.name = Some(member.display_name.clone());
+        } else if info.name.is_none() && !member.username.is_empty() {
+            info.name = Some(member.username.clone());
+        }
+        if info.avatar_hash.is_none() && member.avatar_hash.is_some() {
+            info.avatar_hash = member.avatar_hash.clone();
+        }
+        for role_id in &member.role_ids {
+            if let Some(color) = ctx.role_colors.get(role_id) {
+                info.role_color = Some(color.clone());
+                break;
             }
         }
     }
     info
+}
+
+/// Resolve a sender's display name, avatar and (in space channels) their
+/// highest-coloured role for the channel's space. Best-effort: any missing
+/// piece falls back to None and the UI renders the sender id.
+fn resolve_sender_info(
+    db: &crate::db::Database,
+    channel_id: &Uuid,
+    sender_id: &Uuid,
+    identity: Option<&crate::models::user::Identity>,
+) -> SenderInfo {
+    let ctx = SenderResolutionContext::for_channel(db, channel_id);
+    resolve_sender_info_with_ctx(db, &ctx, sender_id, identity)
 }
 
 /// Decrypt a message batch, advancing/persisting the DM ratchet when the
@@ -1041,10 +1223,11 @@ async fn decrypt_batch_tracked(
                     } else {
                         match ratchet.as_mut() {
                             Some((r, _, _)) => match ratchet_decrypt(&db_guard, &db_key, r, msg) {
-                                Ok(plaintext) => {
-                                    // The live chain was actually consumed when
-                                    // no cached/skipped key short-circuited it.
-                                    if !key_available {
+                                Ok((plaintext, mutated)) => {
+                                    // Persist whenever the ratchet state actually changed:
+                                    // live chain advancement, DM edit re-decryption, OR
+                                    // skipped_keys consumption.
+                                    if mutated {
                                         ratchet_advanced = true;
                                     }
                                     Some(plaintext)
@@ -1121,19 +1304,29 @@ async fn decrypt_batch_tracked(
         // If no same-chain failure occurred yet, check whether a foreign count=0/prev=0
         // row matches the peer's newly rotated Supabase `devices` DH key.
         if !foreign_restart_candidates.is_empty() {
-            if let Some(peer) = ratchet.as_ref().map(|(_, peer, _)| *peer) {
+            if let Some((old_peer_pk, peer)) = ratchet
+                .as_ref()
+                .map(|(r, peer, _)| (r.peer_device_public.clone(), *peer))
+            {
                 if let Ok(Some(fresh_pk)) = refresh_peer_device_key(state, &peer).await {
+                    let mut matched_new_key = false;
                     for (idx, cand_pk) in &foreign_restart_candidates {
                         if cand_pk.eq_ignore_ascii_case(&fresh_pk) && !live_failed.contains(idx) {
                             live_failed.push(*idx);
+                            matched_new_key = true;
                         }
+                    }
+                    if matched_new_key {
+                        emit_dm_peer_key_changed(state, channel_id, &peer, &old_peer_pk, &fresh_pk);
                     }
                 }
             }
         }
         // Only a live in-chain failure (or confirmed peer key rotation) justifies a rebuild.
         if !live_failed.is_empty() {
-            if let Some(peer) = ratchet.as_ref().map(|(_, peer, _)| *peer) {
+            if let Some((current_ratchet, peer)) = ratchet.as_ref().map(|(r, peer, _)| (r, *peer)) {
+                let failed_msgs: Vec<&Message> = live_failed.iter().map(|idx| &messages[*idx]).collect();
+                let fallback_to_v2 = should_fallback_rebuild_to_v2(&failed_msgs, current_ratchet);
                 let reasons: Vec<&str> = dm_failures
                     .iter()
                     .filter_map(|(_, kind)| match kind {
@@ -1142,24 +1335,27 @@ async fn decrypt_batch_tracked(
                     })
                     .collect();
                 warn!(
-                    "DM_SESSION_REBUILD channel={} peer={} live_failures={} behind_failures={} reasons={:?}",
+                    "DM_SESSION_REBUILD channel={} peer={} live_failures={} behind_failures={} fallback_v2={} reasons={:?}",
                     channel_id,
                     peer,
                     live_failed.len(),
                     dm_failures.len() - live_failed.len(),
+                    fallback_to_v2,
                     reasons
                 );
                 let _ = refresh_peer_device_key(state, &peer).await;
                 reset_dm_session(state, channel_id, "decrypt_auth_failed", false).await;
                 session_reset = true;
-                if let Ok((mut fresh, _, fresh_at)) = load_or_create_ratchet(state, channel_id).await {
+                if let Ok((mut fresh, _, fresh_at)) =
+                    load_or_create_ratchet_with_version(state, channel_id, fallback_to_v2).await
+                {
                     session_rebuilt = true;
                     {
                         let db_guard = state.db.read().await;
                         for idx in &live_failed {
                             let msg = &messages[*idx];
                             match ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
-                                Ok(content) => {
+                                Ok((content, _)) => {
                                     decrypted[*idx] = Some(content);
                                     recovered_after_rebuild += 1;
                                 }
@@ -1230,6 +1426,7 @@ async fn decrypt_batch_tracked(
         Option<String>,
     )> = Vec::new();
     let db_guard = state.db.read().await;
+    let sender_ctx = SenderResolutionContext::for_channel(&db_guard, channel_id);
     let mut sender_cache: std::collections::HashMap<Uuid, SenderInfo> = std::collections::HashMap::new();
     for (i, msg) in messages.iter().enumerate() {
         let content_str = decrypted[i].take().map(|raw| {
@@ -1300,7 +1497,7 @@ async fn decrypt_batch_tracked(
         let sender = sender_cache
             .entry(msg.sender_id)
             .or_insert_with(|| {
-                resolve_sender_info(&db_guard, channel_id, &msg.sender_id, identity.as_ref())
+                resolve_sender_info_with_ctx(&db_guard, &sender_ctx, &msg.sender_id, identity.as_ref())
             })
             .clone();
         let sender_is_bot = sender.is_bot;
@@ -2378,9 +2575,9 @@ pub async fn send_message(
             let reply_uuid = input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
             let disappears_ts = disappears_at.map(|dt| dt.timestamp());
             let db_key = state.get_db_key().await;
-            {
+            let pending_res = {
                 let db = state.db.read().await;
-                if let Err(e) = (*db).insert_pending_dm_encrypted(
+                (*db).insert_pending_dm_encrypted(
                     &message_id,
                     &channel_id,
                     &peer_id,
@@ -2390,12 +2587,15 @@ pub async fn send_message(
                     &sanitized_attachments,
                     disappears_ts,
                     db_key.as_ref(),
-                ) {
-                    warn!(
-                        "Could not store pending DM plaintext for {}: {}",
-                        message_id, e
-                    );
-                }
+                )
+            };
+            if let Err(e) = pending_res {
+                error!(
+                    "Could not store pending DM plaintext for {}: {}",
+                    message_id, e
+                );
+                mark_local_send_failed(&state, &channel_id, &message_id, &e).await;
+                return Err(e);
             }
             (String::new(), String::new(), None, Some(WaitingReason::DmPeerKey(peer_id)))
         }
@@ -2808,6 +3008,11 @@ pub async fn edit_message(
     let msg_uuid = Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
 
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
 
     let msg = {
@@ -2815,6 +3020,9 @@ pub async fn edit_message(
         db.get_message(&msg_uuid)?
     };
     let msg = msg.ok_or(VeilError::InvalidInput("Message not found".into()))?;
+    if msg.sender_id != identity.id {
+        return Err(VeilError::PermissionDenied);
+    }
 
     // Boş içerik yalnızca mesajda ek (dosya/görsel/video/ses) varsa kabul edilir —
     // böylece yalnızca ek içeren mesajların başlık/altyazı kısmı düzenlenebilir.
@@ -2827,13 +3035,18 @@ pub async fn edit_message(
 
     // DM channels re-encrypt through the ratchet (chain advances); E2EE group
     // channels re-encrypt through MLS; others use channel message key.
-    let (is_dm, is_e2ee, payload_bytes, prev_msg_key, prev_dm_session) = {
+    let (is_dm, is_e2ee, payload_bytes, prev_msg_key, prev_dm_session, prev_mls_plain) = {
         let db = state.db.read().await;
         let is_dm = channel_is_dm(&db, &msg.channel_id)?;
         let is_e2ee = !is_dm && channel_is_e2ee(&db, &msg.channel_id)?;
         let prev_msg_key = db.get_message_key(&msg_uuid, Some(&db_key)).ok().flatten();
         let prev_dm_session = if is_dm {
             db.load_dm_session(&msg.channel_id, Some(&db_key)).ok().flatten()
+        } else {
+            None
+        };
+        let prev_mls_plain = if is_e2ee {
+            super::mls::load_cached_mls_message(&db, &db_key, &msg_uuid, &msg.ciphertext)
         } else {
             None
         };
@@ -2844,19 +3057,26 @@ pub async fn edit_message(
         // caches the new send-chain key under this id, and deleting afterwards would
         // throw that fresh key away.
         let _ = db.delete_message_key(&msg_uuid);
-        (is_dm, is_e2ee, payload_bytes, prev_msg_key, prev_dm_session)
+        (is_dm, is_e2ee, payload_bytes, prev_msg_key, prev_dm_session, prev_mls_plain)
     };
-    let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
+    let (ciphertext_b64, iv_b64, crypto_meta, post_encrypt_dm_ts) = if is_dm {
         let (ct, nonce, meta) = ratchet_encrypt(&state, &msg.channel_id, &msg_uuid, &payload_bytes).await?;
-        (ct, nonce, Some(meta))
+        let post_ts = {
+            let db = state.db.read().await;
+            db.load_dm_session(&msg.channel_id, Some(&db_key))
+                .ok()
+                .flatten()
+                .map(|(_, _, _, ts)| ts)
+        };
+        (ct, nonce, Some(meta), post_ts)
     } else if is_e2ee {
         let payload_str = String::from_utf8_lossy(&payload_bytes);
         let ct = super::mls::encrypt_channel_message(&state, &msg.channel_id, &msg_uuid, &payload_str).await?;
-        (B64.encode(&ct), MLS_IV_PLACEHOLDER.to_string(), Some("mls".to_string()))
+        (B64.encode(&ct), MLS_IV_PLACEHOLDER.to_string(), Some("mls".to_string()), None)
     } else {
         let msg_key = derive_channel_message_key(&msg.channel_id, &msg_uuid)?;
         let (ct, nonce) = encrypt_aes_gcm(&msg_key, &payload_bytes)?;
-        (B64.encode(&ct), B64.encode(&nonce), None)
+        (B64.encode(&ct), B64.encode(&nonce), None, None)
     };
     let now = Utc::now();
 
@@ -2877,7 +3097,14 @@ pub async fn edit_message(
         )
         .await
         {
-            // Roll back local crypto/ratchet state so local DB matches server on failure.
+            // Roll back local crypto/ratchet/MLS cache state so local DB matches server on failure.
+            // Guard DM session rollback with per-channel lock + CAS timestamp so a concurrent
+            // send/receive that ran while the HTTP edit was in flight is never clobbered.
+            let _dm_guard = if is_dm {
+                Some(dm_session_lock(&msg.channel_id).lock_owned().await)
+            } else {
+                None
+            };
             let db = state.db.read().await;
             if let Some(ref key) = prev_msg_key {
                 let _ = db.save_message_key(&msg_uuid, key, Some(&db_key));
@@ -2886,7 +3113,28 @@ pub async fn edit_message(
             }
             if is_dm {
                 if let Some((peer_id, prev_json, _, _)) = prev_dm_session {
-                    let _ = db.save_dm_session(&msg.channel_id, &peer_id, &prev_json, Some(&db_key));
+                    let _ = db.save_dm_session_checked(
+                        &msg.channel_id,
+                        &peer_id,
+                        &prev_json,
+                        Some(&db_key),
+                        post_encrypt_dm_ts,
+                    );
+                }
+            } else if is_e2ee {
+                if let Some(ref prev_plain) = prev_mls_plain {
+                    super::mls::cache_decrypted_mls_message(
+                        &db,
+                        &db_key,
+                        &msg_uuid,
+                        &msg.ciphertext,
+                        prev_plain,
+                    );
+                } else {
+                    let _ = db.execute(
+                        "DELETE FROM mls_decrypted_cache WHERE message_id = ?1",
+                        rusqlite::params![msg_uuid.to_string()],
+                    );
                 }
             }
             return Err(err);
@@ -3298,14 +3546,50 @@ fn mutate_reactions(reactions: &mut Vec<Reaction>, emoji: &str, actor_id: Uuid, 
     }
 }
 
+/// Verify whether `actor_id` is authorized to pin or unpin `msg_uuid`:
+/// - Space channels require `pin_messages` or `manage_messages` (or owner/admin via `can_moderate`).
+/// - DM channels require `actor_id` to be a member of that DM channel.
+pub(crate) fn authorize_pin_message(
+    db: &crate::db::Database,
+    msg_uuid: &Uuid,
+    actor_id: &Uuid,
+) -> VeilResult<()> {
+    let msg = db
+        .get_message(msg_uuid)?
+        .ok_or_else(|| VeilError::InvalidInput("Mesaj bulunamadı.".into()))?;
+    let channel = db.get_channel(&msg.channel_id, None).ok().flatten();
+    if let Some(space_id) = channel.and_then(|c| c.space_id) {
+        let allowed = super::spaces::can_moderate(db, &space_id, actor_id, "pin_messages")?
+            || super::spaces::can_moderate(db, &space_id, actor_id, "manage_messages")?;
+        if !allowed {
+            return Err(VeilError::PermissionDenied);
+        }
+    } else {
+        let members = db.list_channel_members(&msg.channel_id)?;
+        if !members.contains(actor_id) {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
 /// Pin a message
 #[tauri::command]
 pub async fn pin_message(
     message_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
-    Uuid::parse_str(&message_id)
+    let msg_uuid = Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
+    {
+        let db = state.db.read().await;
+        authorize_pin_message(&db, &msg_uuid, &identity.id)?;
+    }
 
     if config::configured("VEILANON_SUPABASE_URL") {
         update_authenticated(
@@ -3332,8 +3616,17 @@ pub async fn unpin_message(
     message_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
-    Uuid::parse_str(&message_id)
+    let msg_uuid = Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
+    {
+        let db = state.db.read().await;
+        authorize_pin_message(&db, &msg_uuid, &identity.id)?;
+    }
 
     if config::configured("VEILANON_SUPABASE_URL") {
         update_authenticated(
@@ -4746,10 +5039,16 @@ pub(crate) async fn sync_messages_inner(
     if !tombstone_ui.is_empty() {
         let identity = state.get_or_restore_identity().await;
         let db = state.db.read().await;
+        let sender_ctx = SenderResolutionContext::for_channel(&db, &channel_uuid);
+        let mut sender_cache: HashMap<Uuid, SenderInfo> = HashMap::new();
         for (id, deleted_ts) in tombstone_ui {
             if let Ok(Some(msg)) = db.get_message(&id) {
-                let sender =
-                    resolve_sender_info(&db, &channel_uuid, &msg.sender_id, identity.as_ref());
+                let sender = sender_cache
+                    .entry(msg.sender_id)
+                    .or_insert_with(|| {
+                        resolve_sender_info_with_ctx(&db, &sender_ctx, &msg.sender_id, identity.as_ref())
+                    })
+                    .clone();
                 let mut response = response_from_message(&msg, String::new(), sender);
                 response.content = None;
                 response.deleted_at = Some(msg.deleted_at.map(|dt| dt.timestamp()).unwrap_or(deleted_ts));
@@ -5734,8 +6033,12 @@ mod dm_crypto_tests {
         let (h, ct, n, key) = a.encrypt(b"selam bob").unwrap();
         assert_eq!(h.dh_public, alice.dh_public_hex());
         assert_eq!(b.decrypt(&h, &ct, &n).unwrap().0, b"selam bob");
-        // Sender re-reads its own message from the cached key.
-        assert_eq!(decrypt_aes_gcm(&key, &ct, &n).unwrap(), b"selam bob");
+        // Sender re-reads its own message from the cached key using v3 bound header AAD.
+        let aad = crate::crypto::ratchet::build_header_aad(&h, b"");
+        assert_eq!(
+            crate::crypto::decrypt_aes_gcm_with_aad(&key, &ct, &n, &aad).unwrap(),
+            b"selam bob"
+        );
 
         // Bob -> Alice.
         let (h, ct, n, _) = b.encrypt(b"selam alice").unwrap();
@@ -6136,7 +6439,10 @@ mod dm_crypto_tests {
         .unwrap();
         own_ratchet.recv_count = 3;
 
-        let (header0, ct0, nonce0, _) = peer_ratchet.encrypt(b"merhaba ilk mesaj").unwrap();
+        let extra_aad = dm_context_aad(&ch_id, &peer_id);
+        let (header0, ct0, nonce0, _) = peer_ratchet
+            .encrypt_with_aad(b"merhaba ilk mesaj", &extra_aad)
+            .unwrap();
         let msg0 = Message {
             id: Uuid::new_v4(),
             channel_id: ch_id,
@@ -6166,6 +6472,7 @@ mod dm_crypto_tests {
             dh_public: "ff".repeat(32),
             prev_chain_count: 0,
             message_count: 0,
+            proto_version: Some(3),
         };
         assert!(is_foreign_restart_candidate(&rotated_header, &own_ratchet));
 
@@ -6202,5 +6509,321 @@ mod dm_crypto_tests {
         // Newly tombstoned locally or very recent deletions are forwarded.
         assert!(should_emit_tombstone_to_ui(true, cutoff - 300, cutoff));
         assert!(should_emit_tombstone_to_ui(false, cutoff + 90, cutoff));
+    }
+
+    #[test]
+    fn authorize_pin_message_enforces_space_permissions_and_dm_membership() {
+        let dir = std::env::temp_dir().join(format!("velavox_pin_authz_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::open(&dir.join("test.db")).unwrap();
+        db.run_migrations().unwrap();
+
+        let owner_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let outsider_id = Uuid::new_v4();
+        let space_id = Uuid::new_v4();
+        let space_ch_id = Uuid::new_v4();
+        let dm_ch_id = Uuid::new_v4();
+
+        db.insert_space(&space_id, "SecTest", None, &owner_id).unwrap();
+        db.add_space_member(&space_id, &member_id).unwrap();
+
+        db.execute(
+            "INSERT INTO channels (id, space_id, name, channel_type, position, created_at)
+             VALUES (?1, ?2, 'general', 'text', 0, unixepoch())",
+            rusqlite::params![space_ch_id.to_string(), space_id.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO channels (id, space_id, name, channel_type, position, created_at)
+             VALUES (?1, NULL, 'dm', 'dm', 0, unixepoch())",
+            rusqlite::params![dm_ch_id.to_string()],
+        )
+        .unwrap();
+        db.add_channel_member(&dm_ch_id, &owner_id).unwrap();
+        db.add_channel_member(&dm_ch_id, &member_id).unwrap();
+
+        let make_msg = |ch: Uuid, sender: Uuid| {
+            let id = Uuid::new_v4();
+            let msg = Message {
+                id,
+                channel_id: ch,
+                sender_id: sender,
+                sender_device_id: Uuid::new_v4(),
+                content: None,
+                ciphertext: "Y3Q=".into(),
+                iv: "aXY=".into(),
+                crypto_meta: None,
+                message_type: MessageType::Text,
+                status: MessageStatus::Sent,
+                reply_to_id: None,
+                pinned: false,
+                reactions: Vec::new(),
+                attachments: Vec::new(),
+                edited_at: None,
+                created_at: Utc::now(),
+                deleted_at: None,
+                disappears_at: None,
+                schema_version: 1,
+            };
+            db.insert_message(&msg).unwrap();
+            id
+        };
+
+        let space_msg = make_msg(space_ch_id, owner_id);
+        let dm_msg = make_msg(dm_ch_id, owner_id);
+
+        // Space channel: owner allowed, plain member without pin_messages/manage_messages denied.
+        assert!(authorize_pin_message(&db, &space_msg, &owner_id).is_ok());
+        assert!(matches!(
+            authorize_pin_message(&db, &space_msg, &member_id),
+            Err(VeilError::PermissionDenied)
+        ));
+
+        // DM channel: participants allowed, outsider denied.
+        assert!(authorize_pin_message(&db, &dm_msg, &owner_id).is_ok());
+        assert!(authorize_pin_message(&db, &dm_msg, &member_id).is_ok());
+        assert!(matches!(
+            authorize_pin_message(&db, &dm_msg, &outsider_id),
+            Err(VeilError::PermissionDenied)
+        ));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sender_resolution_context_resolves_batch_senders_and_role_colors() {
+        let dir = std::env::temp_dir().join(format!("velavox_sender_ctx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::open(&dir.join("test.db")).unwrap();
+        db.run_migrations().unwrap();
+
+        let owner_id = Uuid::new_v4();
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let space_id = Uuid::new_v4();
+        let ch_id = Uuid::new_v4();
+        let role_id = Uuid::new_v4();
+
+        db.insert_space(&space_id, "BatchChat", None, &owner_id).unwrap();
+        db.insert_role(
+            &role_id,
+            &space_id,
+            "Moderator",
+            Some("#10b981"),
+            &crate::models::space::Permissions::default(),
+            5,
+        )
+        .unwrap();
+        db.upsert_profile(&alice_id, "alice", "Alice", Some("av-a"), None, None, None, None, None)
+            .unwrap();
+        db.upsert_profile(&bob_id, "bob", "Bob", None, None, None, None, None, None)
+            .unwrap();
+        db.add_space_member(&space_id, &alice_id).unwrap();
+        db.add_space_member(&space_id, &bob_id).unwrap();
+        db.update_space_member_roles(&space_id, &alice_id, &[role_id]).unwrap();
+        db.execute(
+            "INSERT INTO channels (id, space_id, name, channel_type, position, created_at)
+             VALUES (?1, ?2, 'genel', 'text', 0, unixepoch())",
+            rusqlite::params![ch_id.to_string(), space_id.to_string()],
+        )
+        .unwrap();
+
+        let ctx = SenderResolutionContext::for_channel(&db, &ch_id);
+        // Owner is auto-inserted by `insert_space`, plus `alice` and `bob`.
+        assert_eq!(ctx.members.len(), 3);
+        assert_eq!(ctx.role_colors.get(&role_id).map(String::as_str), Some("#10b981"));
+
+        let alice_info = resolve_sender_info_with_ctx(&db, &ctx, &alice_id, None);
+        assert_eq!(alice_info.name.as_deref(), Some("Alice"));
+        assert_eq!(alice_info.avatar_hash.as_deref(), Some("av-a"));
+        assert_eq!(alice_info.role_color.as_deref(), Some("#10b981"));
+
+        let bob_info = resolve_sender_info_with_ctx(&db, &ctx, &bob_id, None);
+        assert_eq!(bob_info.name.as_deref(), Some("Bob"));
+        assert_eq!(bob_info.role_color, None);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b1_v2_peer_fallback_allowed_before_v3_verified_but_blocked_after_v3_recv() {
+        let alice = DeviceIdentity::generate().unwrap();
+        let bob = DeviceIdentity::generate().unwrap();
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let ch_id = Uuid::new_v4();
+
+        let shared_a = alice.dh_agree(&bob.dh_public_hex()).unwrap();
+        let shared_b = bob.dh_agree(&alice.dh_public_hex()).unwrap();
+        let root_a = derive_dm_root_key(&shared_a, &alice_id, &bob_id).unwrap();
+        let root_b = derive_dm_root_key(&shared_b, &bob_id, &alice_id).unwrap();
+        assert_eq!(root_a, root_b);
+
+        // Bob is on a legacy v2 session; Alice starts on a fresh v3 session (recv_count == 0).
+        let mut bob_v2 = RatchetState::new_v2(
+            bob.dh_private_bytes(),
+            &bob.dh_public_hex(),
+            &alice.dh_public_hex(),
+            root_b,
+        )
+        .unwrap();
+        let mut alice_v3 = RatchetState::new(
+            alice.dh_private_bytes(),
+            &alice.dh_public_hex(),
+            &bob.dh_public_hex(),
+            root_a,
+        )
+        .unwrap();
+
+        let (v2_header, v2_ct, v2_nonce, _) = bob_v2.encrypt(b"hello from v2 peer").unwrap();
+        assert_eq!(v2_header.proto_version, None);
+
+        let v2_msg = Message {
+            id: Uuid::new_v4(),
+            channel_id: ch_id,
+            sender_id: bob_id,
+            sender_device_id: Uuid::new_v4(),
+            content: None,
+            ciphertext: B64.encode(&v2_ct),
+            iv: B64.encode(&v2_nonce),
+            crypto_meta: Some(serde_json::to_string(&v2_header).unwrap()),
+            message_type: MessageType::Text,
+            status: MessageStatus::Sent,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: chrono::Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+        };
+
+        // Fresh v3 session rejects v2 header, so rebuild falls back to v2 because recv_count == 0.
+        assert!(alice_v3.decrypt(&v2_header, &v2_ct, &v2_nonce).is_err());
+        assert!(should_fallback_rebuild_to_v2(&[&v2_msg], &alice_v3));
+
+        let mut alice_rebuilt_v2 = RatchetState::new_v2(
+            alice.dh_private_bytes(),
+            &alice.dh_public_hex(),
+            &bob.dh_public_hex(),
+            root_a,
+        )
+        .unwrap();
+        let (plain, _) = alice_rebuilt_v2.decrypt(&v2_header, &v2_ct, &v2_nonce).unwrap();
+        assert_eq!(plain, b"hello from v2 peer");
+
+        // Once a v3 session has verified a real v3 message (recv_count > 0), v2 downgrade is strictly blocked.
+        let mut bob_v3 = RatchetState::new(
+            bob.dh_private_bytes(),
+            &bob.dh_public_hex(),
+            &alice.dh_public_hex(),
+            root_b,
+        )
+        .unwrap();
+        let extra_aad = dm_context_aad(&ch_id, &bob_id);
+        let (v3_header, v3_ct, v3_nonce, _) = bob_v3.encrypt_with_aad(b"hello v3", &extra_aad).unwrap();
+        let (v3_plain, _) = alice_v3.decrypt_with_aad(&v3_header, &v3_ct, &v3_nonce, &extra_aad).unwrap();
+        assert_eq!(v3_plain, b"hello v3");
+        assert_eq!(alice_v3.recv_count, 1);
+        assert!(
+            !should_fallback_rebuild_to_v2(&[&v2_msg], &alice_v3),
+            "verified v3 session must never downgrade back to v2"
+        );
+    }
+
+    #[test]
+    fn m10c_ratchet_decrypt_reports_mutation_on_skipped_keys_and_dm_edit() {
+        let dir = std::env::temp_dir().join(format!("velavox_m10c_ratchet_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Database::open(&dir.join("test.db")).unwrap();
+        db.run_migrations().unwrap();
+        let db_key = [0x33u8; 32];
+        let alice = DeviceIdentity::generate().unwrap();
+        let bob = DeviceIdentity::generate().unwrap();
+        let alice_id = Uuid::new_v4();
+        let ch_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let extra_aad = dm_context_aad(&ch_id, &bob_id);
+
+        let shared_a = alice.dh_agree(&bob.dh_public_hex()).unwrap();
+        let shared_b = bob.dh_agree(&alice.dh_public_hex()).unwrap();
+        let root_a = derive_dm_root_key(&shared_a, &alice_id, &bob_id).unwrap();
+        let root_b = derive_dm_root_key(&shared_b, &bob_id, &alice_id).unwrap();
+
+        let mut alice_r = RatchetState::new(
+            alice.dh_private_bytes(),
+            &alice.dh_public_hex(),
+            &bob.dh_public_hex(),
+            root_a,
+        )
+        .unwrap();
+        let mut bob_r = RatchetState::new(
+            bob.dh_private_bytes(),
+            &bob.dh_public_hex(),
+            &alice.dh_public_hex(),
+            root_b,
+        )
+        .unwrap();
+
+        let mk_msg = |id: Uuid, header: &MessageHeader, ct: &[u8], nonce: &[u8]| Message {
+            id,
+            channel_id: ch_id,
+            sender_id: bob_id,
+            sender_device_id: Uuid::new_v4(),
+            content: None,
+            ciphertext: B64.encode(ct),
+            iv: B64.encode(nonce),
+            crypto_meta: Some(serde_json::to_string(header).unwrap()),
+            message_type: MessageType::Text,
+            status: MessageStatus::Sent,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: chrono::Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+        };
+
+        // Bob sends msg 0 and msg 1; Alice receives msg 1 FIRST (populates skipped_keys for msg 0).
+        let (h0, ct0, n0, _) = bob_r.encrypt_with_aad(b"first-out-of-order", &extra_aad).unwrap();
+        let (h1, ct1, n1, _) = bob_r.encrypt_with_aad(b"second-arrived-first", &extra_aad).unwrap();
+        let msg0_id = Uuid::new_v4();
+        let msg1 = mk_msg(Uuid::new_v4(), &h1, &ct1, &n1);
+        let msg0 = mk_msg(msg0_id, &h0, &ct0, &n0);
+
+        let (pt1, mut1) = ratchet_decrypt(&db, &db_key, &mut alice_r, &msg1).unwrap();
+        assert_eq!(pt1, "second-arrived-first");
+        assert!(mut1);
+        assert_eq!(alice_r.skipped_keys.len(), 1);
+
+        // Decrypting msg 0 consumes skipped_keys -> MUST report mutated = true so caller persists!
+        let (pt0, mut0) = ratchet_decrypt(&db, &db_key, &mut alice_r, &msg0).unwrap();
+        assert_eq!(pt0, "first-out-of-order");
+        assert!(mut0, "consuming skipped_keys must mark ratchet as mutated");
+        assert!(alice_r.skipped_keys.is_empty());
+
+        // Re-reading msg 0 from message_keys cache -> mutated = false.
+        let (pt0_cached, mut0_cached) = ratchet_decrypt(&db, &db_key, &mut alice_r, &msg0).unwrap();
+        assert_eq!(pt0_cached, "first-out-of-order");
+        assert!(!mut0_cached, "cached key read must not mark ratchet as mutated");
+
+        // Bob edits msg 0 (same message id, new ciphertext + advanced header) -> stale cached key
+        // fails, live ratchet decrypts edit, MUST report mutated = true!
+        let (h2, ct2, n2, _) = bob_r.encrypt_with_aad(b"edited-first-msg", &extra_aad).unwrap();
+        let msg0_edited = mk_msg(msg0_id, &h2, &ct2, &n2);
+        let (pt0_edit, mut0_edit) = ratchet_decrypt(&db, &db_key, &mut alice_r, &msg0_edited).unwrap();
+        assert_eq!(pt0_edit, "edited-first-msg");
+        assert!(mut0_edit, "DM edit advancing live ratchet must mark ratchet as mutated");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

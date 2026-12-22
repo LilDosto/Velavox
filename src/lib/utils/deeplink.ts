@@ -34,24 +34,43 @@ const APP_DOMAINS = [
   '127.0.0.1',
 ];
 
-function stripAppHost(rawUrl: string): string {
+const MAX_DEEPLINK_DEPTH = 2;
+
+function safeDecode(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return '';
+  }
+}
+
+function stripAppHost(rawUrl: string): string | null {
   try {
     const u = new URL(rawUrl);
     if (APP_DOMAINS.includes(u.hostname.toLowerCase())) {
       return u.pathname + u.search;
     }
   } catch {
-    return rawUrl;
+    return null;
   }
-  return rawUrl;
+  return null;
 }
 
-export function parseDeepLink(raw: string): DeepLinkAction {
+export function parseDeepLink(raw: string, depth = 0): DeepLinkAction {
+  if (depth > MAX_DEEPLINK_DEPTH) return { kind: 'unknown', raw: '' };
   const clean = raw.trim();
   if (!clean) return { kind: 'unknown', raw: '' };
 
-  const fromWeb = clean.startsWith('http://') || clean.startsWith('https://');
-  const stripped = fromWeb ? stripAppHost(clean) : clean;
+  const fromWeb = /^https?:\/\//i.test(clean);
+  const fromAppScheme = /^(?:ldchat|veilanon):\/\//i.test(clean);
+  let stripped: string;
+  if (fromWeb) {
+    const appPath = stripAppHost(clean);
+    if (!appPath) return { kind: 'unknown', raw: clean };
+    stripped = appPath;
+  } else {
+    stripped = clean;
+  }
 
   // Query parametresi varsa önce kontrol et (örn: /invite?code=ABC123DEF veya ?uri=veilanon://...)
   if (stripped.includes('?')) {
@@ -61,10 +80,10 @@ export function parseDeepLink(raw: string): DeepLinkAction {
       const params = new URLSearchParams(searchStr);
       const uriParam = params.get('uri') || params.get('url');
       if (uriParam) {
-        return parseDeepLink(uriParam);
+        return parseDeepLink(uriParam, depth + 1);
       }
       const codeParam = params.get('code');
-      if (codeParam) {
+      if (codeParam && (fromAppScheme || fromWeb)) {
         return { kind: 'invite', code: codeParam };
       }
     } catch { /* ignored */ }
@@ -79,9 +98,9 @@ export function parseDeepLink(raw: string): DeepLinkAction {
   if (segs.length === 0) return { kind: 'unknown', raw: clean };
 
   const root = segs[0].toLowerCase();
-  const first = segs[1] ? decodeURIComponent(segs[1]) : '';
-  const second = segs[2] ? decodeURIComponent(segs[2]) : '';
-  const third = segs[3] ? decodeURIComponent(segs[3]) : '';
+  const first = segs[1] ? safeDecode(segs[1]) : '';
+  const second = segs[2] ? safeDecode(segs[2]) : '';
+  const third = segs[3] ? safeDecode(segs[3]) : '';
 
   // 1. Davet / Katılma
   if ((root === 'invite' || root === 'join' || root === 'c') && first) {
@@ -152,6 +171,14 @@ export async function handleDeepLink(raw: string): Promise<void> {
   const action = parseDeepLink(raw);
   switch (action.kind) {
     case 'invite': {
+      const confirmed = await uiStore.confirm(
+        `Harici bağlantı seni "${action.code.slice(0, 48)}" davetiyle bir topluluğa katılmaya yönlendiriyor. Katılmak istiyor musun?`,
+        {
+          title: 'Topluluk Daveti',
+          confirmLabel: 'Katıl',
+        },
+      );
+      if (!confirmed) break;
       try {
         let space;
         try {
@@ -192,7 +219,15 @@ export async function handleDeepLink(raw: string): Promise<void> {
         uiStore.navigate(space.id, null);
         await spaceStore.loadChannels(space.id);
       } else {
-        // Kullanıcı henüz üye değilse, katılmayı dene
+        const confirmed = await uiStore.confirm(
+          `Üyesi olmadığın "${action.spaceId.slice(0, 48)}" topluluğuna katılmak istiyor musun?`,
+          {
+            title: 'Topluluğa Katıl',
+            confirmLabel: 'Katıl',
+          },
+        );
+        if (!confirmed) break;
+        // Kullanıcı onayladıysa katılmayı dene
         try {
           let joined;
           try {

@@ -3,6 +3,7 @@
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
   import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { mediaSpeakingStore, isRemoteSpeaking } from '$lib/stores/mediaLiveState';
   import { callStore } from '$lib/stores/call';
   import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
   import { uiStore } from '$lib/stores/ui';
@@ -66,11 +67,28 @@
     }
   });
 
-  function resolveLiveTrack(pub: TrackPublication | undefined, isLocal: boolean): TrackType | null {
-    if (!pub || pub.isMuted) return null;
-    if (!isLocal && !pub.isSubscribed) {
-      (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+  // Keep `$derived` completely side-effect free: ensure remote video publications
+  // are subscribed from a dedicated `$effect` whenever PiP can be shown.
+  $effect(() => {
+    void trackRev;
+    void media.participants;
+    if (!media.isInCall || isViewingVoiceChannel) return;
+    const room = mediaStore.getRoom();
+    if (!room) return;
+    for (const remote of room.remoteParticipants.values()) {
+      for (const source of [Track.Source.ScreenShare, Track.Source.Camera]) {
+        const pub = remote.getTrackPublication?.(source) as
+          | (TrackPublication & { setSubscribed?: (v: boolean) => void })
+          | undefined;
+        if (pub && !pub.isMuted && !pub.isSubscribed) {
+          pub.setSubscribed?.(true);
+        }
+      }
     }
+  });
+
+  function resolveLiveTrack(pub: TrackPublication | undefined): TrackType | null {
+    if (!pub || pub.isMuted) return null;
     const tr = (pub.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as TrackType | undefined;
     if (!tr || tr.kind !== Track.Kind.Video) return null;
     if (tr.mediaStreamTrack && tr.mediaStreamTrack.readyState === 'ended') return null;
@@ -88,6 +106,7 @@
     void media.participants;
     void media.isCameraOn;
     void media.isScreenSharing;
+    const speakingState = $mediaSpeakingStore;
     if (!media.isInCall) return [];
 
     const room = mediaStore.getRoom();
@@ -96,19 +115,22 @@
     const found: PiPStream[] = [];
     const addFromParticipant = (p: Participant, isLocal: boolean) => {
       const name = participantDisplayName(p, isLocal);
+      const speaking = isLocal
+        ? (!media.isMuted && speakingState.local)
+        : (p.isSpeaking || isRemoteSpeaking(speakingState, p.sid, p.identity, p.name));
       const getPub = (source: Track.Source) =>
         (p as Participant & { getTrackPublication?: (s: Track.Source) => TrackPublication | undefined })
           .getTrackPublication?.(source);
 
       const screenPub = getPub(Track.Source.ScreenShare);
-      const screenTrack = resolveLiveTrack(screenPub, isLocal);
+      const screenTrack = resolveLiveTrack(screenPub);
       if (screenTrack) {
         found.push({
           id: `s:${p.identity || p.sid}`,
           label: name,
           kind: 'screen',
           isLocal,
-          isSpeaking: p.isSpeaking,
+          isSpeaking: speaking,
           // Ekran paylaşımı en yüksek öncelik (uzak > yerel)
           priority: isLocal ? 2 : 1,
           track: screenTrack,
@@ -117,16 +139,16 @@
       }
 
       const camPub = getPub(Track.Source.Camera);
-      const camTrack = resolveLiveTrack(camPub, isLocal);
+      const camTrack = resolveLiveTrack(camPub);
       if (camTrack) {
         found.push({
           id: `c:${p.identity || p.sid}`,
           label: name,
           kind: 'camera',
           isLocal,
-          isSpeaking: p.isSpeaking,
+          isSpeaking: speaking,
           // Konuşan kamera > diğer uzak kameralar > yerel kamera
-          priority: p.isSpeaking && !isLocal ? 3 : !isLocal ? 4 : 5,
+          priority: speaking && !isLocal ? 3 : !isLocal ? 4 : 5,
           track: camTrack,
           publication: camPub,
         });

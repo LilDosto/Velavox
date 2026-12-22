@@ -344,6 +344,10 @@
     if (attachedTrackRef && videoEl) {
       try { attachedTrackRef.detach(videoEl); } catch { /* best effort */ }
     }
+    if (videoEl) {
+      try { videoEl.pause(); } catch { /* best effort */ }
+      videoEl.srcObject = null;
+    }
     attachedTrackRef = null;
     attachedSid = null;
   });

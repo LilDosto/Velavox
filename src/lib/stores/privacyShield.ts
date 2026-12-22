@@ -10,7 +10,7 @@
  */
 
 import { readonly, writable, derived, get } from 'svelte/store';
-import { mediaStore } from './media';
+import { mediaScreenShareActiveStore } from './mediaLiveState';
 import { streamerMode } from './streamerMode';
 
 export interface PrivacyShieldConfig {
@@ -84,11 +84,9 @@ export const revealedSecrets = writable<Record<string, number>>({});
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
- * Derived screen share state from media store (LiveKit calls or local share)
+ * Derived screen share state from lightweight media live mirror (zero LiveKit import)
  */
-export const isScreenShareActive = derived(mediaStore, ($media) => {
-  return $media.isScreenSharing || $media.participants.some((p) => p.isScreenSharing);
-});
+export const isScreenShareActive = readonly(mediaScreenShareActiveStore);
 
 /**
  * Derived master shield status:

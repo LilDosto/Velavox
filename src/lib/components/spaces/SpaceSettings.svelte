@@ -234,7 +234,6 @@
 
   // Kendi E2EE anahtarı
   let myKeyPackage = $state<string | null>(null);
-  let mySigner = $state<string | null>(null);
 
   const e2eeChannels = $derived(channels.filter(c => c.isE2ee));
 
@@ -611,7 +610,6 @@
     try {
       const kp = await mlsApi.createKeyPackage(channelId);
       myKeyPackage = kp.keyPackage;
-      mySigner = kp.signerPrivate;
       toastStore.success('Davet kodun üretildi. Sahibine ilet.');
     } catch {
       toastStore.error('Davet kodu üretilemedi.');
@@ -619,15 +617,10 @@
   }
 
   async function consumeMyWelcome(channelId: string) {
-    if (!myKeyPackage || !mySigner) {
-      toastStore.error('Önce "Davet kodun" butonuyla kod üret.');
-      return;
-    }
     try {
-      await mlsApi.consumeWelcome({ channelId, keyPackage: myKeyPackage, signerPrivate: mySigner });
+      await mlsApi.consumeWelcome({ channelId });
       toastStore.success('E2EE anahtarı alındı. Kanal şifreli mesajlaşmaya hazır.');
       myKeyPackage = null;
-      mySigner = null;
     } catch (err) {
       toastStore.error(humanizeError(err, 'Şifreli kanal anahtarı alınamadı.'));
     }

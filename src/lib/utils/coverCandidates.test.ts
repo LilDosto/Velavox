@@ -7,19 +7,36 @@ describe('coverCandidates', () => {
     expect(candidates).toEqual(['/game-covers/minecraft.svg']);
   });
 
-  it('falls back to the stored URL when no local cover exists', () => {
-    expect(coverCandidates('https://cdn.example/header.jpg', 'How to Fish')).toEqual([
-      'https://cdn.example/header.jpg',
+  it('falls back to the stored URL when no local cover exists and never guesses library_600x900 from header.jpg', () => {
+    expect(
+      coverCandidates(
+        'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg',
+        'Back 4 Blood',
+      ),
+    ).toEqual([
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg',
     ]);
   });
 
-  it('never re-derives the library_600x900.jpg guess', () => {
+  it('appends Steam header.jpg fallback when a library_600x900 vertical capsule URL 404s', () => {
     const candidates = coverCandidates(
-      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/library_600x900.jpg',
-      'How to Fish',
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/library_600x900.jpg',
+      'Back 4 Blood',
     );
     expect(candidates).toEqual([
-      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/library_600x900.jpg',
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/library_600x900.jpg',
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg',
+    ]);
+  });
+
+  it('appends Steam header.jpg fallback for hashed library_capsule_2x URLs too', () => {
+    const candidates = coverCandidates(
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/abc123/library_capsule_2x.jpg',
+      'Back 4 Blood',
+    );
+    expect(candidates).toEqual([
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/abc123/library_capsule_2x.jpg',
+      'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/924970/header.jpg',
     ]);
   });
 });

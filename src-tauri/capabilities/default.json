@@ -72,11 +72,7 @@
     },
     {
       "identifier": "opener:allow-reveal-item-in-dir",
-      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }]
-    },
-    {
-      "identifier": "opener:allow-open-path",
-      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/logs/**" }]
     },
     "autostart:default",
     "autostart:allow-enable",

@@ -871,8 +871,6 @@ export const gifApi = {
 export interface MlsKeyPackage {
   id?: string;
   keyPackage: string;
-  signerPrivate: string;
-  storage?: Array<[string, string]>;
 }
 
 export interface MlsChannelStatus {
@@ -894,13 +892,11 @@ export const mlsApi = {
   addMember(input: { channelId: string; userId: string; keyPackage: string }) {
     return invoke<void>('mls_add_member', { input });
   },
-  consumeWelcome(input: { channelId: string; keyPackage?: string; signerPrivate?: string; storage?: Array<[string, string]> }) {
+  consumeWelcome(input: { channelId: string; keyPackage?: string }) {
     return invoke<void>('mls_consume_welcome', {
       input: {
         channelId: input.channelId,
         keyPackage: input.keyPackage ?? '',
-        signerPrivate: input.signerPrivate ?? '',
-        storage: input.storage,
       },
     });
   },

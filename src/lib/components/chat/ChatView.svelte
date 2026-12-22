@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { messageStore, chatAtBottom } from '$lib/stores/messages';
@@ -25,8 +25,12 @@
   import { socialApi, messageApi, type UserProfileInfo } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
-  import VideoCall from '../media/VideoCall.svelte';
   import type { Message } from '$lib/stores/messages';
+
+  let videoCallModPromise: Promise<typeof import('../media/VideoCall.svelte')> | null = null;
+  function loadVideoCall() {
+    return (videoCallModPromise ??= import('../media/VideoCall.svelte'));
+  }
 
   let { channelId, isDm = false } = $props<{ channelId: string; isDm?: boolean }>();
 
@@ -92,8 +96,10 @@
     voiceChatOpen = false;
   });
   onMount(() => {
+    let destroyed = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWebview().onDragDropEvent((event) => {
+      if (destroyed) return;
       if (event.payload.type === 'enter' || event.payload.type === 'over') dragActive = true;
       else if (event.payload.type === 'leave') dragActive = false;
       else if (event.payload.type === 'drop') {
@@ -104,8 +110,17 @@
         const paths = event.payload.paths ?? [];
         if (paths.length) window.dispatchEvent(new CustomEvent('ldchat:files-dropped', { detail: paths }));
       }
-    }).then((fn) => { unlisten = fn; }).catch(() => {});
-    return () => unlisten?.();
+    }).then((fn) => {
+      if (destroyed) {
+        try { fn(); } catch { /* best effort */ }
+      } else {
+        unlisten = fn;
+      }
+    }).catch(() => {});
+    return () => {
+      destroyed = true;
+      unlisten?.();
+    };
   });
 
   const channelMessages = $derived(messages.byChannel[channelId] ?? []);
@@ -276,7 +291,7 @@
       topicOpen = false;
 
       unreadBannerChannelId = ch;
-      const initialUnread = !isVoiceChannel ? (currentChannel?.unreadCount ?? 0) : 0;
+      const initialUnread = untrack(() => (!isVoiceChannel ? (currentChannel?.unreadCount ?? 0) : 0));
       unreadBannerCount = initialUnread;
       unreadBannerSinceTs = null;
     }
@@ -330,7 +345,7 @@
 
   async function openPinned() {
     pinnedOpen = !pinnedOpen;
-    if (pinnedOpen && pinnedList.length === 0 && !pinnedBusy) {
+    if (pinnedOpen && !pinnedBusy) {
       pinnedBusy = true;
       try {
         pinnedList = await invoke<Message[]>('get_pinned_messages', { channelId });
@@ -344,30 +359,42 @@
 
   function goToMessage(msg: Message) {
     searchOpen = false;
-    if (msg.channelId && msg.channelId !== channelId) {
+    const targetChannelId = msg.channelId || channelId;
+    const switching = Boolean(msg.channelId && msg.channelId !== channelId);
+    if (switching) {
       uiStore.navigate(ui.activeSpaceId, msg.channelId);
     }
     setTimeout(() => {
-      document.getElementById(`msg-${msg.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 250);
+      window.dispatchEvent(
+        new CustomEvent('velavox:scroll-to-message', {
+          detail: { channelId: targetChannelId, messageId: msg.id },
+        }),
+      );
+    }, switching ? 250 : 0);
   }
 
   $effect(() => {
     const ch = channelId;
-    if (ch && !isVoiceChannel) {
-      void messageStore.loadMessages(ch).then(() => {
-        if (channelId === ch) {
-          queueMicrotask(() => markChannelReadIfActive(ch));
-        }
-      });
-    }
-    if (ch && !currentChannel) {
-      if (!isDm && ui.activeSpaceId) {
-        void spaceStore.loadChannels(ui.activeSpaceId);
-      } else if (isDm) {
-        void spaceStore.loadDms();
+    const voice = isVoiceChannel;
+    const dm = isDm;
+    if (!ch) return;
+    untrack(() => {
+      if (!voice) {
+        void messageStore.loadMessages(ch).then(() => {
+          if (channelId === ch) {
+            queueMicrotask(() => markChannelReadIfActive(ch));
+          }
+        });
       }
-    }
+      if (!currentChannel) {
+        const spaceId = ui.activeSpaceId;
+        if (!dm && spaceId) {
+          void spaceStore.loadChannels(spaceId);
+        } else if (dm) {
+          void spaceStore.loadDms();
+        }
+      }
+    });
   });
 
   $effect(() => {
@@ -1006,7 +1033,9 @@
     <div class="veil-voice-stage-full">
       <div class="veil-voice-stage-main">
         {#if media.isInCall && media.channelId === channelId}
-          <VideoCall hideTopbar={true} />
+          {#await loadVideoCall() then { default: VideoCall }}
+            <VideoCall hideTopbar={true} />
+          {/await}
         {:else}
           <div class="veil-voice-lobby">
             <div class="veil-voice-lobby-card">
@@ -1112,7 +1141,9 @@
                 <span>Sohbeti Göster</span>
               </button>
             </div>
-            <VideoCall />
+            {#await loadVideoCall() then { default: VideoCall }}
+              <VideoCall />
+            {/await}
           </div>
         {:else}
           <div class="veil-dm-call-panel" style="height: {dmCallHeightPx}px;">
@@ -1127,7 +1158,9 @@
                 <Icon name="maximize-2" size={14} />
               </button>
             </div>
-            <VideoCall />
+            {#await loadVideoCall() then { default: VideoCall }}
+              <VideoCall />
+            {/await}
           </div>
 
           <div
