@@ -355,7 +355,7 @@ fn summary_sync_payload(
 }
 
 /// Privacy-off patch: preserves the remote `summary` JSON while setting `is_public = false`.
-fn summary_privacy_patch_payload() -> serde_json::Value {
+pub(crate) fn summary_privacy_patch_payload() -> serde_json::Value {
     serde_json::json!({
         "is_public": false,
         "updated_at": chrono::Utc::now().to_rfc3339(),
@@ -4316,6 +4316,67 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
 
     if let Some(summary) = broadcasted_summary {
         persist_activity_summary(state, &uid, &summary, true).await;
+    }
+}
+
+/// Clear in-memory activity engine state/caches and wipe remote Supabase
+/// activity summary, badge totals, and live presence after an explicit user
+/// deletion (`clear_all_activity_history`).
+pub(crate) async fn clear_live_and_remote_activity(state: &AppState) -> (bool, Option<String>) {
+    let _op_guard = ENGINE_OP_LOCK.lock().await;
+    let now = Instant::now();
+    {
+        let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.tracker = Default::default();
+        st.current_live = LocalActivities::default();
+        st.last_live_sig = None;
+        st.last_remote_live = LocalActivities::default();
+        st.last_remote_sig = None;
+        st.last_broadcast_at = Some(now);
+        st.clear_broadcasts_remaining = 0;
+    }
+    clear_activity_caches();
+    emit_local_activities(&state.app, &LocalActivities::default());
+    let _ = state.app.emit(
+        "veilanon:activity-history-updated",
+        serde_json::json!({ "cleared": true }),
+    );
+
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return (true, None);
+    }
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return (true, None);
+    };
+
+    let uid = identity.id.to_string();
+    let is_public = state.settings.read().await.show_activity;
+    let empty_summary = activity_history::ActivitySummary::default();
+
+    let _ = broadcast_presence_activity_now(state, &uid, &LocalActivities::default(), is_public).await;
+
+    super::auth::ensure_supabase_session(state).await;
+    let payload = summary_sync_payload(&uid, &empty_summary, is_public);
+    let mut summary_res = {
+        let api = state.network.read().await.api_snapshot();
+        api.upsert("activity_summaries", &payload, "user_id").await
+    };
+    if matches!(summary_res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+        && super::auth::force_refresh_supabase_session(state).await
+    {
+        let api = state.network.read().await.api_snapshot();
+        summary_res = api.upsert("activity_summaries", &payload, "user_id").await;
+    }
+
+    let badges_ok = sync_user_activity_badges_remote(state, &identity.id, 0, 0, 0, 0).await;
+
+    match (summary_res, badges_ok) {
+        (Ok(()), true) => (true, None),
+        (Err(e), _) => (false, Some(format!("Uzak aktivite özeti temizlenemedi: {e}"))),
+        (Ok(()), false) => (
+            false,
+            Some("Uzak rozet sayaçları sıfırlanamadı (çevrimdışı veya ağ hatası).".to_string()),
+        ),
     }
 }
 

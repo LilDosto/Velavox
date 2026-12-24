@@ -661,6 +661,7 @@ pub fn run() {
             activity_history::record_game_activity,
             activity_history::record_track_activity,
             activity_history::get_activity_summary,
+            activity_history::clear_all_activity_history,
             activity::get_activity_artwork,
             activity::broadcast_activity,
             activity::sync_activity_summary,

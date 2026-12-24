@@ -1065,6 +1065,13 @@ export const privacyToolsApi = {
   getActivitySummary(userId?: string) {
     return invoke<ActivitySummary>('get_activity_summary', { userId: userId ?? null });
   },
+  clearAllActivityHistory() {
+    return invoke<{
+      localCleared: boolean;
+      remoteCleared: boolean;
+      remoteError: string | null;
+    }>('clear_all_activity_history');
+  },
   fetchLinkPreview(url: string) {
     return invoke<LinkPreviewResult>('fetch_link_preview', { url });
   },

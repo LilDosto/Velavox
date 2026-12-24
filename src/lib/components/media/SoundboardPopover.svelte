@@ -3,6 +3,7 @@
   import Icon from '../ui/Icon.svelte';
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
+  import { resolveFullscreenPortalTarget } from '$lib/utils/fullscreenPortal';
   import { mediaStore } from '$lib/stores/media';
   import {
     addCustomSound,
@@ -56,12 +57,24 @@
       const r = btn.getBoundingClientRect();
       const width = Math.min(460, window.innerWidth - 24);
       const left = Math.max(12, Math.min(r.left + r.width / 2 - width / 2, window.innerWidth - width - 12));
-      const bottom = Math.max(12, window.innerHeight - r.top + 10);
+      const bottom = Math.max(12, Math.min(window.innerHeight - r.top + 10, window.innerHeight - 80));
       popStyle = `left:${Math.round(left)}px; bottom:${Math.round(bottom)}px; width:${Math.round(width)}px;`;
+    };
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (!onclose) return;
+      const target = e.target as Element | null;
+      if (target?.closest?.('[data-popover-root], [data-soundboard-trigger]')) return;
+      onclose();
     };
     place();
     window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
+    document.addEventListener('fullscreenchange', place);
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => {
+      window.removeEventListener('resize', place);
+      document.removeEventListener('fullscreenchange', place);
+      document.removeEventListener('mousedown', onDocMouseDown);
+    };
   });
 
   onMount(() => {
@@ -153,11 +166,19 @@
             ? favorites
             : []
   );
-  function portalToBody(node: HTMLElement) {
+  function portalToOverlay(node: HTMLElement) {
     if (typeof document === 'undefined') return {};
-    document.body.appendChild(node);
+    const mountToTarget = () => {
+      const target = resolveFullscreenPortalTarget(document);
+      if (target && node.parentNode !== target) {
+        target.appendChild(node);
+      }
+    };
+    mountToTarget();
+    document.addEventListener('fullscreenchange', mountToTarget);
     return {
       destroy() {
+        document.removeEventListener('fullscreenchange', mountToTarget);
         node.remove();
       },
     };
@@ -166,7 +187,7 @@
 
 {#if open}
   <div
-    use:portalToBody
+    use:portalToOverlay
     class="sb"
     style={popStyle}
     class:center={align === 'center'}

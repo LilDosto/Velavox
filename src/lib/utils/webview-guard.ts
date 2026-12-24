@@ -26,6 +26,48 @@ function isBlockedShortcut(e: KeyboardEvent): boolean {
   return k === 'u' || k === 's' || k === 'p';
 }
 
+const EDITABLE_INPUT_TYPES = new Set([
+  '',
+  'text',
+  'search',
+  'url',
+  'email',
+  'tel',
+  'password',
+  'number',
+]);
+
+/**
+ * True when the contextmenu target is inside an editable text field where the
+ * native WebView2 Cut / Copy / Paste / Select All menu should remain available.
+ */
+export function isEditableContextMenuTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const node = target as Node;
+  const el =
+    node.nodeType === 1
+      ? (node as HTMLElement)
+      : (node.parentElement as HTMLElement | null);
+  if (!el || typeof el.closest !== 'function') return false;
+
+  const editable = el.closest(
+    'textarea, input, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+  ) as HTMLElement | null;
+  if (!editable) return false;
+
+  const tag = editable.tagName?.toLowerCase();
+  if (tag === 'textarea') {
+    return !(editable as HTMLTextAreaElement).disabled;
+  }
+  if (tag === 'input') {
+    const input = editable as HTMLInputElement;
+    if (input.disabled) return false;
+    const type = (input.getAttribute('type') ?? '').trim().toLowerCase();
+    return EDITABLE_INPUT_TYPES.has(type);
+  }
+  return true;
+}
+
 /**
  * Install all WebView guards. Returns a cleanup function that removes
  * every listener (the `window.open` override stays — nothing in the app
@@ -34,9 +76,10 @@ function isBlockedShortcut(e: KeyboardEvent): boolean {
 export function installWebviewGuard(): () => void {
   if (!isTauriWebview()) return () => {};
 
-  // 1. Disable the native context menu entirely. Custom app menus are plain
-  //    DOM components and keep working — only the browser default is blocked.
+  // 1. Disable the native context menu on app chrome, but allow it on editable
+  //    text fields so Cut / Copy / Paste / Select All work natively in WebView2.
   function onContextMenu(e: Event) {
+    if (isEditableContextMenuTarget(e.target)) return;
     e.preventDefault();
   }
   document.addEventListener('contextmenu', onContextMenu, true);

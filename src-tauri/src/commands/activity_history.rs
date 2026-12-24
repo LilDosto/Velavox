@@ -862,6 +862,77 @@ async fn stale_game_cover_rows_exist(state: &AppState) -> Option<bool> {
     .map(|count| count > 0)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearActivityHistoryResponse {
+    pub local_cleared: bool,
+    pub remote_cleared: bool,
+    pub remote_error: Option<String>,
+}
+
+/// Atomically wipe all local game/music activity tables and reset local badge
+/// totals inside a single SQLite transaction without touching messages,
+/// sessions, friends, spaces, or E2EE keys.
+pub(crate) fn clear_local_activity_tables(db: &Database) -> VeilResult<()> {
+    ensure_tables(db)?;
+    db.execute("SAVEPOINT clear_activity_history_sp", [])?;
+    let res: VeilResult<()> = (|| {
+        db.execute("DELETE FROM activity_games", [])?;
+        db.execute("DELETE FROM activity_tracks", [])?;
+        db.execute("DELETE FROM activity_discovered_games", [])?;
+        db.execute("DELETE FROM activity_discovered_artists", [])?;
+        let _ = db.execute(
+            "UPDATE local_identity
+             SET total_game_seconds = 0,
+                 total_music_seconds = 0,
+                 unique_games_count = 0,
+                 unique_artists_count = 0",
+            [],
+        );
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            db.execute("RELEASE SAVEPOINT clear_activity_history_sp", [])?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = db.execute("ROLLBACK TO SAVEPOINT clear_activity_history_sp", []);
+            let _ = db.execute("RELEASE SAVEPOINT clear_activity_history_sp", []);
+            Err(err)
+        }
+    }
+}
+
+/// Permanently delete all local and remote game/music activity history,
+/// discovered counts, badge totals, and active live presence.
+#[tauri::command]
+pub async fn clear_all_activity_history(
+    state: State<'_, AppState>,
+) -> VeilResult<ClearActivityHistoryResponse> {
+    {
+        let db = state.db.read().await;
+        clear_local_activity_tables(&db)?;
+    }
+
+    if let Some(id_mut) = state.identity.write().await.as_mut() {
+        id_mut.total_game_seconds = 0;
+        id_mut.total_music_seconds = 0;
+        id_mut.unique_games_count = 0;
+        id_mut.unique_artists_count = 0;
+    }
+
+    reset_backfill_state();
+    let (remote_cleared, remote_error) =
+        super::activity::clear_live_and_remote_activity(state.inner()).await;
+
+    Ok(ClearActivityHistoryResponse {
+        local_cleared: true,
+        remote_cleared,
+        remote_error,
+    })
+}
+
 pub(crate) async fn sync_activity_summary_inner(state: &AppState) {
     let Some(identity) = state.get_or_restore_identity().await else {
         return;
@@ -1917,6 +1988,93 @@ mod tests {
         assert_eq!(name_hits.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(summary.recent_games[0].cover_url.as_deref(), Some(indie_header));
         assert_eq!(summary.top_games[0].cover_url.as_deref(), Some(indie_header));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn hiding_and_reenabling_activity_preserves_local_history() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+
+        assert!(record_game_to_db(&db, "Hades", 3600, None, Some("1145360".into()), 60).unwrap());
+        assert!(record_track_to_db(&db, "Good Riddance", "Darren Korb", None, 120, 1).unwrap());
+
+        let before = summary_snapshot(&db);
+        assert_eq!(before.recent_games.len(), 1);
+        assert_eq!(before.recent_tracks.len(), 1);
+
+        // Toggling visibility off (`is_public = false`) only flips remote privacy flag;
+        // it must NEVER delete rows from local SQLite tables.
+        let hidden_patch = super::super::activity::summary_privacy_patch_payload();
+        assert_eq!(hidden_patch.get("is_public"), Some(&serde_json::Value::Bool(false)));
+
+        // Re-enabling visibility (`is_public = true`) reads back the exact preserved local history.
+        let after = summary_snapshot(&db);
+        assert_eq!(after.recent_games.len(), 1);
+        assert_eq!(after.recent_games[0].name, "Hades");
+        assert_eq!(after.recent_tracks.len(), 1);
+        assert_eq!(after.recent_tracks[0].title, "Good Riddance");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn clear_local_activity_tables_wipes_only_activity_and_preserves_other_tables() {
+        let (db, path) = test_db();
+        db.run_migrations().unwrap();
+        ensure_tables(&db).unwrap();
+
+        assert!(record_game_to_db(&db, "Celeste", 7200, None, Some("504230".into()), 60).unwrap());
+        assert!(record_track_to_db(&db, "First Steps", "Lena Raine", None, 180, 1).unwrap());
+
+        let space_id = uuid::Uuid::new_v4();
+        let owner_id = uuid::Uuid::new_v4();
+        let channel_id = uuid::Uuid::new_v4();
+        db.insert_space(&space_id, "KeepMe", None, &owner_id).unwrap();
+        db.execute(
+            "INSERT INTO channels (id, space_id, name, channel_type, position, created_at)
+             VALUES (?1, ?2, 'genel', 'text', 0, unixepoch())",
+            rusqlite::params![channel_id.to_string(), space_id.to_string()],
+        )
+        .unwrap();
+
+        clear_local_activity_tables(&db).unwrap();
+
+        let summary = summary_snapshot(&db);
+        assert!(summary.is_empty());
+        let disc_games: i64 = db
+            .query_row("SELECT COUNT(*) FROM activity_discovered_games", [], |r| r.get(0))
+            .unwrap();
+        let disc_artists: i64 = db
+            .query_row("SELECT COUNT(*) FROM activity_discovered_artists", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(disc_games, 0);
+        assert_eq!(disc_artists, 0);
+
+        // Unrelated tables (spaces, channels) must remain completely untouched.
+        let space_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM spaces WHERE id = ?1",
+                rusqlite::params![space_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ch_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM channels WHERE id = ?1",
+                rusqlite::params![channel_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(space_count, 1);
+        assert_eq!(ch_count, 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

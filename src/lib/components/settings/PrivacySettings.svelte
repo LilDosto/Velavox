@@ -25,6 +25,7 @@
   import { friendsStore } from '$lib/stores/friends';
   import { toastStore } from '$lib/stores/notifications';
   import { authStore } from '$lib/stores/auth';
+  import { resetActivityStore } from '$lib/stores/activity';
   import { uiStore } from '$lib/stores/ui';
   import { formatRelativeTime } from '$lib/utils/format';
   import { copyText } from '$lib/utils/clipboard';
@@ -42,6 +43,46 @@
     { value: 'non_friends', label: 'Arkadaş olmayanlar (Önerilen)' },
     { value: 'none', label: 'Filtreleme' },
   ];
+
+  let clearingActivity = $state(false);
+
+  async function handleClearAllActivity() {
+    if (clearingActivity) return;
+    const confirmed = await uiStore.confirm(
+      'Yerel oynama/dinleme geçmişin, aktivite rozetlerin ve profilindeki aktivite özeti kalıcı olarak silinecek. Mesajların, arkadaşların ve sunucuların etkilenmez. Devam etmek istiyor musun?',
+      {
+        title: 'Tüm Oyun ve Müzik Aktivitemi Sil',
+        confirmLabel: 'Kalıcı Olarak Sil',
+        danger: true,
+      },
+    );
+    if (!confirmed) return;
+
+    clearingActivity = true;
+    try {
+      const res = await privacyToolsApi.clearAllActivityHistory();
+      authStore.updateIdentity({
+        totalGameSeconds: 0,
+        totalMusicSeconds: 0,
+        uniqueGamesCount: 0,
+        uniqueArtistsCount: 0,
+      });
+      resetActivityStore();
+      if (res.remoteCleared) {
+        toastStore.success('Tüm oyun ve müzik aktivite geçmişin kalıcı olarak silindi.');
+      } else {
+        toastStore.warning(
+          res.remoteError
+            ? `Yerel geçmiş silindi, ancak uzak temizlik tamamlanamadı: ${res.remoteError}`
+            : 'Yerel aktivite geçmişi silindi; uzak profil temizliği ağ bağlantısı kurulduğunda yenilenecek.',
+        );
+      }
+    } catch (e) {
+      toastStore.error('Aktivite geçmişi silinemedi: ' + String(e));
+    } finally {
+      clearingActivity = false;
+    }
+  }
 
   let settings = $state<AppSettings | null>(null);
   let loading = $state(true);
@@ -442,6 +483,23 @@
           onChange={(v) => void saveSetting({ showActivity: v } as unknown as Partial<AppSettings>)}
           label="Oyun ve müzik aktivitesi"
         />
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Tüm Oyun ve Müzik Aktivitemi Sil</div>
+          <div class="veil-settings-row-desc">
+            Aktiviteyi gizlemek geçmişini silmez. Bu işlem ise yerel oynama/dinleme geçmişini, rozetlerini ve profilindeki aktivite özetini kalıcı olarak siler.
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-danger btn-sm"
+          disabled={clearingActivity}
+          onclick={() => void handleClearAllActivity()}
+        >
+          {clearingActivity ? 'Siliniyor...' : 'Tüm Oyun ve Müzik Aktivitemi Sil'}
+        </button>
       </div>
 
       <div class="veil-settings-row">
