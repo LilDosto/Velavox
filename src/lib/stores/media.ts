@@ -54,7 +54,22 @@ import {
   type AdaptationCounters,
   type LiveConnectionQuality,
   type UplinkTier,
+  type ViewerVideoQualityPref,
 } from '$lib/utils/mediaAdaptation';
+import {
+  DEFAULT_WEBCAM_PROFILE,
+  WEBCAM_PROFILES,
+  WEBCAM_PROFILE_OPTIONS,
+  buildWebcamCaptureOptions,
+  buildWebcamMediaTrackConstraints,
+  buildWebcamPublishOptions,
+  detectHardwareWebcamCodec,
+  fallbackWebcamProfile,
+  getWebcamProfile,
+  normalizeWebcamProfile,
+  saveWebcamProfile,
+  type WebcamProfileId,
+} from '$lib/utils/cameraQuality';
 import {
   createRttSmoother,
   extractActiveCandidatePairStats,
@@ -76,55 +91,47 @@ import {
 } from '$lib/audio';
 import { playSound, type SoundEvent } from '$lib/utils/soundEngine';
 
-export type CameraQualityPreset = 'auto' | 'low' | 'balanced' | 'high';
+export type CameraQualityPreset = WebcamProfileId | 'auto' | 'low' | 'balanced' | 'high';
 export type CameraQualityTier = UplinkTier;
 
 export const CAMERA_QUALITY_OPTIONS: Array<{
-  value: CameraQualityPreset;
+  value: WebcamProfileId;
   label: string;
   desc: string;
-}> = [
-  {
-    value: 'auto',
-    label: 'Otomatik (Hatta Uyumlu — Önerilen)',
-    desc: 'Simulcast (180p/360p/720p) ile başlar; hat zayıflarsa kopmadan alt katmanlara geçer.',
-  },
-  {
-    value: 'high',
-    label: 'Yüksek Netlik (720p · 1.8 Mbps)',
-    desc: 'Güçlü bağlantılar için tam 1280×720 / 30 FPS simulcast yayını.',
-  },
-  {
-    value: 'balanced',
-    label: 'Dengeli HD (720p · 1.25 Mbps)',
-    desc: 'Çoğu bağlantı için akıcı 1280×720 / 30 FPS standardı.',
-  },
-  {
-    value: 'low',
-    label: 'Zayıf Hat / Tasarruf (360p · 500 kbps)',
-    desc: 'Düşük upload hızlarında takılma ve kare kaybını önleyen 640×360 / 24 FPS modu.',
-  },
-];
+}> = WEBCAM_PROFILE_OPTIONS.map((p) => ({
+  value: p.id,
+  label: p.label,
+  desc: p.desc,
+}));
 
-const CAMERA_QUALITY_STORAGE_KEY = 'ldchat_camera_quality';
 const VIEWER_DATA_SAVER_KEY = 'ldchat_viewer_data_saver';
+const VIEWER_VIDEO_QUALITY_KEY = 'velavox_viewer_video_quality';
 
-function loadCameraQualityPref(): CameraQualityPreset {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const saved = localStorage.getItem(CAMERA_QUALITY_STORAGE_KEY);
-      if (saved === 'auto' || saved === 'low' || saved === 'balanced' || saved === 'high') {
-        return saved;
-      }
-    }
-  } catch { /* ignore storage restrictions */ }
-  return 'auto';
+function loadCameraQualityPref(): WebcamProfileId {
+  // Always auto-high (`1080p60` ideal -> automatic sensor step-down) with SVC/Simulcast.
+  return DEFAULT_WEBCAM_PROFILE;
 }
 
 function saveCameraQualityPref(preset: CameraQualityPreset): void {
+  saveWebcamProfile(normalizeWebcamProfile(preset));
+}
+
+function loadViewerVideoQualityPref(): ViewerVideoQualityPref {
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(CAMERA_QUALITY_STORAGE_KEY, preset);
+      const saved = localStorage.getItem(VIEWER_VIDEO_QUALITY_KEY);
+      if (saved === 'auto' || saved === 'high' || saved === 'medium' || saved === 'low') {
+        return saved;
+      }
+    }
+  } catch { /* ignore */ }
+  return 'auto';
+}
+
+function saveViewerVideoQualityPref(pref: ViewerVideoQualityPref): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(VIEWER_VIDEO_QUALITY_KEY, pref);
     }
   } catch { /* ignore */ }
 }
@@ -147,7 +154,10 @@ function saveViewerDataSaverPref(enabled: boolean): void {
 }
 
 function initialTierForPreset(preset: CameraQualityPreset): CameraQualityTier {
-  return preset === 'auto' ? 'balanced' : preset;
+  const normalized = normalizeWebcamProfile(preset);
+  if (normalized === '360p15') return 'low';
+  if (normalized === '480p30') return 'balanced';
+  return 'high';
 }
 
 export interface ScreenShareOptions {
@@ -195,12 +205,13 @@ export interface VoiceState {
   micUnavailable: boolean;
   micError: string | null;
   isCameraOn: boolean;
-  cameraQuality: CameraQualityPreset;
+  cameraQuality: WebcamProfileId;
   activeCameraTier: CameraQualityTier;
   isScreenSharing: boolean;
   activeScreenShareTier: UplinkTier;
   connectionQuality: LiveConnectionQuality;
   viewerDataSaver: boolean;
+  viewerVideoQuality: ViewerVideoQualityPref;
   isE2ee: boolean;
   e2eeScope: string;
   /** Round-trip time to the LiveKit SFU in milliseconds (null while unknown). */
@@ -408,6 +419,7 @@ function createMediaStore() {
   const initialCameraQuality = loadCameraQualityPref();
   const initialCameraTier = initialTierForPreset(initialCameraQuality);
   const initialViewerDataSaver = loadViewerDataSaverPref();
+  const initialViewerVideoQuality = loadViewerVideoQualityPref();
 
   const rawStore = writable<VoiceState>({
     isInCall: false,
@@ -432,6 +444,7 @@ function createMediaStore() {
     activeScreenShareTier: 'high',
     connectionQuality: 'unknown',
     viewerDataSaver: initialViewerDataSaver,
+    viewerVideoQuality: initialViewerVideoQuality,
     isE2ee: false,
     e2eeScope: '',
     latencyMs: null,
@@ -1277,16 +1290,7 @@ function createMediaStore() {
   }
 
   function cameraCaptureOptions(deviceId: string | null, preset = get({ subscribe }).cameraQuality): VideoCaptureOptions {
-    const res =
-      preset === 'low'
-        ? { ...CAMERA_LOW_RESOLUTION }
-        : { width: CAMERA_RESOLUTION.width, height: CAMERA_RESOLUTION.height, frameRate: 30 };
-    const opts: VideoCaptureOptions = { resolution: res };
-    // `{ ideal: 'default' }` is required, not cosmetic: Room.switchActiveDevice
-    // writes the chosen id into videoCaptureDefaults, and mergeDefaultOptions
-    // re-applies it to every later capture that does not set deviceId explicitly.
-    opts.deviceId = deviceId ? { exact: deviceId } : { ideal: 'default' };
-    return opts;
+    return buildWebcamCaptureOptions(normalizeWebcamProfile(preset), deviceId);
   }
 
   async function applyCameraTierToActiveSender(targetRoom: Room, tier: CameraQualityTier): Promise<boolean> {
@@ -1300,10 +1304,17 @@ function createMediaStore() {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) return false;
 
-      applySimulcastTierToEncodings(params.encodings, 'camera', tier, 1_800_000, 30);
-      params.degradationPreference = 'maintain-framerate';
+      const profileSpec = getWebcamProfile(get({ subscribe }).cameraQuality);
+      applySimulcastTierToEncodings(
+        params.encodings,
+        'camera',
+        tier,
+        profileSpec.maxBitrate,
+        profileSpec.fps,
+      );
+      params.degradationPreference = profileSpec.degradationPreference;
       await sender.setParameters(params);
-      console.info('[camera] adapted simulcast tier ->', tier, `layers=${params.encodings.length}`);
+      console.info('[camera] adapted simulcast tier ->', tier, `profile=${profileSpec.id} layers=${params.encodings.length}`);
       return true;
     } catch (err) {
       console.warn('[camera] sender setParameters skipped, keeping active profile:', err);
@@ -1384,28 +1395,45 @@ function createMediaStore() {
     };
 
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
-      const preset = get({ subscribe }).cameraQuality;
-      const tier = initialTierForPreset(preset);
-      const lowCap = preset === 'low';
+      let profileId = normalizeWebcamProfile(get({ subscribe }).cameraQuality);
+      const tier = initialTierForPreset(profileId);
       camCounters = createAdaptationCounters();
       update(s => ({ ...s, activeCameraTier: tier }));
-      const capOpts = cameraCaptureOptions(id, preset);
+
+      const hw = await detectHardwareWebcamCodec();
       let pub: LocalTrackPublication | undefined;
-      try {
-        pub = await lp.setCameraEnabled(true, capOpts, buildCameraPublishOptions(tier, 'h264', lowCap));
-      } catch (h264Err) {
-        if (isStaleCameraAttempt()) {
+      while (true) {
+        const capOpts = cameraCaptureOptions(id, profileId);
+        const pubOpts = buildWebcamPublishOptions(profileId, hw.codec, {
+          useSvc: hw.mode === 'svc',
+          backupCodec: hw.mode === 'svc',
+        });
+        try {
+          pub = await lp.setCameraEnabled(true, capOpts, pubOpts);
+          break;
+        } catch (primaryErr) {
+          if (isStaleCameraAttempt()) {
+            await dropCameraPublication();
+            throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+          }
+          const errName = (primaryErr as { name?: string } | null)?.name;
+          if (errName === 'OverconstrainedError') {
+            const lower = fallbackWebcamProfile(profileId);
+            if (lower) {
+              console.warn(`[camera] ${profileId} unsupported by sensor, falling back to ${lower}`);
+              profileId = lower;
+              continue;
+            }
+            throw primaryErr;
+          }
+          if (errName === 'NotFoundError' || errName === 'NotReadableError' || errName === 'NotAllowedError') {
+            throw primaryErr;
+          }
           await dropCameraPublication();
-          throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+          const fallbackCodec = hw.codec === 'h264' ? 'vp8' : 'h264';
+          pub = await lp.setCameraEnabled(true, capOpts, buildWebcamPublishOptions(profileId, fallbackCodec));
+          break;
         }
-        // Only fall back to VP8 if H.264 publish rejected on an active device;
-        // missing/busy hardware errors should trigger the device fallback outside.
-        const errName = (h264Err as { name?: string } | null)?.name;
-        if (errName === 'OverconstrainedError' || errName === 'NotFoundError' || errName === 'NotReadableError' || errName === 'NotAllowedError') {
-          throw h264Err;
-        }
-        await dropCameraPublication();
-        pub = await lp.setCameraEnabled(true, capOpts, buildCameraPublishOptions(tier, 'vp8', lowCap));
       }
       pub = pub ?? lp.getTrackPublication(Track.Source.Camera);
       if (isStaleCameraAttempt()) {
@@ -1420,8 +1448,14 @@ function createMediaStore() {
       if (!pub?.track || msTrack?.readyState !== 'live') {
         throw new Error('Kamera yayını oluştu ama canlı video track yok');
       }
+      const spec = WEBCAM_PROFILES[profileId];
+      if ('contentHint' in msTrack) {
+        try {
+          msTrack.contentHint = spec.contentHint;
+        } catch { /* unsupported */ }
+      }
       const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
-      console.info('[camera] published local simulcast', pub.trackSid, pub.source, `tier=${tier}`, activeId ?? id ?? 'default');
+      console.info('[camera] published local', pub.trackSid, pub.source, `profile=${profileId} simulcast=${spec.simulcast}`, activeId ?? id ?? 'default');
       return pub;
     };
 
@@ -1512,10 +1546,10 @@ function createMediaStore() {
 
         const stNow = get({ subscribe });
 
-        // 1. Sender-isolated Camera adaptation (`cameraQuality === 'auto'`)
+        // 1. Sender-isolated Camera adaptation for simulcast profiles (720p+)
         const camPub = r.localParticipant?.getTrackPublication(Track.Source.Camera);
         const camSender = (camPub?.track as { sender?: RTCRtpSender } | undefined)?.sender;
-        if (stNow.cameraQuality === 'auto' && stNow.isCameraOn && camPub?.track && !camPub.isMuted && camSender) {
+        if (WEBCAM_PROFILES[stNow.cameraQuality].simulcast && stNow.isCameraOn && camPub?.track && !camPub.isMuted && camSender) {
           const camStats = await camSender.getStats().catch(() => pubStats);
           const sample = extractSenderStatsSample(camStats, verifiedRttMs, availableOutgoingBitrate);
           const step = stepUplinkTier(stNow.activeCameraTier, camCounters, sample, now, 'high', { kind: 'camera' });
@@ -2098,6 +2132,7 @@ function createMediaStore() {
       activeScreenShareTier: 'high',
       connectionQuality: 'unknown',
       viewerDataSaver: previous.viewerDataSaver,
+      viewerVideoQuality: previous.viewerVideoQuality,
       isE2ee: false,
       e2eeScope: '',
       latencyMs: null,
@@ -2317,22 +2352,13 @@ function createMediaStore() {
           publishDefaults: {
             dtx: true,
             red: true,
-            ...buildCameraPublishOptions(
-              get({ subscribe }).activeCameraTier,
-              'h264',
-              get({ subscribe }).cameraQuality === 'low',
-            ),
+            ...buildWebcamPublishOptions(get({ subscribe }).cameraQuality, 'h264'),
             screenShareEncoding: {
               maxBitrate: screenShareMaxBitrate(savedScreen.resolution, savedScreen.fps),
               maxFramerate: savedScreen.fps,
             },
           },
-          videoCaptureDefaults: {
-            resolution:
-              get({ subscribe }).cameraQuality === 'low'
-                ? { ...CAMERA_LOW_RESOLUTION }
-                : { width: CAMERA_RESOLUTION.width, height: CAMERA_RESOLUTION.height, frameRate: 30 },
-          },
+          videoCaptureDefaults: buildWebcamCaptureOptions(get({ subscribe }).cameraQuality, null),
           audioCaptureDefaults: initialAudioOpts,
         };
 
@@ -3744,21 +3770,34 @@ function createMediaStore() {
       update((s) => ({ ...s, viewerDataSaver: enabled }));
     },
 
+    setViewerVideoQuality(pref: ViewerVideoQualityPref) {
+      saveViewerVideoQualityPref(pref);
+      update((s) => ({ ...s, viewerVideoQuality: pref }));
+    },
+
     async setCameraQuality(preset: CameraQualityPreset) {
+      const normalized = normalizeWebcamProfile(preset);
       const prev = get({ subscribe });
-      const nextTier = initialTierForPreset(preset);
-      saveCameraQualityPref(preset);
+      const prevSpec = WEBCAM_PROFILES[prev.cameraQuality];
+      const nextSpec = WEBCAM_PROFILES[normalized];
+      const nextTier = initialTierForPreset(normalized);
+      saveCameraQualityPref(normalized);
       camCounters = createAdaptationCounters();
-      update(s => ({ ...s, cameraQuality: preset, activeCameraTier: nextTier }));
+      update(s => ({ ...s, cameraQuality: normalized, activeCameraTier: nextTier }));
 
       const r = room;
       if (!r || !r.localParticipant?.isCameraEnabled) return;
 
       const pub = r.localParticipant.getTrackPublication(Track.Source.Camera);
-      const capHeight = (pub?.track?.mediaStreamTrack?.getSettings?.() as MediaTrackSettings | undefined)?.height;
-      // Upgrading out of manual 360p capture requires restarting the capture track at 720p
-      if (prev.cameraQuality === 'low' && preset !== 'low' && capHeight && capHeight <= 400) {
+      const msTrack = pub?.track?.mediaStreamTrack;
+      const needsRepublish =
+        prevSpec.simulcast !== nextSpec.simulcast ||
+        prevSpec.height !== nextSpec.height ||
+        prevSpec.fps !== nextSpec.fps;
+
+      if (needsRepublish) {
         if (pub?.track) {
+          try { pub.track.stop(); } catch { /* best effort */ }
           await r.localParticipant.unpublishTrack(pub.track).catch(() => {});
         }
         await enableCamera().catch((err) => {
@@ -3768,6 +3807,9 @@ function createMediaStore() {
         return;
       }
 
+      if (msTrack && 'contentHint' in msTrack) {
+        try { msTrack.contentHint = nextSpec.contentHint; } catch { /* unsupported */ }
+      }
       await applyCameraTierToActiveSender(r, nextTier);
     },
 
@@ -3781,8 +3823,9 @@ function createMediaStore() {
           try {
             const s = await settingsApi.get().catch(() => null);
             if (room || joinSeq !== previewStartGen) return;
+            const profileId = get({ subscribe }).cameraQuality;
             const constraints: MediaStreamConstraints = {
-              video: s?.videoDeviceId ? { deviceId: { exact: s.videoDeviceId } } : { ...CAMERA_RESOLUTION },
+              video: buildWebcamMediaTrackConstraints(profileId, s?.videoDeviceId ?? null),
               audio: false,
             };
             let nextStream: MediaStream;
@@ -3793,7 +3836,7 @@ function createMediaStore() {
               if (!s?.videoDeviceId) throw err;
               console.warn('[camera] preview deviceId failed, retrying with default camera:', err);
               nextStream = await navigator.mediaDevices.getUserMedia({
-                video: { ...CAMERA_RESOLUTION },
+                video: buildWebcamMediaTrackConstraints(profileId, null),
                 audio: false,
               });
             }
@@ -3872,6 +3915,8 @@ function createMediaStore() {
           contentHint: effectiveContentHint({ fps: frameRate }),
           audio: includeAudio,
           adaptive: savedQuality.adaptive,
+          codec: savedQuality.codec,
+          simulcast: savedQuality.simulcast === true,
         };
         const contentHint = effectiveQuality.contentHint;
         screenCounters = createAdaptationCounters(Date.now());

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Velavox",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "identifier": "com.ldchat.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -21,7 +21,7 @@
         "transparent": false,
         "resizable": true,
         "center": true,
-        "additionalBrowserArgs": "--auto-select-desktop-capture-source=Entire screen --auto-accept-this-tab-capture --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+        "additionalBrowserArgs": "--auto-select-desktop-capture-source=Entire screen --auto-accept-this-tab-capture --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --ignore-gpu-blocklist --enable-accelerated-video-decode --enable-accelerated-video-encode --enable-features=MediaFoundationD3D11VideoCapture"
       }
     ],
     "security": {

@@ -10,6 +10,8 @@ export interface ScreenShareQuality {
   audio: boolean;
   adaptive: boolean;
   codec?: ScreenShareCodecPref;
+  /** Optional dual-layer simulcast (adds a 720p30 lower layer for weak viewers on 1080p/source). */
+  simulcast?: boolean;
 }
 
 const STORAGE_KEY = 'ldchat_screen_quality';
@@ -45,6 +47,7 @@ export const DEFAULT_SCREEN_SHARE_QUALITY: ScreenShareQuality = {
   audio: true,
   adaptive: true,
   codec: 'auto',
+  simulcast: false,
 };
 
 function normalizeCodec(raw: unknown): ScreenShareCodecPref {
@@ -112,6 +115,7 @@ export function loadScreenShareQuality(): ScreenShareQuality {
       audio: parsed.audio !== false,
       adaptive: parsed.adaptive !== false,
       codec: normalizeCodec(parsed.codec),
+      simulcast: parsed.simulcast === true,
     };
   } catch {
     return { ...DEFAULT_SCREEN_SHARE_QUALITY };
@@ -128,6 +132,7 @@ export function saveScreenShareQuality(quality: ScreenShareQuality): void {
       audio: quality.audio !== false,
       adaptive: quality.adaptive !== false,
       codec: normalizeCodec(quality.codec),
+      simulcast: quality.simulcast === true,
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
   } catch { /* storage may be unavailable */ }
@@ -149,13 +154,13 @@ export function screenShareMaxBitrate(
   fps: ScreenShareFps
 ): number {
   if (resolution === 'source') {
-    return fps >= 60 ? 8_500_000 : fps >= 30 ? 5_500_000 : 2_800_000;
+    return fps >= 60 ? 12_000_000 : fps >= 30 ? 6_500_000 : 2_800_000;
   }
   if (resolution === '1080p') {
-    return fps >= 60 ? 7_000_000 : fps >= 30 ? 4_500_000 : 2_200_000;
+    return fps >= 60 ? 8_000_000 : fps >= 30 ? 5_000_000 : 2_200_000;
   }
   if (resolution === '720p') {
-    return fps >= 60 ? 4_000_000 : fps >= 30 ? 2_500_000 : 1_200_000;
+    return fps >= 60 ? 4_200_000 : fps >= 30 ? 2_500_000 : 1_200_000;
   }
   return fps >= 60 ? 1_800_000 : fps >= 30 ? 1_200_000 : 700_000;
 }

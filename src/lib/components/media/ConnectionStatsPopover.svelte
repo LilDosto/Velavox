@@ -197,6 +197,10 @@
           <span class="veil-rtc-v mono">{stats.inboundVideo.codec ?? '—'}</span>
         </div>
         <div class="veil-rtc-row">
+          <span class="veil-rtc-k">Çözücü</span>
+          <span class="veil-rtc-v mono">{stats.inboundVideo.decoderImplementation ?? '—'}</span>
+        </div>
+        <div class="veil-rtc-row">
           <span class="veil-rtc-k">Çözünürlük</span>
           <span class="veil-rtc-v mono">{formatResFps(stats.inboundVideo)}</span>
         </div>

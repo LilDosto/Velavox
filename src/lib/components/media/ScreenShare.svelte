@@ -3,7 +3,10 @@
   import { ParticipantEvent, RoomEvent, Track, VideoQuality } from 'livekit-client';
   import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
-  import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
+  import {
+    resolveSubscriberVideoQuality,
+    type ViewerVideoQualityPref,
+  } from '$lib/utils/mediaAdaptation';
   import {
     loadHideLocalScreenPreview,
     saveHideLocalScreenPreview,
@@ -58,6 +61,14 @@
   let objectFit = $state<'contain' | 'cover'>('contain');
   let ctxMenu = $state<{ x: number; y: number } | null>(null);
   let localPreviewHidden = $state(loadHideLocalScreenPreview());
+  let streamQualityOverride = $state<ViewerVideoQualityPref>('auto');
+
+  const VIEWER_QUALITY_OPTIONS: Array<{ value: ViewerVideoQualityPref; label: string }> = [
+    { value: 'auto', label: 'Otomatik' },
+    { value: 'high', label: 'Yüksek' },
+    { value: 'medium', label: 'Orta' },
+    { value: 'low', label: 'Düşük' },
+  ];
 
   function toggleLocalPreview() {
     localPreviewHidden = !localPreviewHidden;
@@ -94,11 +105,14 @@
   function syncScreenSubscriberQuality(pub: TrackPublication | undefined) {
     if (!pub || isLocal || !pub.isSubscribed || pub.isMuted) return;
     const remotePub = pub as RemoteTrackPublication;
+    const effectiveViewerPref: ViewerVideoQualityPref =
+      streamQualityOverride !== 'auto' ? streamQualityOverride : media.viewerVideoQuality;
     const desired = resolveSubscriberVideoQuality({
       focused,
       compact,
       isPiP: false,
       viewerDataSaver: media.viewerDataSaver,
+      viewerQualityPref: effectiveViewerPref,
       connectionQuality: media.connectionQuality,
       isScreenShare: true,
     });
@@ -207,6 +221,8 @@
     void focused;
     void compact;
     void media.viewerDataSaver;
+    void media.viewerVideoQuality;
+    void streamQualityOverride;
     void media.connectionQuality;
     if (isLocal || !participant) return;
     syncScreenSubscriberQuality(participant.getTrackPublication(Track.Source.ScreenShare));
@@ -675,6 +691,25 @@
           <Icon name={streamVolume === 0 ? 'volume' : 'volume-x'} size={14} />
           <span>{streamVolume === 0 ? 'Yayın Sesini Aç' : 'Yayın Sesini Sustur'}</span>
         </button>
+
+        <div class="veil-ctx-sep" role="separator"></div>
+        <div class="veil-ctx-vol-block">
+          <div class="veil-ctx-vol-header">
+            <span class="veil-ctx-vol-label">İzleme Kalitesi</span>
+          </div>
+          <div class="veil-ctx-quality-row">
+            {#each VIEWER_QUALITY_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                class="veil-ctx-q-btn"
+                class:active={streamQualityOverride === opt.value}
+                onclick={() => { streamQualityOverride = opt.value; ctxMenu = null; }}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
 
         <div class="veil-ctx-sep" role="separator"></div>
       {:else}
@@ -1153,6 +1188,30 @@
     accent-color: var(--veil-brand, #7c3aed);
     cursor: pointer;
     margin: 0;
+  }
+
+  .veil-ctx-quality-row {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    margin-top: 4px;
+  }
+
+  .veil-ctx-q-btn {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.05);
+    color: #cbd5e1;
+    border-radius: 6px;
+    padding: 4px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .veil-ctx-q-btn.active {
+    background: var(--veil-brand, #7c3aed);
+    border-color: var(--veil-brand, #7c3aed);
+    color: #fff;
   }
 
   .veil-ctx-item {

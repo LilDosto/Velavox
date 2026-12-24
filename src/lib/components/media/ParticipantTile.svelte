@@ -432,6 +432,7 @@
           compact,
           isPiP: false,
           viewerDataSaver: media.viewerDataSaver,
+          viewerQualityPref: media.viewerVideoQuality,
           connectionQuality: media.connectionQuality,
           isScreenShare: false,
         });
@@ -445,6 +446,7 @@
     void focused;
     void compact;
     void media.viewerDataSaver;
+    void media.viewerVideoQuality;
     void media.connectionQuality;
     if (isLocal) return;
     syncSubscriberQuality(cameraPublication(participant, room));

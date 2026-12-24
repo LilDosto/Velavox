@@ -17,7 +17,7 @@ describe('mediaAdaptation', () => {
     expect(opts.backupCodec).toBe(false);
     expect(opts.videoCodec).toBe('h264');
     expect(opts.videoEncoding).toBeUndefined();
-    expect(opts.screenShareEncoding).toEqual({ maxBitrate: 7_000_000, maxFramerate: 60 });
+    expect(opts.screenShareEncoding).toEqual({ maxBitrate: 8_000_000, maxFramerate: 60 });
     expect(opts.degradationPreference).toBe('maintain-framerate');
 
     const midOpts = buildScreenSharePublishOptions({ resolution: '720p', fps: 30 }, 'vp8');

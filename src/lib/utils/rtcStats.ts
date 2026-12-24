@@ -27,6 +27,7 @@ export interface VideoStreamDiag {
   direction: 'outbound' | 'inbound';
   codec: string | null;
   encoderImplementation: string | null;
+  decoderImplementation: string | null;
   width: number | null;
   height: number | null;
   fps: number | null;
@@ -315,10 +316,19 @@ export function extractVideoStreamDiag(
   const codec =
     typeof best.codecId === 'string' ? (codecs.get(best.codecId) ?? null) : null;
 
-  const rawImpl =
-    direction === 'outbound' ? best.encoderImplementation : best.decoderImplementation;
   const encoderImplementation =
-    typeof rawImpl === 'string' && rawImpl.trim().length > 0 ? rawImpl.trim() : null;
+    direction === 'outbound' &&
+    typeof best.encoderImplementation === 'string' &&
+    best.encoderImplementation.trim().length > 0
+      ? best.encoderImplementation.trim()
+      : null;
+
+  const decoderImplementation =
+    direction === 'inbound' &&
+    typeof best.decoderImplementation === 'string' &&
+    best.decoderImplementation.trim().length > 0
+      ? best.decoderImplementation.trim()
+      : null;
 
   const qualityLimitationReason =
     direction === 'outbound' && typeof best.qualityLimitationReason === 'string'
@@ -342,6 +352,7 @@ export function extractVideoStreamDiag(
     direction,
     codec,
     encoderImplementation,
+    decoderImplementation,
     width,
     height,
     fps,

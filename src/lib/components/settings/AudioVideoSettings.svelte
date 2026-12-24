@@ -9,7 +9,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { soundboardState, setIncomingGain } from '$lib/stores/soundboard';
-  import { mediaStore, CAMERA_QUALITY_OPTIONS, type CameraQualityPreset } from '$lib/stores/media';
+  import { mediaStore } from '$lib/stores/media';
   import {
     settingsPrefs,
     type AvSubsystem,
@@ -470,6 +470,20 @@
   let defaultScreenCodec = $state<ScreenShareCodecPref>(
     loadScreenShareQuality().codec ?? 'auto'
   );
+  let defaultScreenSimulcast = $state<boolean>(
+    loadScreenShareQuality().simulcast === true
+  );
+
+  function onDefaultScreenSimulcastChange(enabled: boolean) {
+    defaultScreenSimulcast = enabled;
+    const prev = loadScreenShareQuality();
+    saveScreenShareQuality({ ...prev, simulcast: enabled });
+    toastStore.success(
+      enabled
+        ? 'Ekran paylaşımında çoklu kalite katmanı (Simulcast) açıldı (yeni paylaşımda geçerli olur).'
+        : 'Ekran paylaşımında tek akış modu etkinleştirildi.',
+    );
+  }
 
   function onDefaultScreenCodecChange(val: string) {
     const codec = (val === 'h264' || val === 'vp8' || val === 'vp9' ? val : 'auto') as ScreenShareCodecPref;
@@ -543,6 +557,8 @@
     void mediaStore.applyScreenShareQuality(defaultQuality);
     defaultQualityKey = qualityToKey(defaultQuality.resolution, defaultQuality.fps);
     defaultScreenCodec = defaultQuality.codec ?? 'auto';
+    defaultScreenSimulcast = defaultQuality.simulcast === true;
+    mediaStore.setViewerVideoQuality('auto');
     settingsPrefs.resetAudioVideoPrefs();
     void mediaStore.applyAudioProcessingSettings();
     toastStore.success('Tüm Ses ve Görüntü ayarları varsayılana sıfırlandı.');
@@ -862,20 +878,6 @@
       </div>
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kamera Kalitesi</div>
-          <div class="veil-settings-row-desc">
-            {CAMERA_QUALITY_OPTIONS.find((o) => o.value === $mediaStore.cameraQuality)?.desc ?? ''}
-          </div>
-        </div>
-        <VeilSelect
-          options={CAMERA_QUALITY_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
-          value={$mediaStore.cameraQuality}
-          label="Kamera Kalitesi"
-          onChange={(v) => void mediaStore.setCameraQuality(v as CameraQualityPreset)}
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Kamerayı Aynala (Ters Çevir)</div>
           <div class="veil-settings-row-desc">Kamera görüntüsünü ayna gibi yatay çevirir. Kapalıyken düz görünür.</div>
         </div>
@@ -924,19 +926,30 @@
         </div>
         <VeilSelect
           options={[
-            { value: 'source60', label: 'Kaynak · 60 FPS (En Yüksek)' },
-            { value: 'source30', label: 'Kaynak · 30 FPS (Net Masaüstü)' },
-            { value: '1080p60', label: '1080p · 60 FPS (Akıcı Oyun)' },
-            { value: '1080p30', label: '1080p · 30 FPS (Dengeli — Önerilen)' },
-            { value: '720p60', label: '720p · 60 FPS (Akıcı HD)' },
-            { value: '720p30', label: '720p · 30 FPS (Orta Hat)' },
-            { value: '720p15', label: '720p · 15 FPS (Sunum / Kod)' },
-            { value: '480p30', label: '480p · 30 FPS (Düşük Bant)' },
-            { value: '480p15', label: '480p · 15 FPS (Tasarruf)' },
+            { value: 'source60', label: 'Ultra · Kaynak 60 FPS (12 Mbps)' },
+            { value: 'source30', label: 'Kaynak · 30 FPS (6.5 Mbps)' },
+            { value: '1080p60', label: 'Full HD Akıcı · 1080p 60 FPS (8.0 Mbps)' },
+            { value: '1080p30', label: 'Full HD · 1080p 30 FPS (5.0 Mbps — Önerilen)' },
+            { value: '720p60', label: 'Akıcı HD · 720p 60 FPS (4.2 Mbps)' },
+            { value: '720p30', label: 'Dengeli · 720p 30 FPS (2.5 Mbps)' },
+            { value: '720p15', label: 'Tasarruf · 720p 15 FPS (1.2 Mbps)' },
+            { value: '480p30', label: 'Düşük Bant · 480p 30 FPS (1.2 Mbps)' },
+            { value: '480p15', label: 'En Düşük · 480p 15 FPS (700 kbps)' },
           ]}
           value={defaultQualityKey}
           label="Yayın Kalitesi"
           onChange={onDefaultQualityChange}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Çoklu Kalite Katmanı (Simulcast)</div>
+          <div class="veil-settings-row-desc">Güçlü PC/internetle 1080p/Ultra yayınlarken zayıf izleyiciler için ek 720p30 alt katmanı gönderir. Varsayılan kapalıdır.</div>
+        </div>
+        <Toggle
+          checked={defaultScreenSimulcast}
+          onChange={onDefaultScreenSimulcastChange}
+          label="Ekran paylaşımı simulcast"
         />
       </div>
       <div class="veil-settings-row">
@@ -954,6 +967,23 @@
           value={defaultScreenCodec}
           label="Ekran Paylaşımı Codec'i"
           onChange={onDefaultScreenCodecChange}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">İzleyici Video Kalitesi</div>
+          <div class="veil-settings-row-desc">Başkalarının kamera ve ekran paylaşımlarını izlerken kullanılacak varsayılan katman.</div>
+        </div>
+        <VeilSelect
+          options={[
+            { value: 'auto', label: 'Otomatik (Hatta Uyumlu — Önerilen)' },
+            { value: 'high', label: 'Yüksek (En Net Katman)' },
+            { value: 'medium', label: 'Orta (Dengeli)' },
+            { value: 'low', label: 'Düşük (Tasarruf / Yavaş Hat)' },
+          ]}
+          value={$mediaStore.viewerVideoQuality}
+          label="İzleyici Video Kalitesi"
+          onChange={(v) => mediaStore.setViewerVideoQuality(v as 'auto' | 'high' | 'medium' | 'low')}
         />
       </div>
       <div class="veil-settings-row">

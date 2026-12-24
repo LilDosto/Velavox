@@ -25,6 +25,7 @@ describe('screenShareQuality', () => {
       audio: true,
       adaptive: true,
       codec: 'auto',
+      simulcast: false,
     });
   });
 
@@ -44,7 +45,7 @@ describe('screenShareQuality', () => {
     expect(opts1080p60.backupCodec).toBe(false);
     expect(opts1080p60.videoCodec).toBe('h264');
     expect(opts1080p60.screenShareEncoding).toEqual({
-      maxBitrate: 7_000_000,
+      maxBitrate: 8_000_000,
       maxFramerate: 60,
     });
     expect(opts1080p60.degradationPreference).toBe('maintain-framerate');
@@ -88,6 +89,7 @@ describe('screenShareQuality', () => {
         direction: 'outbound' as const,
         codec: 'H264',
         encoderImplementation: 'MediaFoundation',
+        decoderImplementation: null,
         width: 1920,
         height: 1080,
         fps: 60,
@@ -122,20 +124,24 @@ describe('screenShareQuality', () => {
 
     expect(screenShareMaxBitrate('480p', 15)).toBe(700_000);
     expect(screenShareMaxBitrate('720p', 30)).toBe(2_500_000);
-    expect(screenShareMaxBitrate('720p', 60)).toBe(4_000_000);
-    expect(screenShareMaxBitrate('1080p', 30)).toBe(4_500_000);
-    expect(screenShareMaxBitrate('1080p', 60)).toBe(7_000_000);
-    expect(screenShareMaxBitrate('source', 60)).toBe(8_500_000);
+    expect(screenShareMaxBitrate('720p', 60)).toBe(4_200_000);
+    expect(screenShareMaxBitrate('1080p', 30)).toBe(5_000_000);
+    expect(screenShareMaxBitrate('1080p', 60)).toBe(8_000_000);
+    expect(screenShareMaxBitrate('source', 60)).toBe(12_000_000);
     expect(qualityLabel({ ...DEFAULT_SCREEN_SHARE_QUALITY, resolution: 'source', fps: 15 })).toBe('Kaynak • 15 FPS');
   });
 
-  it('configures WebView2 background/occlusion unthrottling flags in tauri.conf.json', () => {
+  it('configures WebView2 background/occlusion and GPU hardware encode/decode flags in tauri.conf.json', () => {
     const confPath = resolve(process.cwd(), 'src-tauri/tauri.conf.json');
     const conf = JSON.parse(readFileSync(confPath, 'utf8'));
     const args: string = conf.app.windows[0].additionalBrowserArgs ?? '';
     expect(args).toContain('--disable-background-timer-throttling');
     expect(args).toContain('--disable-backgrounding-occluded-windows');
     expect(args).toContain('--disable-renderer-backgrounding');
+    expect(args).toContain('--ignore-gpu-blocklist');
+    expect(args).toContain('--enable-accelerated-video-decode');
+    expect(args).toContain('--enable-accelerated-video-encode');
+    expect(args).toContain('MediaFoundationD3D11VideoCapture');
     expect(conf.identifier).toBe('com.ldchat.desktop');
   });
 

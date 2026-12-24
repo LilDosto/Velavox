@@ -15,6 +15,7 @@ import {
 
 export type UplinkTier = 'ultraLow' | 'low' | 'balanced' | 'high';
 export type LiveConnectionQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
+export type ViewerVideoQualityPref = 'auto' | 'high' | 'medium' | 'low';
 
 export interface SenderStatsSample {
   bandwidthLimited: boolean;
@@ -124,27 +125,34 @@ export function computeScreenShareLowerLayer(
 }
 
 /**
- * Screen share single-stream hardware-friendly publish options.
- * - Uses `simulcast: false` + `backupCodec: false` to eliminate dual-encode and
- *   dual SFrame E2EE worker overhead while preventing viewers from getting trapped
- *   on a low 540p simulcast layer.
+ * Screen share publish options.
+ * - Defaults to `simulcast: false` + `backupCodec: false` for minimal GPU/E2EE
+ *   overhead and sharpest single-stream clarity.
+ * - When `quality.simulcast === true` on 1080p/source shares, adds a 720p30
+ *   (~1.8 Mbps) lower layer so weak-connection viewers never stall.
  * - Sets `screenShareEncoding` (NOT `videoEncoding` — fixing livekit-client ignoring
  *   `videoEncoding` for ScreenShare and defaulting to 15 FPS).
  */
 export function buildScreenSharePublishOptions(
-  quality: Pick<ScreenShareQuality, 'resolution' | 'fps'>,
+  quality: Pick<ScreenShareQuality, 'resolution' | 'fps' | 'simulcast'>,
   codec: VideoCodec = 'h264',
 ): TrackPublishOptions {
   const maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
+  const enableSimulcast =
+    quality.simulcast === true &&
+    (quality.resolution === '1080p' || quality.resolution === 'source');
 
   return {
-    simulcast: false,
+    simulcast: enableSimulcast,
     backupCodec: false,
     videoCodec: codec,
     screenShareEncoding: {
       maxBitrate,
       maxFramerate: quality.fps,
     },
+    ...(enableSimulcast
+      ? { screenShareSimulcastLayers: [new VideoPreset(1280, 720, 1_800_000, 30)] }
+      : {}),
     degradationPreference: effectiveDegradationPreference(quality),
   };
 }
@@ -436,17 +444,22 @@ export function extractSenderStatsSample(
 }
 
 /**
- * Determine optimal subscribed video layer based on layout visibility, PiP state,
- * connection health, and user Data Saver preference.
+ * Determine optimal subscribed video layer based on manual viewer override,
+ * layout visibility, PiP state, connection health, and user Data Saver preference.
  */
 export function resolveSubscriberVideoQuality(opts: {
   focused: boolean;
   compact: boolean;
   isPiP: boolean;
   viewerDataSaver: boolean;
+  viewerQualityPref?: ViewerVideoQualityPref;
   connectionQuality: LiveConnectionQuality;
   isScreenShare: boolean;
 }): VideoQuality {
+  if (opts.viewerQualityPref === 'high') return VideoQuality.HIGH;
+  if (opts.viewerQualityPref === 'medium') return VideoQuality.MEDIUM;
+  if (opts.viewerQualityPref === 'low') return VideoQuality.LOW;
+
   if (opts.isPiP) {
     return VideoQuality.LOW;
   }

@@ -114,6 +114,7 @@ function videoDiagEqual(
   return (
     a.codec === b.codec &&
     a.encoderImplementation === b.encoderImplementation &&
+    a.decoderImplementation === b.decoderImplementation &&
     a.width === b.width &&
     a.height === b.height &&
     a.fps === b.fps &&
