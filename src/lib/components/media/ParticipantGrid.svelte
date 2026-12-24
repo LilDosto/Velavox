@@ -701,13 +701,12 @@
     align-items: center;
     gap: 6px;
     padding: 5px 11px;
-    background: rgba(10, 12, 20, 0.82);
+    background: rgba(10, 12, 20, 0.88);
     color: #fff;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-full, 9999px);
     font-size: var(--text-xs, 12px);
     font-weight: 600;
-    backdrop-filter: blur(10px);
     pointer-events: auto;
     min-width: 0;
   }
@@ -733,14 +732,13 @@
     gap: 6px;
     height: 32px;
     padding: 0 11px;
-    background: rgba(10, 12, 20, 0.82);
+    background: rgba(10, 12, 20, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-md, 8px);
     color: #f1f5f9;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    backdrop-filter: blur(10px);
     transition: background 0.15s ease, border-color 0.15s ease;
     white-space: nowrap;
   }
@@ -762,13 +760,12 @@
     padding: 0;
     border-radius: 9999px;
     border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(14, 17, 24, 0.82);
+    background: rgba(14, 17, 24, 0.88);
     color: #e5e7eb;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    backdrop-filter: blur(8px);
     opacity: 0.82;
     transition: opacity 0.18s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, bottom 0.18s ease;
   }

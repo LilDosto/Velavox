@@ -3,7 +3,7 @@
   import { mediaStore } from '$lib/stores/media';
   import { mediaStatsStore } from '$lib/stores/mediaLiveState';
   import { computePopoverPosition } from '$lib/utils/popoverPosition';
-  import type { VideoStreamDiag } from '$lib/utils/rtcStats';
+  import { isSoftwareCpuBottleneck, type VideoStreamDiag } from '$lib/utils/rtcStats';
 
   let {
     open = false,
@@ -155,6 +155,15 @@
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Codec</span>
           <span class="veil-rtc-v mono">{stats.outboundVideo.codec ?? '—'}</span>
+        </div>
+        <div class="veil-rtc-row">
+          <span class="veil-rtc-k">Kodlayıcı</span>
+          <span
+            class="veil-rtc-v mono"
+            class:warn={isSoftwareCpuBottleneck(stats.outboundVideo)}
+          >
+            {stats.outboundVideo.encoderImplementation ?? '—'}
+          </span>
         </div>
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Çözünürlük</span>

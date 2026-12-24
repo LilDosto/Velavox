@@ -20,6 +20,7 @@
     effectiveContentHint,
     loadScreenShareQuality,
     saveScreenShareQuality,
+    type ScreenShareCodecPref,
     type ScreenShareFps,
     type ScreenShareResolution,
   } from '$lib/utils/screenShareQuality';
@@ -466,6 +467,19 @@
       return qualityToKey(q.resolution, q.fps);
     })()
   );
+  let defaultScreenCodec = $state<ScreenShareCodecPref>(
+    loadScreenShareQuality().codec ?? 'auto'
+  );
+
+  function onDefaultScreenCodecChange(val: string) {
+    const codec = (val === 'h264' || val === 'vp8' || val === 'vp9' ? val : 'auto') as ScreenShareCodecPref;
+    defaultScreenCodec = codec;
+    const prev = loadScreenShareQuality();
+    const next = { ...prev, codec };
+    saveScreenShareQuality(next);
+    const label = codec === 'auto' ? 'Otomatik' : codec.toUpperCase();
+    toastStore.success(`Ekran paylaşımı codec tercihi ${label} olarak kaydedildi (yeni paylaşımda geçerli olur).`);
+  }
 
   function onDefaultQualityChange(val: string) {
     defaultQualityKey = val;
@@ -528,6 +542,7 @@
     saveScreenShareQuality(defaultQuality);
     void mediaStore.applyScreenShareQuality(defaultQuality);
     defaultQualityKey = qualityToKey(defaultQuality.resolution, defaultQuality.fps);
+    defaultScreenCodec = defaultQuality.codec ?? 'auto';
     settingsPrefs.resetAudioVideoPrefs();
     void mediaStore.applyAudioProcessingSettings();
     toastStore.success('Tüm Ses ve Görüntü ayarları varsayılana sıfırlandı.');
@@ -922,6 +937,23 @@
           value={defaultQualityKey}
           label="Yayın Kalitesi"
           onChange={onDefaultQualityChange}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ekran Paylaşımı Codec'i</div>
+          <div class="veil-settings-row-desc">Otomatik donanım H.264 dener; oyun sırasında donma/CPU kısıtlaması yaşarsan VP8 veya VP9 seçebilirsin.</div>
+        </div>
+        <VeilSelect
+          options={[
+            { value: 'auto', label: 'Otomatik (Önerilen)' },
+            { value: 'h264', label: 'H.264 (Donanım)' },
+            { value: 'vp8', label: 'VP8 (Hafif / Uyumlu)' },
+            { value: 'vp9', label: 'VP9 (Yüksek Verimlilik)' },
+          ]}
+          value={defaultScreenCodec}
+          label="Ekran Paylaşımı Codec'i"
+          onChange={onDefaultScreenCodecChange}
         />
       </div>
       <div class="veil-settings-row">

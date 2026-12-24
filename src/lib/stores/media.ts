@@ -37,6 +37,7 @@ import {
   effectiveDegradationPreference,
   loadScreenShareQuality,
   resolutionToCapture,
+  resolveScreenShareCodecOrder,
   saveScreenShareQuality,
   screenShareMaxBitrate,
   type ScreenShareQuality as ScreenSharePreset,
@@ -58,6 +59,7 @@ import {
   createRttSmoother,
   extractActiveCandidatePairStats,
   extractVideoStreamDiag,
+  isSoftwareCpuBottleneck,
   pushRttSample,
   type BitrateCounterSnapshot,
   type RttSmootherState,
@@ -1443,6 +1445,7 @@ function createMediaStore() {
   }
 
   let latencyProbeInFlight = false;
+  let softwareEncoderWarned = false;
   let rttSmoother: RttSmootherState = createRttSmoother();
   let diagBitrateCounters = new Map<string, BitrateCounterSnapshot>();
 
@@ -1526,6 +1529,12 @@ function createMediaStore() {
         const screenPub = r.localParticipant?.getTrackPublication(Track.Source.ScreenShare);
         const screenSender = (screenPub?.track as { sender?: RTCRtpSender } | undefined)?.sender;
         if (stNow.isScreenSharing && screenPub?.track && !screenPub.isMuted && screenSender) {
+          if (!softwareEncoderWarned && isSoftwareCpuBottleneck(outboundVideo)) {
+            softwareEncoderWarned = true;
+            toastStore.warning(
+              `Yazılımsal kodlayıcı (${outboundVideo?.encoderImplementation ?? 'CPU'}) yüksek CPU nedeniyle yayını kısıtlıyor. Ses ve Görüntü > Yayın Codec ayarından VP8/VP9 deneyebilirsin.`,
+            );
+          }
           const screenPreset = loadScreenShareQuality();
           if (screenPreset.adaptive !== false) {
             const screenStats = await screenSender.getStats().catch(() => pubStats);
@@ -3909,10 +3918,12 @@ function createMediaStore() {
           return;
         }
 
+        const codecOrder = resolveScreenShareCodecOrder(savedQuality.codec);
         const videoPublishOpts: TrackPublishOptions = {
           source: Track.Source.ScreenShare,
-          ...buildScreenSharePublishOptions(effectiveQuality, 'h264'),
+          ...buildScreenSharePublishOptions(effectiveQuality, codecOrder[0]),
         };
+        softwareEncoderWarned = false;
 
         const publishPromises: Promise<unknown>[] = [];
         for (const localTrack of createdTracks) {
@@ -3952,14 +3963,14 @@ function createMediaStore() {
             };
             publishPromises.push(
               lp.publishTrack(localTrack, videoPublishOpts).catch((codecErr) => {
-                // Fallback to VP9 then VP8 when hardware H.264 cannot publish on this device.
+                // Fallback through remaining codecs when preferred hardware codec cannot publish.
                 return lp.publishTrack(localTrack, {
                   source: Track.Source.ScreenShare,
-                  ...buildScreenSharePublishOptions(effectiveQuality, 'vp9'),
+                  ...buildScreenSharePublishOptions(effectiveQuality, codecOrder[1]),
                 }).catch(() =>
                   lp.publishTrack(localTrack, {
                     source: Track.Source.ScreenShare,
-                    ...buildScreenSharePublishOptions(effectiveQuality, 'vp8'),
+                    ...buildScreenSharePublishOptions(effectiveQuality, codecOrder[2]),
                   }).catch(() => {
                     throw codecErr;
                   })
@@ -3974,6 +3985,9 @@ function createMediaStore() {
           await stopCreatedTracks();
           return;
         }
+        // Immediately enforce RTCRtpSender degradationPreference + maxBitrate + maxFramerate
+        // so Chromium honors `balanced` / `maintain-framerate` from frame 1.
+        await applyScreenShareTierToActiveSender(room, 'high', effectiveQuality);
         if (includeAudio) {
           await setScreenAudioSenderBitrate(room, screenShareAudioBitrateForTier('high'));
         }

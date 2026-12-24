@@ -105,14 +105,53 @@ export function onMediaStoreLoaded(cb: (store: MediaStoreBridge) => void): () =>
   };
 }
 
+function videoDiagEqual(
+  a: WebRtcDiagnostics['outboundVideo'],
+  b: WebRtcDiagnostics['outboundVideo'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.codec === b.codec &&
+    a.encoderImplementation === b.encoderImplementation &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.fps === b.fps &&
+    a.bitrateKbps === b.bitrateKbps &&
+    a.packetLossPct === b.packetLossPct &&
+    a.qualityLimitationReason === b.qualityLimitationReason
+  );
+}
+
+function areWebRtcDiagnosticsEqual(
+  a: WebRtcDiagnostics | null,
+  b: WebRtcDiagnostics | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.rttMs === b.rttMs &&
+    a.protocol === b.protocol &&
+    a.candidateType === b.candidateType &&
+    a.availableOutgoingKbps === b.availableOutgoingKbps &&
+    videoDiagEqual(a.outboundVideo, b.outboundVideo) &&
+    videoDiagEqual(a.inboundVideo, b.inboundVideo)
+  );
+}
+
 export function updateMediaStats(
   latencyMs: number | null,
   webrtcStats: WebRtcDiagnostics | null,
 ): void {
-  mediaStatsStore.update((prev) => ({
-    latencyMs: latencyMs !== null ? latencyMs : prev.latencyMs,
+  const prev = get(mediaStatsStore);
+  const nextLatency = latencyMs !== null ? latencyMs : prev.latencyMs;
+  if (prev.latencyMs === nextLatency && areWebRtcDiagnosticsEqual(prev.webrtcStats, webrtcStats)) {
+    return;
+  }
+  mediaStatsStore.set({
+    latencyMs: nextLatency,
     webrtcStats,
-  }));
+  });
 }
 
 export function setMediaLatencyHint(latencyMs: number | null): void {

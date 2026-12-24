@@ -4,6 +4,10 @@
   import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
   import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
+  import {
+    loadHideLocalScreenPreview,
+    saveHideLocalScreenPreview,
+  } from '$lib/utils/screenShareQuality';
   import Icon from '../ui/Icon.svelte';
 
   let {
@@ -53,6 +57,12 @@
   let localCssFullscreen = $state(false);
   let objectFit = $state<'contain' | 'cover'>('contain');
   let ctxMenu = $state<{ x: number; y: number } | null>(null);
+  let localPreviewHidden = $state(loadHideLocalScreenPreview());
+
+  function toggleLocalPreview() {
+    localPreviewHidden = !localPreviewHidden;
+    saveHideLocalScreenPreview(localPreviewHidden);
+  }
 
   const isFullscreenActive = $derived(
     onToggleFullscreen ? isStageFullscreen : (localNativeFullscreen || localCssFullscreen)
@@ -206,6 +216,7 @@
     const el = videoEl;
     const p = participant;
     const currentRoom = room;
+    const previewHidden = isLocal && localPreviewHidden;
     if (!el || !p) {
       isSharingActive = false;
       streamPaused = false;
@@ -256,6 +267,16 @@
       hasScreenAudio = Boolean(!isLocal && audioPub?.track && audioPub.isSubscribed && !audioPub.isMuted);
 
       if (canAttach && track) {
+        if (previewHidden) {
+          if (attachedTrackRef) {
+            try { attachedTrackRef.detach(el); } catch { /* best effort */ }
+            attachedTrackRef = null;
+            attachedSid = null;
+          }
+          try { el.pause(); } catch { /* best effort */ }
+          el.srcObject = null;
+          return;
+        }
         const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
         const alreadyAttached = attachedSid !== null && attachedSid === sid && attachedTrackRef === track;
         if (!alreadyAttached) {
@@ -445,7 +466,7 @@
 >
   <video
     class="veil-screen-video"
-    class:hidden={!isSharingActive}
+    class:hidden={!isSharingActive || (isLocal && localPreviewHidden)}
     style:object-fit={focused ? objectFit : 'contain'}
     bind:this={videoEl}
     aria-label="Paylaşılan ekran"
@@ -455,6 +476,25 @@
   ></video>
 
   {#if isSharingActive}
+    {#if isLocal && localPreviewHidden}
+      <div class="veil-screen-preview-paused">
+        <div class="veil-screen-empty-icon" aria-hidden="true">
+          <Icon name="eye-off" size={compact ? 20 : 28} />
+        </div>
+        {#if !compact}
+          <p class="veil-screen-preview-title">Ekranın paylaşılıyor · Önizleme gizli</p>
+          <span class="veil-screen-preview-sub">Oyun performansını korumak için yerel önizleme duraklatıldı.</span>
+          <button
+            type="button"
+            class="veil-screen-pill-btn"
+            onclick={(e) => { e.stopPropagation(); toggleLocalPreview(); }}
+          >
+            <Icon name="eye" size={13} />
+            <span>Önizlemeyi Göster</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if streamPaused && !isLocal}
       <div class="veil-screen-paused-pill" role="status">
         Bağlantı zayıf — yayın duraklatıldı
@@ -495,6 +535,19 @@
           {/if}
 
 
+          {#if isLocal}
+            <button
+              type="button"
+              class="veil-screen-pill-btn"
+              onclick={(e) => { e.stopPropagation(); toggleLocalPreview(); }}
+              title={localPreviewHidden ? 'Yerel önizlemeyi göster' : 'Oyun performansını artırmak için önizlemeyi gizle'}
+              aria-label={localPreviewHidden ? 'Önizlemeyi göster' : 'Önizlemeyi gizle'}
+            >
+              <Icon name={localPreviewHidden ? 'eye' : 'eye-off'} size={13} />
+              <span>{localPreviewHidden ? 'Önizlemeyi Göster' : 'Önizlemeyi Gizle'}</span>
+            </button>
+          {/if}
+
           {#if onExitFocus}
             <button
               type="button"
@@ -514,6 +567,17 @@
       <!-- Grid / Filmstrip stream tile badges & hover cue -->
       {#if !compact}
         <div class="veil-screen-grid-top">
+          {#if isLocal}
+            <button
+              type="button"
+              class="veil-screen-mini-audio"
+              onclick={(e) => { e.stopPropagation(); toggleLocalPreview(); }}
+              title={localPreviewHidden ? 'Önizlemeyi Göster' : 'Önizlemeyi Gizle'}
+              aria-label={localPreviewHidden ? 'Önizlemeyi göster' : 'Önizlemeyi gizle'}
+            >
+              <Icon name={localPreviewHidden ? 'eye' : 'eye-off'} size={13} />
+            </button>
+          {/if}
           {#if !isLocal && hasScreenAudio}
             <button
               type="button"
@@ -613,6 +677,17 @@
         </button>
 
         <div class="veil-ctx-sep" role="separator"></div>
+      {:else}
+        <button
+          type="button"
+          class="veil-ctx-item"
+          role="menuitem"
+          onclick={() => { toggleLocalPreview(); ctxMenu = null; }}
+        >
+          <Icon name={localPreviewHidden ? 'eye' : 'eye-off'} size={14} />
+          <span>{localPreviewHidden ? 'Önizlemeyi Göster' : 'Önizlemeyi Gizle'}</span>
+        </button>
+        <div class="veil-ctx-sep" role="separator"></div>
       {/if}
 
       {#if focused && onExitFocus}
@@ -702,10 +777,38 @@
     height: 100%;
     background: #000;
     display: block;
+    contain: layout paint;
+    transform: translateZ(0);
   }
 
   .veil-screen-video.hidden {
     display: none;
+  }
+
+  .veil-screen-preview-paused {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 16px;
+    text-align: center;
+    background: #0b0e14;
+    color: var(--veil-text-muted, #94a3b8);
+  }
+
+  .veil-screen-preview-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+
+  .veil-screen-preview-sub {
+    font-size: 11.5px;
+    color: var(--veil-text-muted, #94a3b8);
+    margin-bottom: 4px;
   }
 
   .veil-screen-paused-pill {
@@ -716,13 +819,12 @@
     z-index: var(--z-base);
     padding: 6px 12px;
     border-radius: 9999px;
-    background: rgba(10, 12, 20, 0.86);
+    background: rgba(10, 12, 20, 0.92);
     border: 1px solid rgba(245, 158, 11, 0.45);
     color: #fde68a;
     font-size: 12px;
     font-weight: 600;
     pointer-events: none;
-    backdrop-filter: blur(8px);
   }
 
   .veil-screen-overlay {
@@ -752,13 +854,12 @@
     align-items: center;
     gap: 7px;
     padding: 5px 11px;
-    background: rgba(10, 12, 20, 0.82);
+    background: rgba(10, 12, 20, 0.88);
     color: #fff;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-full, 9999px);
     font-size: var(--text-xs, 12px);
     font-weight: 600;
-    backdrop-filter: blur(10px);
     pointer-events: auto;
     min-width: 0;
   }
@@ -802,16 +903,14 @@
     align-items: center;
     gap: 6px;
     padding: 0 8px 0 0;
-    background: rgba(10, 12, 20, 0.82);
+    background: rgba(10, 12, 20, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-md, 8px);
-    backdrop-filter: blur(10px);
   }
 
   .veil-screen-audio-ctrl .veil-screen-btn {
     border: none;
     background: transparent;
-    backdrop-filter: none;
   }
 
   .veil-screen-vol-slider {
@@ -827,12 +926,11 @@
     justify-content: center;
     width: 32px;
     height: 32px;
-    background: rgba(10, 12, 20, 0.82);
+    background: rgba(10, 12, 20, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-md, 8px);
     color: #f1f5f9;
     cursor: pointer;
-    backdrop-filter: blur(10px);
     transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   }
 
@@ -848,14 +946,13 @@
     gap: 6px;
     height: 32px;
     padding: 0 11px;
-    background: rgba(10, 12, 20, 0.82);
+    background: rgba(10, 12, 20, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--radius-md, 8px);
     color: #f1f5f9;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    backdrop-filter: blur(10px);
     transition: background 0.15s ease, border-color 0.15s ease;
     white-space: nowrap;
   }

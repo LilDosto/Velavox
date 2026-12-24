@@ -1,6 +1,7 @@
 export type ScreenShareResolution = '480p' | '720p' | '1080p' | 'source';
 export type ScreenShareFps = 15 | 30 | 60;
 export type ScreenShareContentHint = 'motion' | 'detail';
+export type ScreenShareCodecPref = 'auto' | 'h264' | 'vp8' | 'vp9';
 
 export interface ScreenShareQuality {
   resolution: ScreenShareResolution;
@@ -8,36 +9,80 @@ export interface ScreenShareQuality {
   contentHint: ScreenShareContentHint;
   audio: boolean;
   adaptive: boolean;
+  codec?: ScreenShareCodecPref;
 }
 
 const STORAGE_KEY = 'ldchat_screen_quality';
+const HIDE_LOCAL_PREVIEW_KEY = 'velavox_hide_local_screen_preview';
 
-/** Tek içerik ipucu kaynağı: 60 FPS oyun/video, 15/30 FPS kod/ekran metni. */
+/**
+ * Use `motion` for live screen sharing so Chromium's hardware H.264/WebRTC
+ * encoder does not collapse game motion into low-FPS / blocky slide coding.
+ */
 export function effectiveContentHint(
-  quality: Pick<ScreenShareQuality, 'fps'>
+  _quality?: Pick<ScreenShareQuality, 'fps'>
 ): ScreenShareContentHint {
-  return quality.fps >= 60 ? 'motion' : 'detail';
+  return 'motion';
 }
 
 /**
  * WebRTC degradation preference:
+ * - 60 FPS (akıcı oyun/video): kare hızını koru (`maintain-framerate`).
+ * - 30 FPS (oyun + genel masaüstü): keskinlik ve akıcılığı dengeli tut (`balanced`).
  * - 15 FPS (statik metin/slayt): çözünürlüğü koru (`maintain-resolution`).
- * - 30 / 60 FPS (masaüstü + akıcı hareket/oyun/video): `balanced` ile kare hızının
- *   5–12 FPS'e çakılmasını engelle, keskinlik ve akıcılığı dengeli tut.
  */
 export function effectiveDegradationPreference(
   quality: Pick<ScreenShareQuality, 'fps'>
 ): RTCDegradationPreference {
+  if (quality.fps >= 60) return 'maintain-framerate';
   return quality.fps >= 30 ? 'balanced' : 'maintain-resolution';
 }
 
 export const DEFAULT_SCREEN_SHARE_QUALITY: ScreenShareQuality = {
   resolution: '1080p',
   fps: 30,
-  contentHint: 'detail',
+  contentHint: 'motion',
   audio: true,
   adaptive: true,
+  codec: 'auto',
 };
+
+function normalizeCodec(raw: unknown): ScreenShareCodecPref {
+  if (raw === 'auto' || raw === 'h264' || raw === 'vp8' || raw === 'vp9') {
+    return raw;
+  }
+  return 'auto';
+}
+
+/**
+ * Resolve codec publish priority order for screen sharing.
+ * Allows switching away from H.264 on GPUs/drivers where Media Foundation
+ * falls back to software OpenH264 under game load.
+ */
+export function resolveScreenShareCodecOrder(
+  pref?: ScreenShareCodecPref,
+): Array<'h264' | 'vp8' | 'vp9'> {
+  const normalized = normalizeCodec(pref);
+  if (normalized === 'vp8') return ['vp8', 'h264', 'vp9'];
+  if (normalized === 'vp9') return ['vp9', 'h264', 'vp8'];
+  return ['h264', 'vp8', 'vp9'];
+}
+
+export function loadHideLocalScreenPreview(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    return localStorage.getItem(HIDE_LOCAL_PREVIEW_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveHideLocalScreenPreview(hidden: boolean): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(HIDE_LOCAL_PREVIEW_KEY, hidden ? '1' : '0');
+  } catch { /* storage may be unavailable */ }
+}
 
 function normalizeResolution(raw: unknown): ScreenShareResolution {
   if (raw === '480p' || raw === '720p' || raw === '1080p' || raw === 'source') {
@@ -66,6 +111,7 @@ export function loadScreenShareQuality(): ScreenShareQuality {
       contentHint: effectiveContentHint({ fps }),
       audio: parsed.audio !== false,
       adaptive: parsed.adaptive !== false,
+      codec: normalizeCodec(parsed.codec),
     };
   } catch {
     return { ...DEFAULT_SCREEN_SHARE_QUALITY };
@@ -81,6 +127,7 @@ export function saveScreenShareQuality(quality: ScreenShareQuality): void {
       contentHint: effectiveContentHint(quality),
       audio: quality.audio !== false,
       adaptive: quality.adaptive !== false,
+      codec: normalizeCodec(quality.codec),
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
   } catch { /* storage may be unavailable */ }

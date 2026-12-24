@@ -26,12 +26,24 @@ export interface RttSmootherState {
 export interface VideoStreamDiag {
   direction: 'outbound' | 'inbound';
   codec: string | null;
+  encoderImplementation: string | null;
   width: number | null;
   height: number | null;
   fps: number | null;
   bitrateKbps: number | null;
   qualityLimitationReason: string | null;
   packetLossPct: number | null;
+}
+
+/**
+ * True when outbound video is CPU-limited on a software encoder (OpenH264 / libvpx),
+ * indicating hardware acceleration is unavailable for the active codec.
+ */
+export function isSoftwareCpuBottleneck(diag: VideoStreamDiag | null | undefined): boolean {
+  if (!diag || diag.direction !== 'outbound') return false;
+  if (diag.qualityLimitationReason !== 'cpu') return false;
+  const impl = diag.encoderImplementation ?? '';
+  return /openh264|libvpx|software/i.test(impl);
 }
 
 export interface WebRtcDiagnostics {
@@ -303,6 +315,11 @@ export function extractVideoStreamDiag(
   const codec =
     typeof best.codecId === 'string' ? (codecs.get(best.codecId) ?? null) : null;
 
+  const rawImpl =
+    direction === 'outbound' ? best.encoderImplementation : best.decoderImplementation;
+  const encoderImplementation =
+    typeof rawImpl === 'string' && rawImpl.trim().length > 0 ? rawImpl.trim() : null;
+
   const qualityLimitationReason =
     direction === 'outbound' && typeof best.qualityLimitationReason === 'string'
       ? best.qualityLimitationReason
@@ -324,6 +341,7 @@ export function extractVideoStreamDiag(
   return {
     direction,
     codec,
+    encoderImplementation,
     width,
     height,
     fps,
