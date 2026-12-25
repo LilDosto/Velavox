@@ -142,14 +142,9 @@ pub fn open_log_folder(app: tauri::AppHandle) -> VeilResult<()> {
     #[cfg(windows)]
     {
         let win_path = dir.to_string_lossy().replace('/', "\\");
-        let spawned = std::process::Command::new("explorer.exe")
+        let _ = std::process::Command::new("explorer.exe")
             .arg(&win_path)
             .spawn();
-        if spawned.is_err() {
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{}'", win_path)])
-                .spawn();
-        }
     }
     #[cfg(target_os = "macos")]
     {

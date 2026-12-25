@@ -98,13 +98,28 @@ fn validate_watch_url(raw: &str) -> VeilResult<url::Url> {
             return Err(VeilError::InvalidInput("Özel IP adresleri Birlikte İzle için engellendi.".into()));
         }
     } else if let Some(port) = parsed.port_or_known_default() {
-        if let Ok(addrs) = (lower_host.as_str(), port).to_socket_addrs() {
-            for addr in addrs {
-                if is_forbidden_ip(addr.ip()) {
-                    return Err(VeilError::InvalidInput("Yerel veya özel ağ adresine çözümlenen bağlantılar engellendi.".into()));
-                }
+        let addrs: Vec<_> = (lower_host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| {
+                VeilError::InvalidInput(
+                    "Video sunucusunun DNS adresi çözümlenemedi.".into(),
+                )
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(VeilError::InvalidInput(
+                "Video sunucusunun DNS adresi çözümlenemedi.".into(),
+            ));
+        }
+        for addr in addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(VeilError::InvalidInput(
+                    "Yerel veya özel ağ adresine çözümlenen bağlantılar engellendi.".into(),
+                ));
             }
         }
+    } else {
+        return Err(VeilError::InvalidInput("Geçersiz video bağlantısı.".into()));
     }
     Ok(parsed)
 }
@@ -291,6 +306,12 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str, max_height: Option<u32>)
     let is_live = json.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
     let duration = json.get("duration").and_then(|v| v.as_f64());
 
+    // Re-validate yt-dlp resolved media URLs to block redirect-based SSRF to loopback/private IPs.
+    validate_watch_url(&stream_url)?;
+    if let Some(ref audio) = audio_url {
+        validate_watch_url(audio)?;
+    }
+
     Ok(WatchMedia {
         stream_url,
         audio_url,
@@ -345,7 +366,11 @@ async fn resolve_async(parsed: &url::Url, url: &str, max_height: Option<u32>) ->
         )));
     }
 
-    parse_ytdlp_output(&output.stdout, url, max_height)
+    let stdout = output.stdout;
+    let webpage = url.to_string();
+    tauri::async_runtime::spawn_blocking(move || parse_ytdlp_output(&stdout, &webpage, max_height))
+        .await
+        .map_err(|_| VeilError::Network("Video çözümleme iptal edildi.".into()))?
 }
 
 #[tauri::command]
@@ -401,4 +426,51 @@ pub async fn resolve_watch_media(url: String, max_height: Option<u32>) -> Result
         cache.insert(cache_key, CacheEntry { at: Instant::now(), value: resolved.clone() });
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_watch_url_rejects_private_loopback_and_unresolvable() {
+        assert!(validate_watch_url("http://127.0.0.1:8080/video.mp4").is_err());
+        assert!(validate_watch_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_watch_url("http://10.0.0.5/stream.m3u8").is_err());
+        assert!(validate_watch_url("http://localhost:3000/a.mp4").is_err());
+        assert!(validate_watch_url("file:///etc/passwd").is_err());
+        // Fail-closed when DNS cannot resolve the host
+        assert!(validate_watch_url("https://nonexistent.invalid/video.mp4").is_err());
+        // Public literal IP is allowed without relying on external DNS
+        assert!(validate_watch_url("https://93.184.216.34/video.mp4").is_ok());
+    }
+
+    #[test]
+    fn parse_ytdlp_output_rejects_ssrf_stream_and_audio_urls() {
+        let bad_stream = serde_json::json!({
+            "title": "SSRF test",
+            "url": "http://127.0.0.1:9000/internal.mp4"
+        })
+        .to_string();
+        assert!(parse_ytdlp_output(bad_stream.as_bytes(), "https://example.com/watch", None).is_err());
+
+        let bad_audio = serde_json::json!({
+            "title": "SSRF audio test",
+            "formats": [
+                { "url": "https://93.184.216.34/video.mp4", "vcodec": "avc1", "acodec": "none", "height": 720 },
+                { "url": "http://169.254.169.254/audio.m4a", "vcodec": "none", "acodec": "mp4a", "abr": 128 }
+            ]
+        })
+        .to_string();
+        assert!(parse_ytdlp_output(bad_audio.as_bytes(), "https://example.com/watch", None).is_err());
+
+        let ok_media = serde_json::json!({
+            "title": "Valid public stream",
+            "url": "https://93.184.216.34/public.mp4"
+        })
+        .to_string();
+        let parsed = parse_ytdlp_output(ok_media.as_bytes(), "https://example.com/watch", None)
+            .expect("public literal IP stream should pass");
+        assert_eq!(parsed.stream_url, "https://93.184.216.34/public.mp4");
+    }
 }

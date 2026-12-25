@@ -198,6 +198,34 @@ pub(crate) async fn sync_user_activity_badges_remote(
         return false;
     }
     super::auth::ensure_supabase_session(state).await;
+    let rpc_params = serde_json::json!({
+        "p_game_seconds": game_seconds.max(0),
+        "p_music_seconds": music_seconds.max(0),
+        "p_unique_games": unique_games_count.max(0),
+        "p_unique_artists": unique_artists_count.max(0),
+    });
+    let mut rpc_res = {
+        let api = state.network.read().await.api_snapshot();
+        api.rpc_void("sync_own_activity_badges", &rpc_params).await
+    };
+    if matches!(rpc_res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+        && super::auth::force_refresh_supabase_session(state).await
+    {
+        let api = state.network.read().await.api_snapshot();
+        rpc_res = api.rpc_void("sync_own_activity_badges", &rpc_params).await;
+    }
+    if rpc_res.is_ok() {
+        record_badge_remote_baseline(game_seconds, music_seconds);
+        return true;
+    }
+    // Only fall back to legacy direct PATCH if the RPC is not yet deployed (404).
+    if !matches!(rpc_res, Err(VeilError::ServerError { code: 404 })) {
+        if let Err(err) = rpc_res {
+            tracing::debug!("activity badge totals RPC sync skipped/failed: {err}");
+        }
+        return false;
+    }
+
     let filter = format!("id=eq.{}", user_id);
     let payload = serde_json::json!({
         "total_game_seconds": game_seconds.max(0),
