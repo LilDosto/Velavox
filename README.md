@@ -68,12 +68,12 @@
 
 ### Lightweight Footprint (`v1.4.5`, Windows x64)
 
-| Metric | Velavox | Typical Electron Chat App |
+| Metric | Velavox | Discord (`Discord.exe`) |
 | :--- | :--- | :--- |
 | **Installer Size (NSIS)** | **19.1 MB** (`20,047,722` bytes) | ~100 – 150 MB |
 | **Desktop Runtime** | **Tauri v2 + Rust (WebView2)** | Bundled Chromium (Electron) |
-| **Rust Core Process (`ld-chat.exe`)** | **~58.1 MB** (live measured) | N/A |
-| **Total Active Session (Core + WebView2)** | **~708.3 MB** (`58.1 MB` Rust core + `650.2 MB` shared WebView2 renderer/GPU across 7 processes with media loaded) | ~700 MB – 1.2 GB+ active session (bundled Chromium) |
+| **Rust Core Process (`ld-chat.exe`)** | **~58.1 MB** (Working Set) | N/A |
+| **Total RAM (Task Manager Private Working Set)** | **313.2 MB** (8 processes — **~47% lower**) | **590.7 MB** (6 processes) |
 
 ### Preview
 
