@@ -73,7 +73,7 @@
 | **Installer Size (NSIS)** | **19.1 MB** (`20,047,722` bytes) | ~100 – 150 MB |
 | **Desktop Runtime** | **Tauri v2 + Rust (WebView2)** | Bundled Chromium (Electron) |
 | **Rust Core Process (`ld-chat.exe`)** | **~58.1 MB** (Working Set) | N/A |
-| **Total RAM (Task Manager Private Working Set)** | **313.2 MB** (8 processes — **~47% lower**) | **590.7 MB** (6 processes) |
+| **Total RAM (Task Manager Private Working Set)** | **~258–300 MB** (`~258 MB` typical, `~300 MB` peak; `0.6%` idle CPU, `0%` GPU across 8 processes — **~50–56% lower**) | **~591 MB** (6 processes) |
 
 ### Preview
 
