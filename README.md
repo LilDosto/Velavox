@@ -11,6 +11,12 @@
     <a href="https://ttmadethat.shop/velavox/">
       <img src="https://img.shields.io/badge/website-ttmadethat.shop%2Fvelavox-5b7cfa?style=flat-square&logo=googlechrome&logoColor=white" alt="Official Website" />
     </a>
+    <a href="https://github.com/LilDosto/Velavox/actions/workflows/ci.yml">
+      <img src="https://github.com/LilDosto/Velavox/actions/workflows/ci.yml/badge.svg" alt="CI" />
+    </a>
+    <a href="https://github.com/LilDosto/Velavox/actions/workflows/ci.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/LilDosto/Velavox/ci.yml?style=flat-square&label=security%20audit" alt="Security Audit" />
+    </a>
     <a href="https://github.com/LilDosto/Velavox/releases/latest">
       <img src="https://img.shields.io/github/v/release/LilDosto/Velavox?style=flat-square&color=10b981&logo=github" alt="Latest Release" />
     </a>

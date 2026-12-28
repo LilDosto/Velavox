@@ -202,7 +202,8 @@ scratch/
 /web/
 /sounds/
 /.cargo/
-/.github/workflows/
+/.github/workflows/*
+!.github/workflows/ci.yml
 /.gitleaks.toml
 /PROJECT.md
 /TEST_INFRA.md
