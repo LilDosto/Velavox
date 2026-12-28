@@ -8,6 +8,9 @@
   </p>
 
   <p>
+    <a href="https://ttmadethat.shop/velavox/">
+      <img src="https://img.shields.io/badge/website-ttmadethat.shop%2Fvelavox-5b7cfa?style=flat-square&logo=googlechrome&logoColor=white" alt="Official Website" />
+    </a>
     <a href="https://github.com/LilDosto/Velavox/releases/latest">
       <img src="https://img.shields.io/github/v/release/LilDosto/Velavox?style=flat-square&color=10b981&logo=github" alt="Latest Release" />
     </a>
@@ -29,6 +32,8 @@
   </p>
 
   <p>
+    <a href="https://ttmadethat.shop/velavox/">Website</a>
+    &nbsp;•&nbsp;
     <a href="#overview">Overview</a>
     &nbsp;•&nbsp;
     <a href="#privacy--e2ee-architecture">Privacy &amp; E2EE</a>
@@ -55,11 +60,12 @@
 
 Velavox follows a zero-knowledge control-plane design where servers route opaque encrypted payloads without access to plaintext content or user key material:
 
-- **1:1 Direct Messages (Double Ratchet):** Per-message forward secrecy (PFS) and post-compromise security (PCS) built on `HKDF-SHA256` and audited `ring` / `ed25519-dalek` / `x25519-dalek` primitives.
-- **Server Channels (OpenMLS — RFC 9420):** Tree-based group key agreement with `KeyPackage` and automated `Welcome` handshakes.
-- **Encrypted File Vault (`ChaCha20-Poly1305`):** Media and file attachments are encrypted client-side prior to upload and decrypted in memory on demand.
-- **Real-Time Media E2EE (WebRTC SFrame):** End-to-end encrypted voice, camera, and screen share streams over LiveKit SFU.
-- **Encrypted Local Vault:** Local SQLite storage protected with application-layer **AES-256-GCM**, **Argon2id** key derivation, and OS keyring integration.
+- **1:1 Direct Messages (Double Ratchet v3):** Directional send/receive chains, canonical AAD binding, downgrade lock, per-message forward secrecy (PFS), and post-compromise security (PCS) built on `X25519`, `HKDF-SHA256`, and `AES-256-GCM` via audited `ring` / `ed25519-dalek` / `x25519-dalek` primitives.
+- **Server Channels (OpenMLS — RFC 9420):** Tree-based group key agreement with `KeyPackage` / `Welcome` handshakes and fail-closed downgrade guard.
+- **Encrypted File Vault (`ChaCha20-Poly1305`):** Attachments up to 25 MB are encrypted client-side prior to upload, stored as opaque blobs protected by owner- and channel-scoped Storage RLS, and decrypted in memory on demand.
+- **Real-Time Media E2EE (WebRTC SFrame):** End-to-end encrypted voice, camera, and screen share streams over LiveKit SFU with server-derived room tokens.
+- **Encrypted Local Vault:** Local SQLite storage protected with **Argon2id** key derivation, application-layer **AES-256-GCM**, and **Windows DPAPI / OS Keychain** integration.
+- **Network Privacy & Signed OTA:** Optional local Tor (`socks5h`), Cloudflare WARP, Shadowsocks, and custom SOCKS5 proxy profiles (system-level WireGuard compatible), per-hop DNS-pinned link previews, fail-closed Watch Together SSRF guard, and **Minisign-signed** Tauri v2 updates.
 - **Zero Telemetry:** No analytics SDKs, no ad tracking, and full self-hosting support via `.env.example`.
 
 ```text
@@ -86,22 +92,23 @@ Velavox follows a zero-knowledge control-plane design where servers route opaque
 ## Features
 
 - **Encrypted Messaging:** Replies, inline edits, reactions, mentions, encrypted media previews, and offline-resilient message queuing.
-- **Voice, Video & High-FPS Screen Sharing:** Low-latency voice channels, isolated 1:1 direct calls, adaptive camera profiles, 720p/1080p/Source screen sharing at up to 60 FPS, and independent per-stream volume (`0% – 200%`).
+- **Voice, Video & High-FPS Screen Sharing:** Low-latency voice channels, isolated 1:1 direct calls, GPU-accelerated automatic SVC/Simulcast webcam profiles, Ultra up to 12 Mbps / 60 FPS screen sharing with codec selector and viewer adaptive/manual quality, and independent per-stream volume (`0% – 200%`).
 - **AI Noise Suppression:** Built-in RNNoise and DeepFilterNet3 WebAssembly audio processing.
-- **Watch Together & Split View:** Synchronized co-viewing alongside active screen shares and floating in-app Picture-in-Picture.
-- **Granular Roles & Permissions:** Role hierarchy, channel overwrites, private channels, and voice moderation controls.
-- **Desktop Ergonomics:** 10 full-app themes, 27 profile gradients, global push-to-talk / mute / deafen keybinds, system tray integration, and optional Rich Presence / activity badges with strict privacy toggles.
+- **Watch Together & Soundboard:** Synchronized co-viewing alongside active screen shares, floating in-app Picture-in-Picture, and full-screen-aware Soundboard playback.
+- **Bot & Automation API:** Slash commands, interactive embed cards, buttons, and SSE event streaming for server bots.
+- **Granular Roles & Permissions:** Role hierarchy, channel overwrites, private channels, protected column triggers, and voice moderation controls.
+- **Desktop Ergonomics:** 10 full-app themes, 27 profile gradients, global push-to-talk / mute / deafen keybinds, system tray integration, and optional Rich Presence / activity badges with one-click full history wipe.
 
 ---
 
 ## Download & Install
 
-Prebuilt Windows installers (`x64`) and SHA-256 checksums are published on **[GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest)**.
+Download the signed Windows installer (`x64`) from the **[Official Website](https://ttmadethat.shop/velavox/)** (with live OTA feed and interactive client-side AEAD simulator) or grab prebuilt installers and SHA-256 checksums directly from **[GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest)**.
 
 ### Verify Installer Integrity (Windows PowerShell)
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.3.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.4.5_x64-setup.exe
 ```
 
 Compare the resulting hash against `SHA256SUMS.txt` attached to the release before running the installer.
@@ -150,6 +157,7 @@ npm run tauri:build
 
 | Document | Description |
 | :--- | :--- |
+| [Official Website](https://ttmadethat.shop/velavox/) | Downloads, live release notes, interactive AEAD lab & architecture overview |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and notable changes |
 | [SECURITY.md](SECURITY.md) | Vulnerability disclosure policy |
 | [LICENSE](LICENSE) | GNU Affero General Public License v3.0 or later |
