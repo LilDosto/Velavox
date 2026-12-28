@@ -6,8 +6,8 @@ Security fixes are delivered for the latest release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `1.3.x` | Yes |
-| `< 1.3.0` | No (please upgrade to the latest release) |
+| `1.4.x` | Yes |
+| `< 1.4.0` | No (please upgrade to the latest release) |
 
 ## Reporting a Vulnerability
 
@@ -31,11 +31,19 @@ When submitting a report, please include:
 
 ## Verifying Official Releases
 
-Official Windows installers published on [GitHub Releases](https://github.com/LilDosto/Velavox/releases) are accompanied by `SHA256SUMS.txt`. Always verify the installer checksum before execution:
+Official Windows installers published on [GitHub Releases](https://github.com/LilDosto/Velavox/releases) are accompanied by `SHA256SUMS.txt` and a Minisign `.sig` signature. Always verify the installer checksum before execution:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.3.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.4.5_x64-setup.exe
 ```
+
+## E2EE Threat Model Summary
+
+Velavox enforces a strict Rust/UI boundary where private keys remain in Rust and OS-protected key storage—never exposed to JavaScript or the DOM:
+
+- **Protected client-side (E2EE / local only):** 1:1 DM bodies (`X25519 + HKDF-SHA256 + AES-256-GCM`, Double Ratchet v3 with AAD binding and downgrade lock), server channel bodies (`OpenMLS 0.8`, RFC 9420), file attachments and filenames (`ChaCha20-Poly1305`, ≤ 25 MB, owner/channel-scoped Storage RLS), local SQLite vault (`Argon2id + AES-256-GCM` + Windows DPAPI / OS Keychain), and real-time media streams (LiveKit E2EE / WebRTC SFrame with server-derived room tokens).
+- **Visible metadata (routing / authorization):** Channel IDs, space IDs, sender IDs, message timestamps, and optional user-controlled activity badges (opt-out toggle + one-click permanent history wipe).
+- **Out of scope:** Compromised endpoint operating systems, malware running with user privileges, or screenshots/recordings taken by authorized room participants.
 
 ## Non-Security Bugs
 

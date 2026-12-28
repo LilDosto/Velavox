@@ -4,6 +4,46 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.5] - 2026-12-25
+
+### Security
+- **Watch Together SSRF Hardening:** `validate_watch_url` now fails closed on DNS lookup errors and re-validates resolved `yt-dlp` stream and audio URLs against loopback/private IP ranges.
+- **Activity Badge RPC Sync:** Migrated activity badge counter updates to the server-side `sync_own_activity_badges` RPC (with graceful `404` fallback for older deployments).
+- **Windows Log Folder Opener:** Removed the unescaped PowerShell fallback from `open_log_folder` in favor of native `explorer.exe` and the Tauri opener.
+
+## [1.4.4] - 2026-12-24
+
+### Added & Changed
+- **Automatic High-Clarity Webcam:** Added GPU-accelerated SVC / tight simulcast webcam quality profiles.
+- **Expanded Screen Sharing:** Added Ultra profiles up to 12 Mbps / 60 FPS, optional simulcast, and viewer-side adaptive/manual quality selection.
+- **WebView2 GPU Flags & Diagnostics:** Enabled hardware video encode/decode flags and incoming stream `decoderImplementation` diagnostics.
+
+## [1.4.3] - 2026-12-24
+
+### Added & Fixed
+- **Unthrottled Game Screen Share:** Added WebView2 background/occlusion anti-throttling flags, screen share codec selector, live encoder/ICE diagnostics, and local preview toggle.
+- **UI & Privacy Controls:** Fixed fullscreen Soundboard overlay layering, restored right-click/paste context menus in editable inputs, and added one-click **Clear All Game & Music Activity History**.
+
+## [1.4.2] - 2026-12-23
+
+### Changed
+- Refreshed Velavox app icon, NSIS installer visuals, titlebar typography, and switched the default theme to Royal Indigo.
+
+## [1.4.1] - 2026-12-23
+
+### Fixed
+- Aligned community banner cropping ratios and repaired Back 4 Blood cover backfill.
+
+## [1.4.0] - 2026-12-23
+
+### Security & Performance
+- Rolled up Phase 1–4 security hardening (Double Ratchet v3 AAD/downgrade lock, MLS downgrade guard, DPAPI vault migration, IPC/path allowlists, SSRF DNS pinning), Tokio lock/SQLite `v29` optimizations, LiveKit lifecycle cleanup, and stale voice presence reconciliation.
+
+## [1.3.1] - 2026-12-22
+
+### Changed
+- Enlarged and refined the Windows taskbar and system tray icon set for improved visibility on dark taskbars.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

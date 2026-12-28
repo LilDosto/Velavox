@@ -14,6 +14,9 @@
     <a href="https://github.com/LilDosto/Velavox/releases/latest">
       <img src="https://img.shields.io/github/v/release/LilDosto/Velavox?style=flat-square&color=10b981&logo=github" alt="Latest Release" />
     </a>
+    <a href="https://github.com/LilDosto/Velavox/releases">
+      <img src="https://img.shields.io/github/downloads/LilDosto/Velavox/total?style=flat-square&color=5b7cfa" alt="Total Downloads" />
+    </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License: AGPL-3.0-or-later" />
     </a>
@@ -172,13 +175,18 @@ Content encryption and routing metadata are separated transparently—no vague c
 > [!TIP]
 > Grab the signed Windows installer (`x64`) from the **[Official Website](https://ttmadethat.shop/velavox/)** (with live OTA updates and an interactive client-side AEAD simulator) or directly from **[GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest)**.
 
-### Windows Package Manager (`winget` — manifest ready)
+### Scoop (Available Now)
+
+```powershell
+scoop bucket add lildosto https://github.com/LilDosto/scoop-bucket
+scoop install velavox
+```
+
+### Windows Package Manager (`winget` — PR [#520119](https://github.com/microsoft/winget-pkgs/pull/520119) pending)
 
 ```powershell
 winget install LilDosto.Velavox
 ```
-
-> Manifests are staged under `packaging/winget/LilDosto.Velavox/1.4.5/` (pending submission to `microsoft/winget-pkgs`).
 
 ### Verify Installer Integrity (Windows PowerShell)
 
@@ -257,6 +265,7 @@ Velavox/
 | :--- | :--- |
 | [Official Website](https://ttmadethat.shop/velavox/) | Downloads, live release notes, interactive AEAD lab & architecture overview |
 | [SELF_HOSTING.md](SELF_HOSTING.md) | 1-page self-hosting guide (Supabase, LiveKit, migrations & Edge Functions) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, verification gates & PR guidelines |
 | [GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest) | Signed Windows installers, `.sig` files & `SHA256SUMS.txt` |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and notable changes |
 | [SECURITY.md](SECURITY.md) | Vulnerability disclosure policy |
