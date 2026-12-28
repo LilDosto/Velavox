@@ -33,6 +33,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+      - name: Create frontendDist stub for tauri::generate_context!()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          Set-Content -Path build/index.html -Value '<!doctype html><html></html>'
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
 
   security-audit:
