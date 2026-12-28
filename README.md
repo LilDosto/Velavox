@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="static/velavox-logo.png" alt="Velavox" width="112" height="112" />
+  <img src="static/velavox-logo.png" alt="Velavox" width="104" height="104" />
 
   <h1>Velavox</h1>
 
@@ -32,78 +32,126 @@
   </p>
 
   <p>
-    <a href="https://ttmadethat.shop/velavox/">Website</a>
+    <a href="https://ttmadethat.shop/velavox/"><strong>Official Website &amp; AEAD Lab</strong></a>
     &nbsp;•&nbsp;
-    <a href="#overview">Overview</a>
+    <a href="https://github.com/LilDosto/Velavox/releases/latest"><strong>Download Latest</strong></a>
     &nbsp;•&nbsp;
-    <a href="#privacy--e2ee-architecture">Privacy &amp; E2EE</a>
-    &nbsp;•&nbsp;
+    <a href="https://github.com/LilDosto/Velavox/issues"><strong>Report an Issue</strong></a>
+  </p>
+
+  <p>
+    <a href="#highlights">Highlights</a>
+    &nbsp;·&nbsp;
+    <a href="#architecture">Architecture</a>
+    &nbsp;·&nbsp;
+    <a href="#security--cryptography-stack">Security &amp; E2EE</a>
+    &nbsp;·&nbsp;
+    <a href="#honest-privacy-model">Privacy Model</a>
+    &nbsp;·&nbsp;
     <a href="#features">Features</a>
-    &nbsp;•&nbsp;
-    <a href="#download--install">Download</a>
-    &nbsp;•&nbsp;
-    <a href="#build-from-source">Build from Source</a>
-    &nbsp;•&nbsp;
-    <a href="#security--support">Security</a>
+    &nbsp;·&nbsp;
+    <a href="#comparison">Comparison</a>
+    &nbsp;·&nbsp;
+    <a href="#download--verification">Download</a>
+    &nbsp;·&nbsp;
+    <a href="#build-from-source">Build</a>
   </p>
 </div>
 
 ---
 
+## Highlights
+
+| Encryption | Core | Media | Distribution |
+| :--- | :--- | :--- | :--- |
+| **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **LiveKit SFU · 48 kHz Opus · 60 FPS / 12 Mbps** | **Minisign-Signed OTA · AGPL-3.0** |
+
 ## Overview
 
-**Velavox** is an open-source, lightweight desktop communication client engineered for speed and strong client-side privacy. Powered by a **Rust** core via **Tauri v2** and a reactive **Svelte 5** interface, Velavox encrypts messages, attachments, local storage, and real-time media on-device before anything touches the network.
+**Velavox** is an open-source desktop communication client engineered for low overhead while gaming, verifiable client-side encryption, and full self-hostability. Powered by a **Rust** security core inside **Tauri v2** and a reactive **Svelte 5** interface, every message, attachment, local database entry, and real-time media stream is protected on-device before leaving your machine. Private keys stay strictly inside Rust and the operating system vault—never exposed to JavaScript or the DOM—with zero analytics or tracking SDKs.
 
 ---
 
-## Privacy & E2EE Architecture
+## Architecture
 
-Velavox follows a zero-knowledge control-plane design where servers route opaque encrypted payloads without access to plaintext content or user key material:
+A strict IPC boundary isolates the UI layer from cryptographic material and local storage. Servers route opaque encrypted envelopes and enforce row-level security (RLS) without access to plaintext content.
 
-- **1:1 Direct Messages (Double Ratchet v3):** Directional send/receive chains, canonical AAD binding, downgrade lock, per-message forward secrecy (PFS), and post-compromise security (PCS) built on `X25519`, `HKDF-SHA256`, and `AES-256-GCM` via audited `ring` / `ed25519-dalek` / `x25519-dalek` primitives.
-- **Server Channels (OpenMLS — RFC 9420):** Tree-based group key agreement with `KeyPackage` / `Welcome` handshakes and fail-closed downgrade guard.
-- **Encrypted File Vault (`ChaCha20-Poly1305`):** Attachments up to 25 MB are encrypted client-side prior to upload, stored as opaque blobs protected by owner- and channel-scoped Storage RLS, and decrypted in memory on demand.
-- **Real-Time Media E2EE (WebRTC SFrame):** End-to-end encrypted voice, camera, and screen share streams over LiveKit SFU with server-derived room tokens.
-- **Encrypted Local Vault:** Local SQLite storage protected with **Argon2id** key derivation, application-layer **AES-256-GCM**, and **Windows DPAPI / OS Keychain** integration.
-- **Network Privacy & Signed OTA:** Optional local Tor (`socks5h`), Cloudflare WARP, Shadowsocks, and custom SOCKS5 proxy profiles (system-level WireGuard compatible), per-hop DNS-pinned link previews, fail-closed Watch Together SSRF guard, and **Minisign-signed** Tauri v2 updates.
-- **Zero Telemetry:** No analytics SDKs, no ad tracking, and full self-hosting support via `.env.example`.
+```mermaid
+flowchart TB
+  UI["Svelte 5 Frontend (WebView2 GPU)"]
+  Core["Rust Security Core (Double Ratchet v3 · OpenMLS · ChaCha20 · SQLite + DPAPI/Argon2id)"]
+  Control["Control Plane (Supabase RLS & Edge Functions)"]
+  Storage["Object Storage (Owner & Channel RLS)"]
+  Media["LiveKit SFU (48 kHz Opus · 60 FPS · SVC)"]
 
-```text
-+-----------------------------------------------------------------------+
-|                    Svelte 5 / SvelteKit Frontend                      |
-|   ChatView · VideoCall · WatchTogether · ChannelList · MemberList     |
-+-----------------------------------+-----------------------------------+
-                                    | Tauri v2 IPC (invoke / events)
-                                    v
-+-----------------------------------------------------------------------+
-|                         Rust Core Layer                               |
-|  Auth & Keys · Double Ratchet · OpenMLS · Vault (SQLite) · Updater    |
-+-------------------+-------------------------------+-------------------+
-                    |                               |
-                    v                               v
-+-----------------------------------+ +---------------------------------+
-|   Control Plane & Blob Storage    | |     Real-Time Media             |
-|   Supabase (Envelopes/RT) · R2    | |     LiveKit SFU (WebRTC E2EE)   |
-+-----------------------------------+ +---------------------------------+
+  UI -->|"Tauri v2 IPC"| Core
+  Core -->|"Opaque Envelopes + TLS 1.3"| Control
+  Core -->|"Encrypted .bin Blobs"| Storage
+  Core -->|"WebRTC E2EE + Server-Derived Tokens"| Media
 ```
+
+---
+
+## Security & Cryptography Stack
+
+| Layer | Primitives & Protocol | Guarantees |
+| :--- | :--- | :--- |
+| **1:1 Direct Messages** | `X25519 + HKDF-SHA256 + AES-256-GCM` (Double Ratchet v3) | Directional send/receive chains, canonical AAD binding, v3 downgrade lock, PFS & PCS |
+| **Server Channels** | `OpenMLS 0.8` (RFC 9420) | Group key rotation on membership changes, fail-closed downgrade guard |
+| **File Vault (≤ 25 MB)** | `ChaCha20-Poly1305` | Client-side encrypted `.bin` blobs, owner- & channel-scoped Storage RLS |
+| **Real-Time Media** | LiveKit E2EE (WebRTC SFrame) + DTLS-SRTP | Server-derived room tokens (`livekit-token`), zero client room forging |
+| **Local Key & DB Vault** | `Argon2id + AES-256-GCM` + Windows DPAPI / OS Keychain | Private keys stay strictly in Rust/OS vault — never exposed to JS/DOM |
+| **Network & Updates** | Tor / WARP / SOCKS5 Proxy · DNS Pinning · Minisign | Optional proxy profiles (WireGuard compatible), fail-closed Watch Together SSRF guard, signed OTA |
+
+---
+
+## Honest Privacy Model
+
+Content encryption and routing metadata are separated transparently—no vague claims:
+
+| Data | Server Visibility | Protection | Status |
+| :--- | :--- | :--- | :--- |
+| **1:1 DM content** | None (opaque ciphertext) | `X25519 + Double Ratchet v3` | Encrypted (E2EE) |
+| **Channel message content** | None (opaque group envelope) | `OpenMLS (RFC 9420)` + downgrade lock | Encrypted (E2EE) |
+| **Files & original filenames** | None (encrypted `.bin` blobs only) | `ChaCha20-Poly1305` + Storage RLS | Encrypted (E2EE) |
+| **Private keys & local vault** | None (never leaves device) | `Argon2id + DPAPI / OS Keychain` | Local Only |
+| **Voice & video streams** | SFU routing packets only | `DTLS-SRTP` + LiveKit E2EE | Encrypted Media |
+| **Channel & membership routing IDs** | Channel ID, Space ID, Sender ID | `TLS 1.3` + Postgres RLS | Visible Metadata |
+| **Message timestamps** | Created / edited timestamps | `TLS 1.3` + RLS authorization | Visible Metadata |
+| **Optional activity badges** | Only when enabled by user | Opt-out toggle + one-click full history wipe | Optional Metadata |
 
 ---
 
 ## Features
 
-- **Encrypted Messaging:** Replies, inline edits, reactions, mentions, encrypted media previews, and offline-resilient message queuing.
-- **Voice, Video & High-FPS Screen Sharing:** Low-latency voice channels, isolated 1:1 direct calls, GPU-accelerated automatic SVC/Simulcast webcam profiles, Ultra up to 12 Mbps / 60 FPS screen sharing with codec selector and viewer adaptive/manual quality, and independent per-stream volume (`0% – 200%`).
-- **AI Noise Suppression:** Built-in RNNoise and DeepFilterNet3 WebAssembly audio processing.
-- **Watch Together & Soundboard:** Synchronized co-viewing alongside active screen shares, floating in-app Picture-in-Picture, and full-screen-aware Soundboard playback.
-- **Bot & Automation API:** Slash commands, interactive embed cards, buttons, and SSE event streaming for server bots.
-- **Granular Roles & Permissions:** Role hierarchy, channel overwrites, private channels, protected column triggers, and voice moderation controls.
-- **Desktop Ergonomics:** 10 full-app themes, 27 profile gradients, global push-to-talk / mute / deafen keybinds, system tray integration, and optional Rich Presence / activity badges with one-click full history wipe.
+| Voice, Video & Streaming | Encrypted Messaging & Community |
+| :--- | :--- |
+| • Isolated 1:1 direct calls & low-latency voice channels | • Replies, inline edits, reactions, mentions & offline-resilient SQLite queue |
+| • GPU-accelerated automatic SVC/Simulcast webcam (`1080p60`) | • Watch Together synchronized co-viewing + floating in-app PiP |
+| • Ultra up to **12 Mbps / 60 FPS** screen sharing with codec selector & viewer adaptive/manual quality | • Full-screen-aware Soundboard & masonry GIPHY picker |
+| • Independent per-stream volume (`0%–200%`) | • Bot & Automation API (slash commands, embeds, buttons, SSE) |
+| • Built-in **RNNoise** & **DeepFilterNet3** WASM noise suppression | • Granular roles, channel overwrites, protected DB column triggers & voice moderation |
+| • WebView2 GPU acceleration without background gaming throttling | • 10 full-app themes, 27 profile gradients & optional Steam/Epic/music badges with one-click wipe |
 
 ---
 
-## Download & Install
+## Comparison
 
-Download the signed Windows installer (`x64`) from the **[Official Website](https://ttmadethat.shop/velavox/)** (with live OTA feed and interactive client-side AEAD simulator) or grab prebuilt installers and SHA-256 checksums directly from **[GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest)**.
+| Criterion | Velavox | Discord | Matrix / Element | Signal |
+| :--- | :--- | :--- | :--- | :--- |
+| **Default Message E2EE** | Double Ratchet v3 & OpenMLS | Server plaintext | Olm / Megolm | Signal Protocol |
+| **Desktop Architecture** | Tauri v2 + Rust (WebView2) | Electron | Electron | Electron |
+| **60 FPS Screen & 48 kHz Audio** | Free (up to 12 Mbps) | Paid tier limits | Limited (widgets) | Basic 1:1 / group |
+| **Proxy & Network Privacy** | Tor / WARP / SOCKS5 Profiles | None | External proxy | External proxy |
+| **Self-Hosting** | Full control | Closed cloud | Federated servers | Centralized |
+| **Open Source & Telemetry** | AGPL-3.0 · Zero trackers | Closed source | Apache-2.0 | AGPL-3.0 |
+
+---
+
+## Download & Verification
+
+> [!TIP]
+> Grab the signed Windows installer (`x64`) from the **[Official Website](https://ttmadethat.shop/velavox/)** (with live OTA updates and an interactive client-side AEAD simulator) or directly from **[GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest)**.
 
 ### Verify Installer Integrity (Windows PowerShell)
 
@@ -111,13 +159,17 @@ Download the signed Windows installer (`x64`) from the **[Official Website](http
 Get-FileHash -Algorithm SHA256 .\Velavox_1.4.5_x64-setup.exe
 ```
 
-Compare the resulting hash against `SHA256SUMS.txt` attached to the release before running the installer.
+Compare the output against `SHA256SUMS.txt` attached to the release before running setup.
 
-> **Upgrading from an earlier installation:** Existing accounts, encrypted local databases, and E2EE keys are preserved automatically during installation.
+> [!NOTE]
+> Upgrading from an earlier installation preserves existing accounts, encrypted local SQLite databases, and E2EE keys automatically.
 
 ---
 
 ## Build from Source
+
+<details>
+<summary><strong>Prerequisites, Development & Verification Commands</strong></summary>
 
 ### Prerequisites
 
@@ -151,13 +203,31 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
 npm run tauri:build
 ```
 
+</details>
+
+<details>
+<summary><strong>Repository Layout</strong></summary>
+
+```text
+Velavox/
+├── src/               # Svelte 5 / SvelteKit frontend, stores, audio worklets & UI
+├── src-tauri/         # Rust core: crypto, SQLite vault, network, media & Tauri v2 commands
+├── static/            # Icons, sound effects, RNNoise & DeepFilterNet3 WASM assets
+├── CHANGELOG.md       # Release history and notable changes
+├── SECURITY.md        # Vulnerability disclosure policy
+└── LICENSE            # GNU Affero General Public License v3.0 or later
+```
+
+</details>
+
 ---
 
 ## Project Links
 
-| Document | Description |
+| Resource | Description |
 | :--- | :--- |
 | [Official Website](https://ttmadethat.shop/velavox/) | Downloads, live release notes, interactive AEAD lab & architecture overview |
+| [GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest) | Signed Windows installers, `.sig` files & `SHA256SUMS.txt` |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and notable changes |
 | [SECURITY.md](SECURITY.md) | Vulnerability disclosure policy |
 | [LICENSE](LICENSE) | GNU Affero General Public License v3.0 or later |
@@ -166,8 +236,8 @@ npm run tauri:build
 
 ## Security & Support
 
-- **Security vulnerabilities:** Please report privately via **[GitHub Security Advisories](https://github.com/LilDosto/Velavox/security/advisories/new)** (see [SECURITY.md](SECURITY.md)). Do not open public issues for undisclosed security vulnerabilities.
-- **Bug reports & feature requests:** Use **[GitHub Issues](https://github.com/LilDosto/Velavox/issues)**.
+- **Security vulnerabilities:** Report privately via **[GitHub Security Advisories](https://github.com/LilDosto/Velavox/security/advisories/new)** (see [SECURITY.md](SECURITY.md)). Do not open public issues for undisclosed vulnerabilities.
+- **Bug reports & feature requests:** Open an issue on **[GitHub Issues](https://github.com/LilDosto/Velavox/issues)**.
 
 ---
 
