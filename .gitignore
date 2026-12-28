@@ -194,7 +194,10 @@ scratch/
 /myinstants-api/
 /examples/
 /brand/
-/docs/
+/docs/*
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/social-preview.png
 /tests/
 /web/
 /sounds/

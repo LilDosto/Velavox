@@ -66,6 +66,25 @@
 | :--- | :--- | :--- | :--- |
 | **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **LiveKit SFU · 48 kHz Opus · 60 FPS / 12 Mbps** | **Minisign-Signed OTA · AGPL-3.0** |
 
+### Lightweight Footprint (`v1.4.5`, Windows x64)
+
+| Metric | Velavox | Typical Electron Chat App |
+| :--- | :--- | :--- |
+| **Installer Size (NSIS)** | **19.1 MB** (`20,047,722` bytes) | ~100 – 150 MB |
+| **Desktop Runtime** | **Tauri v2 + Rust (WebView2)** | Bundled Chromium (Electron) |
+| **Rust Core Process (`ld-chat.exe`)** | **~58.1 MB** (live measured) | N/A |
+| **Total Active Session (Core + WebView2)** | **~708.3 MB** (`58.1 MB` Rust core + `650.2 MB` shared WebView2 renderer/GPU across 7 processes with media loaded) | ~700 MB – 1.2 GB+ active session (bundled Chromium) |
+
+### Preview
+
+<!-- Add real masked screenshots to docs/assets/ (or static/screenshots/) and uncomment below:
+<p align="center">
+  <img src="docs/assets/screenshot-chat.png" alt="Velavox encrypted chat workspace" width="49%" />
+  <img src="docs/assets/screenshot-voice.png" alt="Velavox 60 FPS voice & screen share room" width="49%" />
+</p>
+-->
+> **Screenshots & Demo:** Drop `screenshot-chat.png` and `screenshot-voice.png` into `docs/assets/` (and un-ignore them in `.gitignore` or serve from `static/`) and uncomment the block above. A 10-second MP4 walkthrough can also be dragged directly onto GitHub to embed inline.
+
 ## Overview
 
 **Velavox** is an open-source desktop communication client engineered for low overhead while gaming, verifiable client-side encryption, and full self-hostability. Powered by a **Rust** security core inside **Tauri v2** and a reactive **Svelte 5** interface, every message, attachment, local database entry, and real-time media stream is protected on-device before leaving your machine. Private keys stay strictly inside Rust and the operating system vault—never exposed to JavaScript or the DOM—with zero analytics or tracking SDKs.
@@ -153,6 +172,14 @@ Content encryption and routing metadata are separated transparently—no vague c
 > [!TIP]
 > Grab the signed Windows installer (`x64`) from the **[Official Website](https://ttmadethat.shop/velavox/)** (with live OTA updates and an interactive client-side AEAD simulator) or directly from **[GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest)**.
 
+### Windows Package Manager (`winget` — manifest ready)
+
+```powershell
+winget install LilDosto.Velavox
+```
+
+> Manifests are staged under `packaging/winget/LilDosto.Velavox/1.4.5/` (pending submission to `microsoft/winget-pkgs`).
+
 ### Verify Installer Integrity (Windows PowerShell)
 
 ```powershell
@@ -167,6 +194,8 @@ Compare the output against `SHA256SUMS.txt` attached to the release before runni
 ---
 
 ## Build from Source
+
+Looking to run your own backend? See the complete 1-page **[SELF_HOSTING.md](SELF_HOSTING.md)** guide for self-hosted Supabase, LiveKit, SQL migrations, and Edge Functions.
 
 <details>
 <summary><strong>Prerequisites, Development & Verification Commands</strong></summary>
@@ -227,6 +256,7 @@ Velavox/
 | Resource | Description |
 | :--- | :--- |
 | [Official Website](https://ttmadethat.shop/velavox/) | Downloads, live release notes, interactive AEAD lab & architecture overview |
+| [SELF_HOSTING.md](SELF_HOSTING.md) | 1-page self-hosting guide (Supabase, LiveKit, migrations & Edge Functions) |
 | [GitHub Releases](https://github.com/LilDosto/Velavox/releases/latest) | Signed Windows installers, `.sig` files & `SHA256SUMS.txt` |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and notable changes |
 | [SECURITY.md](SECURITY.md) | Vulnerability disclosure policy |
