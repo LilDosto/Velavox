@@ -1128,8 +1128,12 @@
       bind:clientHeight={dmSplitAvailHeight}
     >
       {#if isInThisDmCall}
-        {#if callStageMode === 'full'}
-          <div class="veil-voice-stage-full veil-dm-full-stage">
+        <!-- Single persistent VideoCall instance (K6): switching split <-> full never remounts tracks. -->
+        <div
+          class={callStageMode === 'full' ? 'veil-voice-stage-full veil-dm-full-stage' : 'veil-dm-call-panel'}
+          style={callStageMode === 'split' ? `height: ${dmCallHeightPx}px;` : undefined}
+        >
+          {#if callStageMode === 'full'}
             <div class="veil-dm-stage-header">
               <button
                 type="button"
@@ -1141,12 +1145,7 @@
                 <span>Sohbeti Göster</span>
               </button>
             </div>
-            {#await loadVideoCall() then { default: VideoCall }}
-              <VideoCall />
-            {/await}
-          </div>
-        {:else}
-          <div class="veil-dm-call-panel" style="height: {dmCallHeightPx}px;">
+          {:else}
             <div class="veil-dm-stage-header-mini">
               <button
                 type="button"
@@ -1158,11 +1157,13 @@
                 <Icon name="maximize-2" size={14} />
               </button>
             </div>
-            {#await loadVideoCall() then { default: VideoCall }}
-              <VideoCall />
-            {/await}
-          </div>
+          {/if}
+          {#await loadVideoCall() then { default: VideoCall }}
+            <VideoCall />
+          {/await}
+        </div>
 
+        {#if callStageMode === 'split'}
           <div
             class="veil-dm-call-resizer"
             class:active={isResizingDmCall}

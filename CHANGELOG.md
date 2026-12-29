@@ -4,6 +4,12 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.4] - 2026-12-29
+
+### Improved
+- **Rust Native Ekran Paylaşımı Motoru (Faz 1–2):** Yalnızca bitrate yöneten `NativeBitrateController` (2.5 sn başlangıç koruması + asimetrik histerezis, başlangıç çözünürlük/FPS kırpma yok), çapraz GPU MFT sertleştirmesi (async MFT müzakeresi, post-negotiation `ICodecAPI`, `MF_E_TRANSFORM_STREAM_CHANGE`, tek-thread TDR kurtarma ve CPU staging'li Windows Inbox Software H.264 son çare yedeği), WASAPI `WAVEFORMATEXTENSIBLE` `SubFormat` (`i16`/`i24`/`i32`/`f32`) + sürekli-fazlı `44.1/48/96 kHz` resampler + normalize 5.1/7.1 downmix + gerçek fade-out + cihaz kopma kurtarması (`AUDCLNT_E_DEVICE_INVALIDATED`), `FramePacer` + monotonik PTS, SDR'ye dokunmayan HDR koruması, UWP `CoreWindow` ses PID çözümlemesi, UAC pencere uyarısı ve küçültülmüş pencere zarif duraklatma (`pausedMinimized`).
+- **Webcam, Sıfır-Flaş Geçişler, Performans & UX (Faz 3–4):** `mediaStatsStore` izolasyonuyla 2 sn'lik kök store render fırtınasının giderilmesi, `dynacast` korumalı 4.5 sn kamera stall bekçisi + çıplak `{ video: true }` ve debounced `mute`/uyku-uyanma kurtarması, tek kalıcı keyed DOM ağaçları + ertelenmiş detach (`videoTrackHandoff`) ile sıfır-flaş görünüm/PiP geçişleri, `nativeShareStarting` keyframe kuyruklaması + `[200, 700, 1500, 3000] ms` başlangıç IDR + `hasFirstFrame` korumasıyla hızlı TTFF, iki aşamalı anında açılan ekran seçici (aktif sekme öncelikli küçük resimler), merkezi Türkçe `humanizeMediaError` katmanı ve `ConnectionStatsPopover` yerel Rust + delta paket kaybı istatistikleri.
+
 ## [1.5.3] - 2026-12-29
 
 ### Fixed

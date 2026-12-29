@@ -34,7 +34,7 @@ When submitting a report, please include:
 Official Windows installers published on [GitHub Releases](https://github.com/LilDosto/Velavox/releases) are accompanied by `SHA256SUMS.txt` and a Minisign `.sig` signature. Always verify the installer checksum before execution:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.5.3_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.5.4_x64-setup.exe
 ```
 
 ## E2EE Threat Model Summary

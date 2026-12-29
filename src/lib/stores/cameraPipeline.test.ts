@@ -66,12 +66,15 @@ const mocks = vi.hoisted(() => {
   interface MockMediaStreamTrack {
     id: string;
     readyState: 'live' | 'ended';
+    muted: boolean;
     contentHint: string;
     stop: ReturnType<typeof vi.fn>;
     getSettings: () => Record<string, unknown>;
     addEventListener: ReturnType<typeof vi.fn>;
     removeEventListener: ReturnType<typeof vi.fn>;
     emitEnded: () => void;
+    emitMute: () => void;
+    emitUnmute: () => void;
     listenerCount: () => number;
   }
 
@@ -100,9 +103,12 @@ const mocks = vi.hoisted(() => {
   function makeMockCamTrack(): MockMediaStreamTrack {
     camSeq += 1;
     const endedListeners = new Set<() => void>();
+    const muteListeners = new Set<() => void>();
+    const unmuteListeners = new Set<() => void>();
     const msTrack: MockMediaStreamTrack = {
       id: `cam-ms-${camSeq}`,
       readyState: 'live',
+      muted: false,
       contentHint: '',
       stop: vi.fn(() => {
         msTrack.readyState = 'ended';
@@ -110,13 +116,25 @@ const mocks = vi.hoisted(() => {
       getSettings: () => ({ deviceId: settingsState.videoDeviceId ?? 'hw-default-cam' }),
       addEventListener: vi.fn((ev: string, fn: () => void) => {
         if (ev === 'ended') endedListeners.add(fn);
+        if (ev === 'mute') muteListeners.add(fn);
+        if (ev === 'unmute') unmuteListeners.add(fn);
       }),
       removeEventListener: vi.fn((ev: string, fn: () => void) => {
         if (ev === 'ended') endedListeners.delete(fn);
+        if (ev === 'mute') muteListeners.delete(fn);
+        if (ev === 'unmute') unmuteListeners.delete(fn);
       }),
       emitEnded: () => {
         msTrack.readyState = 'ended';
         for (const fn of Array.from(endedListeners)) fn();
+      },
+      emitMute: () => {
+        msTrack.muted = true;
+        for (const fn of Array.from(muteListeners)) fn();
+      },
+      emitUnmute: () => {
+        msTrack.muted = false;
+        for (const fn of Array.from(unmuteListeners)) fn();
       },
       listenerCount: () => endedListeners.size,
     };
@@ -516,5 +534,55 @@ describe('Camera pipeline regression tests (K1, K2, K3, K6, Y1, O3)', () => {
     handlers[0](decryptErr);
     await new Promise((r) => setTimeout(r, 20));
     expect(mocks.mlsApi.callKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('Y5: falls back to unconstrained { video: true } (capOpts === undefined) when all profiles throw OverconstrainedError', async () => {
+    const { mediaStore } = await import('./media');
+    await mediaStore.joinVoice('ch-cam-y5-over');
+    const room = mocks.getLastRoom()!;
+
+    mocks.setCameraImpl(async (_enabled, cap) => {
+      if (cap !== undefined) {
+        throw Object.assign(new Error('constraint unsupported'), { name: 'OverconstrainedError' });
+      }
+      const created = mocks.makeMockCamPub();
+      mocks.setCurrentCamPub(created);
+      room.localParticipant.isCameraEnabled = true;
+      room.localParticipant.videoTrackPublications.set(created.trackSid, created);
+      return created;
+    });
+
+    await mediaStore.toggleCamera();
+
+    const calls = room.localParticipant.setCameraEnabled.mock.calls;
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(calls[calls.length - 1][1]).toBeUndefined();
+    expect(get(mediaStore).isCameraOn).toBe(true);
+    expect(get(mediaStore).isCameraBusy).toBe(false);
+  });
+
+  it('Y5: debounced mute recovery cancels on unmute < 2.5s and recovers once after >= 2.5s mute', async () => {
+    vi.useFakeTimers();
+    const { mediaStore } = await import('./media');
+    await mediaStore.joinVoice('ch-cam-y5-mute');
+    const room = mocks.getLastRoom()!;
+
+    await mediaStore.toggleCamera();
+    const firstTrack = mocks.getLastCamTrack()!;
+    expect(room.localParticipant.setCameraEnabled).toHaveBeenCalledTimes(1);
+
+    // Brief mute (< 2.5s) followed by unmute must NOT trigger recovery.
+    firstTrack.emitMute();
+    await vi.advanceTimersByTimeAsync(1500);
+    firstTrack.emitUnmute();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(room.localParticipant.setCameraEnabled).toHaveBeenCalledTimes(1);
+
+    // Sustained mute (>= 2.5s) triggers single automatic recovery.
+    firstTrack.emitMute();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(room.localParticipant.setCameraEnabled).toHaveBeenCalledTimes(2);
+    const secondTrack = mocks.getLastCamTrack()!;
+    expect(secondTrack.id).not.toBe(firstTrack.id);
   });
 });

@@ -5,6 +5,7 @@ import {
   WEBCAM_PROFILES,
   buildWebcamMediaTrackConstraints,
   buildWebcamPublishOptions,
+  evaluateCameraStallDecision,
   fallbackWebcamProfile,
   normalizeWebcamProfile,
 } from './cameraQuality';
@@ -168,5 +169,55 @@ describe('extended screen share tiers, optional simulcast, and viewer quality ov
         isScreenShare: true,
       }),
     ).toBe(VideoQuality.HIGH);
+  });
+
+  it('protects alone dynacast cameras from false stall alarms while catching dead tracks and viewer stalls (K5)', () => {
+    // Alone in room: framesEncoded === 0 is expected under LiveKit dynacast.
+    expect(
+      evaluateCameraStallDecision({
+        localTrackLive: true,
+        localCaptureDimsZero: false,
+        remoteViewerCount: 0,
+        hasOutboundVideoReport: true,
+        framesEncoded: 0,
+        bytesSent: 0,
+      }),
+    ).toBe('ok_alone_dynacast');
+
+    // Alone in room with dead local track MUST still trigger local recovery.
+    expect(
+      evaluateCameraStallDecision({
+        localTrackLive: false,
+        localCaptureDimsZero: false,
+        remoteViewerCount: 0,
+        hasOutboundVideoReport: false,
+        framesEncoded: 0,
+        bytesSent: 0,
+      }),
+    ).toBe('stalled_local');
+
+    // Remote viewer present with 0 encoded frames and 0 bytes MUST trigger codec fallback.
+    expect(
+      evaluateCameraStallDecision({
+        localTrackLive: true,
+        localCaptureDimsZero: false,
+        remoteViewerCount: 1,
+        hasOutboundVideoReport: true,
+        framesEncoded: 0,
+        bytesSent: 0,
+      }),
+    ).toBe('stalled_encoder');
+
+    // Remote viewer present with real encoded frames is healthy.
+    expect(
+      evaluateCameraStallDecision({
+        localTrackLive: true,
+        localCaptureDimsZero: false,
+        remoteViewerCount: 1,
+        hasOutboundVideoReport: true,
+        framesEncoded: 120,
+        bytesSent: 400_000,
+      }),
+    ).toBe('healthy');
   });
 });

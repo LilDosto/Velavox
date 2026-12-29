@@ -19,6 +19,7 @@ export interface NativeCaptureSource {
   height: number;
   is_primary: boolean;
   is_minimized: boolean;
+  is_elevated?: boolean;
   thumbnail_data_url: string | null;
 }
 

@@ -34,6 +34,17 @@ export interface VideoStreamDiag {
   bitrateKbps: number | null;
   qualityLimitationReason: string | null;
   packetLossPct: number | null;
+  freezeCount?: number | null;
+  framesDropped?: number | null;
+  layerCount?: number;
+}
+
+export interface AudioStreamDiag {
+  direction: 'outbound' | 'inbound';
+  codec: string | null;
+  bitrateKbps: number | null;
+  packetLossPct: number | null;
+  jitterMs: number | null;
 }
 
 /**
@@ -54,12 +65,27 @@ export interface WebRtcDiagnostics {
   availableOutgoingKbps: number | null;
   outboundVideo: VideoStreamDiag | null;
   inboundVideo: VideoStreamDiag | null;
+  outboundCamera?: VideoStreamDiag | null;
+  outboundScreen?: VideoStreamDiag | null;
+  inboundCamera?: VideoStreamDiag | null;
+  inboundScreen?: VideoStreamDiag | null;
+  inboundAudio?: AudioStreamDiag | null;
+  outboundAudio?: AudioStreamDiag | null;
+  e2eeActive?: boolean;
+  e2eeEpoch?: number | null;
   updatedAt: number;
 }
 
 export interface BitrateCounterSnapshot {
   bytes: number;
   timestampMs: number;
+  packetsLost?: number;
+  packetsReceived?: number;
+}
+
+export interface VideoTrackHints {
+  screenTrackIds?: ReadonlySet<string>;
+  cameraTrackIds?: ReadonlySet<string>;
 }
 
 export const ICE_WARMUP_FILTER_MS = 3_000;
@@ -237,42 +263,17 @@ function cleanCodecName(mimeType: unknown): string | null {
   return (slash >= 0 ? mimeType.slice(slash + 1) : mimeType).toUpperCase();
 }
 
-export function extractVideoStreamDiag(
-  stats: RTCStatsReport | null | undefined,
+function buildDiagFromRtpGroup(
+  rtpReports: Record<string, unknown>[],
   direction: 'outbound' | 'inbound',
+  codecs: Map<string, string>,
+  maxFractionLost: number | null,
   prevCounters: Map<string, BitrateCounterSnapshot>,
+  keyPrefix: string,
 ): VideoStreamDiag | null {
-  if (!stats) return null;
-
-  const codecs = new Map<string, string>();
-  const rtpReports: Record<string, unknown>[] = [];
-  let maxFractionLost: number | null = null;
-
-  stats.forEach((raw) => {
-    const r = raw as unknown as Record<string, unknown>;
-    if (r.type === 'codec' && typeof r.id === 'string') {
-      const name = cleanCodecName(r.mimeType);
-      if (name) codecs.set(r.id, name);
-    } else if (
-      r.type === (direction === 'outbound' ? 'outbound-rtp' : 'inbound-rtp') &&
-      (r.kind === 'video' || r.mediaType === 'video')
-    ) {
-      if (direction === 'outbound' && r.active === false) return;
-      rtpReports.push(r);
-    } else if (
-      direction === 'outbound' &&
-      r.type === 'remote-inbound-rtp' &&
-      (r.kind === 'video' || r.mediaType === 'video') &&
-      typeof r.fractionLost === 'number' &&
-      Number.isFinite(r.fractionLost)
-    ) {
-      maxFractionLost = Math.max(maxFractionLost ?? 0, r.fractionLost);
-    }
-  });
-
   if (rtpReports.length === 0) return null;
 
-  // Pick the highest-resolution active video stream (e.g. top simulcast layer or main screen share)
+  // Pick the highest-resolution active video stream (e.g. top simulcast layer) for metadata.
   let best = rtpReports[0];
   let bestScore = -1;
   for (const r of rtpReports) {
@@ -298,20 +299,52 @@ export function extractVideoStreamDiag(
       ? Math.round(best.framesPerSecond)
       : null;
 
-  const rawBytes = direction === 'outbound' ? best.bytesSent : best.bytesReceived;
-  const rawTs = best.timestamp;
-  let bitrateKbps: number | null = null;
-  const counterKey = `${direction}:${String(best.id ?? best.ssrc ?? 'video')}`;
-  if (typeof rawBytes === 'number' && typeof rawTs === 'number') {
+  // Sum delta bitrates across all active simulcast layers in this group.
+  let totalKbps = 0;
+  let hasAnyBitrate = false;
+  let totalDeltaLost = 0;
+  let totalDeltaRecv = 0;
+  let hasDeltaPackets = false;
+  for (const r of rtpReports) {
+    const rawBytes = direction === 'outbound' ? r.bytesSent : r.bytesReceived;
+    const rawTs = r.timestamp;
+    const counterKey = `${direction}:${String(r.id ?? r.ssrc ?? keyPrefix)}`;
     const prev = prevCounters.get(counterKey);
-    if (prev && rawTs > prev.timestampMs && rawBytes >= prev.bytes) {
-      const dtSec = (rawTs - prev.timestampMs) / 1000;
-      if (dtSec > 0.2) {
-        bitrateKbps = Math.round(((rawBytes - prev.bytes) * 8) / dtSec / 1000);
+    const currLost = typeof r.packetsLost === 'number' ? Math.max(0, r.packetsLost) : undefined;
+    const currRecv = typeof r.packetsReceived === 'number' ? Math.max(0, r.packetsReceived) : undefined;
+
+    if (typeof rawBytes === 'number' && typeof rawTs === 'number') {
+      if (prev && rawTs > prev.timestampMs && rawBytes >= prev.bytes) {
+        const dtSec = (rawTs - prev.timestampMs) / 1000;
+        if (dtSec > 0.2) {
+          totalKbps += ((rawBytes - prev.bytes) * 8) / dtSec / 1000;
+          hasAnyBitrate = true;
+        }
       }
     }
-    prevCounters.set(counterKey, { bytes: rawBytes, timestampMs: rawTs });
+    if (direction === 'inbound' && currLost !== undefined && currRecv !== undefined) {
+      if (
+        prev &&
+        prev.packetsLost !== undefined &&
+        prev.packetsReceived !== undefined &&
+        currLost >= prev.packetsLost &&
+        currRecv >= prev.packetsReceived
+      ) {
+        totalDeltaLost += currLost - prev.packetsLost;
+        totalDeltaRecv += currRecv - prev.packetsReceived;
+        hasDeltaPackets = true;
+      }
+    }
+    if (typeof rawBytes === 'number' && typeof rawTs === 'number') {
+      prevCounters.set(counterKey, {
+        bytes: rawBytes,
+        timestampMs: rawTs,
+        packetsLost: currLost,
+        packetsReceived: currRecv,
+      });
+    }
   }
+  const bitrateKbps = hasAnyBitrate ? Math.round(totalKbps) : null;
 
   const codec =
     typeof best.codecId === 'string' ? (codecs.get(best.codecId) ?? null) : null;
@@ -338,15 +371,28 @@ export function extractVideoStreamDiag(
   let packetLossPct: number | null = null;
   if (direction === 'outbound' && maxFractionLost !== null) {
     packetLossPct = Math.round(maxFractionLost * 1000) / 10;
-  } else if (
-    direction === 'inbound' &&
-    typeof best.packetsLost === 'number' &&
-    typeof best.packetsReceived === 'number' &&
-    best.packetsReceived + Math.max(0, best.packetsLost) > 0
-  ) {
-    const total = best.packetsReceived + Math.max(0, best.packetsLost);
-    packetLossPct = Math.round((Math.max(0, best.packetsLost) / total) * 1000) / 10;
+  } else if (direction === 'inbound') {
+    if (hasDeltaPackets) {
+      const total = totalDeltaRecv + totalDeltaLost;
+      packetLossPct = total > 0 ? Math.round((totalDeltaLost / total) * 1000) / 10 : 0;
+    } else if (
+      typeof best.packetsLost === 'number' &&
+      typeof best.packetsReceived === 'number' &&
+      best.packetsReceived + Math.max(0, best.packetsLost) > 0
+    ) {
+      const total = best.packetsReceived + Math.max(0, best.packetsLost);
+      packetLossPct = Math.round((Math.max(0, best.packetsLost) / total) * 1000) / 10;
+    }
   }
+
+  const freezeCount =
+    direction === 'inbound' && typeof best.freezeCount === 'number' && Number.isFinite(best.freezeCount)
+      ? Math.max(0, Math.round(best.freezeCount))
+      : null;
+  const framesDropped =
+    direction === 'inbound' && typeof best.framesDropped === 'number' && Number.isFinite(best.framesDropped)
+      ? Math.max(0, Math.round(best.framesDropped))
+      : null;
 
   return {
     direction,
@@ -359,5 +405,200 @@ export function extractVideoStreamDiag(
     bitrateKbps,
     qualityLimitationReason,
     packetLossPct,
+    freezeCount,
+    framesDropped,
+    layerCount: rtpReports.length,
+  };
+}
+
+function classifyVideoStreamKind(
+  report: Record<string, unknown>,
+  mediaSources: Map<string, Record<string, unknown>>,
+  hints?: VideoTrackHints,
+): 'screen' | 'camera' | 'unknown' {
+  const trackId = typeof report.trackIdentifier === 'string' ? report.trackIdentifier : null;
+  if (trackId) {
+    if (hints?.screenTrackIds?.has(trackId)) return 'screen';
+    if (hints?.cameraTrackIds?.has(trackId)) return 'camera';
+  }
+  const sourceId = typeof report.mediaSourceId === 'string' ? report.mediaSourceId : null;
+  const src = sourceId ? mediaSources.get(sourceId) : undefined;
+  const contentType = typeof src?.contentType === 'string' ? src.contentType.toLowerCase() : '';
+  if (contentType === 'screenshare' || contentType === 'screen') return 'screen';
+  const contentHint = typeof report.contentHint === 'string' ? report.contentHint.toLowerCase() : '';
+  if (contentHint === 'detail') return 'screen';
+  return 'unknown';
+}
+
+export function extractVideoStreamDiag(
+  stats: RTCStatsReport | null | undefined,
+  direction: 'outbound' | 'inbound',
+  prevCounters: Map<string, BitrateCounterSnapshot>,
+): VideoStreamDiag | null {
+  return extractSplitVideoDiags(stats, direction, prevCounters).best;
+}
+
+export function extractSplitVideoDiags(
+  stats: RTCStatsReport | null | undefined,
+  direction: 'outbound' | 'inbound',
+  prevCounters: Map<string, BitrateCounterSnapshot>,
+  hints?: VideoTrackHints,
+): { camera: VideoStreamDiag | null; screen: VideoStreamDiag | null; best: VideoStreamDiag | null } {
+  if (!stats) return { camera: null, screen: null, best: null };
+
+  const codecs = new Map<string, string>();
+  const mediaSources = new Map<string, Record<string, unknown>>();
+  const rtpReports: Record<string, unknown>[] = [];
+  let maxFractionLost: number | null = null;
+
+  stats.forEach((raw) => {
+    const r = raw as unknown as Record<string, unknown>;
+    if (r.type === 'codec' && typeof r.id === 'string') {
+      const name = cleanCodecName(r.mimeType);
+      if (name) codecs.set(r.id, name);
+    } else if (r.type === 'media-source' && typeof r.id === 'string') {
+      mediaSources.set(r.id, r);
+    } else if (
+      r.type === (direction === 'outbound' ? 'outbound-rtp' : 'inbound-rtp') &&
+      (r.kind === 'video' || r.mediaType === 'video')
+    ) {
+      if (direction === 'outbound' && r.active === false) return;
+      rtpReports.push(r);
+    } else if (
+      direction === 'outbound' &&
+      r.type === 'remote-inbound-rtp' &&
+      (r.kind === 'video' || r.mediaType === 'video') &&
+      typeof r.fractionLost === 'number' &&
+      Number.isFinite(r.fractionLost)
+    ) {
+      maxFractionLost = Math.max(maxFractionLost ?? 0, r.fractionLost);
+    }
+  });
+
+  if (rtpReports.length === 0) return { camera: null, screen: null, best: null };
+
+  const cameraReports: Record<string, unknown>[] = [];
+  const screenReports: Record<string, unknown>[] = [];
+  for (const r of rtpReports) {
+    const kind = classifyVideoStreamKind(r, mediaSources, hints);
+    if (kind === 'screen') screenReports.push(r);
+    else if (kind === 'camera') cameraReports.push(r);
+  }
+
+  const camera = buildDiagFromRtpGroup(cameraReports, direction, codecs, maxFractionLost, prevCounters, 'cam');
+  const screen = buildDiagFromRtpGroup(screenReports, direction, codecs, maxFractionLost, prevCounters, 'scr');
+
+  let best: VideoStreamDiag | null = null;
+  if (cameraReports.length === 0 && screenReports.length === 0) {
+    // Group simulcast layers belonging to the same mid/track for accurate combined bitrate.
+    best = buildDiagFromRtpGroup(rtpReports, direction, codecs, maxFractionLost, prevCounters, 'vid');
+  } else {
+    const pickArea = (d: VideoStreamDiag | null) => (d ? (d.width ?? 0) * (d.height ?? 0) : -1);
+    best = pickArea(screen) >= pickArea(camera) ? (screen ?? camera) : (camera ?? screen);
+  }
+
+  return { camera, screen, best };
+}
+
+export function extractAudioStreamDiag(
+  stats: RTCStatsReport | null | undefined,
+  direction: 'outbound' | 'inbound',
+  prevCounters: Map<string, BitrateCounterSnapshot>,
+): AudioStreamDiag | null {
+  if (!stats) return null;
+
+  const codecs = new Map<string, string>();
+  const rtpReports: Record<string, unknown>[] = [];
+  let maxFractionLost: number | null = null;
+
+  stats.forEach((raw) => {
+    const r = raw as unknown as Record<string, unknown>;
+    if (r.type === 'codec' && typeof r.id === 'string') {
+      const name = cleanCodecName(r.mimeType);
+      if (name) codecs.set(r.id, name);
+    } else if (
+      r.type === (direction === 'outbound' ? 'outbound-rtp' : 'inbound-rtp') &&
+      (r.kind === 'audio' || r.mediaType === 'audio')
+    ) {
+      if (direction === 'outbound' && r.active === false) return;
+      rtpReports.push(r);
+    } else if (
+      direction === 'outbound' &&
+      r.type === 'remote-inbound-rtp' &&
+      (r.kind === 'audio' || r.mediaType === 'audio') &&
+      typeof r.fractionLost === 'number' &&
+      Number.isFinite(r.fractionLost)
+    ) {
+      maxFractionLost = Math.max(maxFractionLost ?? 0, r.fractionLost);
+    }
+  });
+
+  if (rtpReports.length === 0) return null;
+
+  let totalKbps = 0;
+  let hasAnyBitrate = false;
+  let totalDeltaLost = 0;
+  let totalDeltaRecv = 0;
+  let hasDeltaPackets = false;
+  let maxJitterMs: number | null = null;
+  let codec: string | null = null;
+
+  for (const r of rtpReports) {
+    if (!codec && typeof r.codecId === 'string') codec = codecs.get(r.codecId) ?? null;
+    const rawBytes = direction === 'outbound' ? r.bytesSent : r.bytesReceived;
+    const rawTs = r.timestamp;
+    const key = `aud:${direction}:${String(r.id ?? r.ssrc ?? 'audio')}`;
+    const prev = prevCounters.get(key);
+    const currLost = typeof r.packetsLost === 'number' ? Math.max(0, r.packetsLost) : undefined;
+    const currRecv = typeof r.packetsReceived === 'number' ? Math.max(0, r.packetsReceived) : undefined;
+
+    if (typeof rawBytes === 'number' && typeof rawTs === 'number') {
+      if (prev && rawTs > prev.timestampMs && rawBytes >= prev.bytes) {
+        const dtSec = (rawTs - prev.timestampMs) / 1000;
+        if (dtSec > 0.2) {
+          totalKbps += ((rawBytes - prev.bytes) * 8) / dtSec / 1000;
+          hasAnyBitrate = true;
+        }
+      }
+      prevCounters.set(key, {
+        bytes: rawBytes,
+        timestampMs: rawTs,
+        packetsLost: currLost,
+        packetsReceived: currRecv,
+      });
+    }
+    if (direction === 'inbound' && currLost !== undefined && currRecv !== undefined) {
+      if (
+        prev &&
+        prev.packetsLost !== undefined &&
+        prev.packetsReceived !== undefined &&
+        currLost >= prev.packetsLost &&
+        currRecv >= prev.packetsReceived
+      ) {
+        totalDeltaLost += currLost - prev.packetsLost;
+        totalDeltaRecv += currRecv - prev.packetsReceived;
+        hasDeltaPackets = true;
+      }
+    }
+    if (direction === 'inbound' && typeof r.jitter === 'number' && Number.isFinite(r.jitter)) {
+      const ms = Math.round(r.jitter * 1000);
+      maxJitterMs = maxJitterMs === null ? ms : Math.max(maxJitterMs, ms);
+    }
+  }
+
+  let packetLossPct: number | null = null;
+  if (direction === 'outbound' && maxFractionLost !== null) {
+    packetLossPct = Math.round(maxFractionLost * 1000) / 10;
+  } else if (direction === 'inbound' && hasDeltaPackets) {
+    const total = totalDeltaRecv + totalDeltaLost;
+    packetLossPct = total > 0 ? Math.round((totalDeltaLost / total) * 1000) / 10 : 0;
+  }
+
+  return {
+    direction,
+    codec,
+    bitrateKbps: hasAnyBitrate ? Math.round(totalKbps) : null,
+    packetLossPct,
+    jitterMs: maxJitterMs,
   };
 }

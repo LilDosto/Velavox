@@ -22,6 +22,7 @@
     loadHideLocalScreenPreview,
     saveHideLocalScreenPreview,
   } from '$lib/utils/screenShareQuality';
+  import { completeTrackAttach, scheduleTrackDetach } from '$lib/utils/videoTrackHandoff';
   import Icon from '../ui/Icon.svelte';
 
   let {
@@ -64,6 +65,7 @@
   let subscribeRequestedSid: string | null = null;
   let subscribeRetry: { sid: string; timer: ReturnType<typeof setTimeout> } | null = null;
   let isSharingActive = $state(false);
+  let hasFirstFrame = $state(false);
   let streamPaused = $state(false);
   let hasScreenAudio = $state(false);
   let streamVolume = $state(100);
@@ -75,11 +77,38 @@
   let hysteresisState = createSubscriberHysteresisState();
   let upgradeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastAppliedQuality: number | null = null;
+  let prevFocused = false;
+  let prevCompact = false;
+  let lastSharerKey = '';
+  let keyframeRetryTimers: Array<ReturnType<typeof setTimeout>> = [];
   // Make-before-break spatial layer state (`screen` vs on-demand `screen-low`).
   let activeLayer = $state<'primary' | 'low'>('primary');
   let requestedLowProfile: LowLayerProfile | null = null;
   let lowLayerKeepalive: ReturnType<typeof setInterval> | null = null;
   let pendingSwapTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearKeyframeRetryTimers() {
+    for (const t of keyframeRetryTimers) {
+      clearTimeout(t);
+    }
+    keyframeRetryTimers = [];
+  }
+
+  function scheduleKeyframeRetries(ownerId: string) {
+    clearKeyframeRetryTimers();
+    if (!ownerId) return;
+    for (const delayMs of [400, 1000, 2000]) {
+      const t = setTimeout(() => {
+        if (hasFirstFrame || isLocal || !videoEl || videoEl.videoWidth > 0) {
+          if (videoEl && videoEl.videoWidth > 0) hasFirstFrame = true;
+          clearKeyframeRetryTimers();
+          return;
+        }
+        void mediaStore.requestScreenKeyframe(ownerId);
+      }, delayMs);
+      keyframeRetryTimers.push(t);
+    }
+  }
 
   function clearLowLayerKeepalive() {
     if (lowLayerKeepalive) {
@@ -184,11 +213,17 @@
       connectionQuality: media.connectionQuality,
       isScreenShare: true,
     });
+    const layoutExpanded =
+      (focused && !prevFocused) || (!compact && prevCompact);
+    prevFocused = focused;
+    prevCompact = compact;
     const stepped = stepSubscriberVideoQuality(
       hysteresisState,
       desired,
       media.connectionQuality,
       Date.now(),
+      undefined,
+      { bypassDwell: layoutExpanded },
     );
     hysteresisState = stepped.state;
     clearUpgradeTimer();
@@ -218,18 +253,12 @@
     }
   }
 
-  // Keep optional stage props accepted for caller compatibility when stage-level strip controls handle visibility.
-  $effect(() => {
-    void hideOthers;
-    void otherCount;
-    void onToggleHideOthers;
-  });
-
   onDestroy(() => {
     clearClickTimer();
     clearSubscribeRetry();
     clearUpgradeTimer();
     clearPendingSwapTimer();
+    clearKeyframeRetryTimers();
     updateLowLayerDemand(null);
     clearLowLayerKeepalive();
   });
@@ -311,7 +340,8 @@
     void media.viewerDataSaver;
     void media.connectionQuality;
     if (isLocal || !participant) return;
-    syncScreenSubscriberQuality(participant.getTrackPublication(Track.Source.ScreenShare));
+    const { primary, low } = findScreenSharePublications(participant);
+    syncScreenSubscriberQuality(activeLayer === 'low' ? (low ?? primary) : (primary ?? low));
   });
 
   $effect(() => {
@@ -400,6 +430,16 @@
         track.kind === Track.Kind.Video
       );
       isSharingActive = canAttach;
+      const sharerKey = p.identity || p.sid || '';
+      if (!canAttach || sharerKey !== lastSharerKey) {
+        // Reset first-frame gate ONLY when stream stops or sharer changes —
+        // never during `screen-low <-> primary` make-before-break layer swaps (K7).
+        if (!canAttach || lastSharerKey !== sharerKey) {
+          hasFirstFrame = false;
+          clearKeyframeRetryTimers();
+        }
+        lastSharerKey = sharerKey;
+      }
       streamPaused = Boolean(!isLocal && track && (track as { streamState?: string }).streamState === Track.StreamState.Paused);
       if (canAttach) syncScreenSubscriberQuality(pub);
 
@@ -447,6 +487,7 @@
           attachedTrackRef = track;
           try {
             track.attach(el);
+            completeTrackAttach(track, el);
           } catch {
             if (track.mediaStreamTrack) {
               el.srcObject = new MediaStream([track.mediaStreamTrack]);
@@ -458,6 +499,9 @@
               const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
               if (ownerId) {
                 void mediaStore.requestScreenKeyframe(ownerId);
+                if (!hasFirstFrame) {
+                  scheduleKeyframeRetries(ownerId);
+                }
               }
             }
           }
@@ -535,12 +579,9 @@
   });
 
   onDestroy(() => {
+    clearKeyframeRetryTimers();
     if (attachedTrackRef && videoEl) {
-      try { attachedTrackRef.detach(videoEl); } catch { /* best effort */ }
-    }
-    if (videoEl) {
-      try { videoEl.pause(); } catch { /* best effort */ }
-      videoEl.srcObject = null;
+      scheduleTrackDetach(attachedTrackRef, videoEl);
     }
     attachedTrackRef = null;
     attachedSid = null;
@@ -639,14 +680,41 @@
 >
   <video
     class="veil-screen-video"
-    class:hidden={!isSharingActive || isLocalNativeShare || (isLocal && localPreviewHidden)}
+    class:hidden={!isSharingActive || isLocalNativeShare || (isLocal && localPreviewHidden) || (!isLocal && !hasFirstFrame)}
     style:object-fit={focused ? objectFit : 'contain'}
     bind:this={videoEl}
     aria-label="Paylaşılan ekran"
     muted
     autoplay
     playsinline
+    onloadeddata={() => {
+      if (videoEl && videoEl.videoWidth > 0) {
+        hasFirstFrame = true;
+        clearKeyframeRetryTimers();
+      }
+    }}
+    onplaying={() => {
+      if (videoEl && videoEl.videoWidth > 0) {
+        hasFirstFrame = true;
+        clearKeyframeRetryTimers();
+      }
+    }}
+    onresize={() => {
+      if (videoEl && videoEl.videoWidth > 0) {
+        hasFirstFrame = true;
+        clearKeyframeRetryTimers();
+      }
+    }}
   ></video>
+
+  {#if isSharingActive && !isLocal && !hasFirstFrame && !streamPaused}
+    <div class="veil-screen-loading-overlay" role="status" aria-live="polite">
+      <div class="veil-screen-loading-spinner" aria-hidden="true"></div>
+      {#if !compact}
+        <span>Yayın görüntüsü yükleniyor…</span>
+      {/if}
+    </div>
+  {/if}
 
   {#if isSharingActive}
     {#if isLocalNativeShare}
@@ -674,6 +742,11 @@
             {/if}
             <span class="veil-native-chip">{nativeAudioLabel}</span>
           </div>
+          {#if media.nativeShareStatus?.pausedMinimized}
+            <span class="veil-native-chip warn" role="status">
+              Paylaşılan pencere küçültüldü — açıldığında devam edecek
+            </span>
+          {/if}
           {#if media.nativeShareStatus?.encoderName}
             <span class="veil-screen-preview-sub">{media.nativeShareStatus.encoderName}</span>
           {/if}
@@ -686,7 +759,9 @@
             <span>Yayını Durdur</span>
           </button>
         {:else}
-          <span class="veil-native-chip accent">CANLI</span>
+          <span class="veil-native-chip" class:accent={!media.nativeShareStatus?.pausedMinimized} class:warn={media.nativeShareStatus?.pausedMinimized}>
+            {media.nativeShareStatus?.pausedMinimized ? 'DURAKLATILDI' : 'CANLI'}
+          </span>
         {/if}
       </div>
     {:else if isLocal && localPreviewHidden}
@@ -1006,7 +1081,37 @@
   }
 
   .veil-screen-video.hidden {
-    display: none;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .veil-screen-loading-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    background: radial-gradient(circle at 50% 45%, rgba(20, 26, 38, 0.94), #090c12 75%);
+    color: #cbd5e1;
+    font-size: 12.5px;
+    font-weight: 500;
+    z-index: 2;
+    pointer-events: none;
+  }
+
+  .veil-screen-loading-spinner {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 2.5px solid rgba(255, 255, 255, 0.14);
+    border-top-color: #10b981;
+    animation: veil-spin 0.85s linear infinite;
+  }
+
+  @keyframes veil-spin {
+    to { transform: rotate(360deg); }
   }
 
   .veil-native-share-card {
@@ -1066,6 +1171,12 @@
     background: rgba(16, 185, 129, 0.18);
     border-color: rgba(16, 185, 129, 0.42);
     color: #6ee7b7;
+  }
+
+  .veil-native-chip.warn {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.42);
+    color: #fcd34d;
   }
 
   .veil-native-stop-btn {

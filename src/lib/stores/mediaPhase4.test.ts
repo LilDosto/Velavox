@@ -1222,4 +1222,73 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
       vi.useRealTimers();
     }
   });
+
+  it('K7: screen_keyframe_req arriving while nativeShareStarting is true is queued and flushes after startShare resolves', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-k7-start-kf');
+    mocks.resolveJoinVoice({
+      token: 'tok-k7-kf',
+      url: 'wss://lk.test',
+      roomName: 'ch-k7-start-kf',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const startPromise = mediaStore.startScreenShare({
+      resolutionPreset: '1080p',
+      frameRate: 60,
+      audio: false,
+      nativeSource: {
+        id: 'monitor:1',
+        kind: 'monitor',
+        title: 'Primary',
+        processName: null,
+        pid: null,
+        width: 1920,
+        height: 1080,
+        audioMode: 'none',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    mocks.nativeMediaApi.requestKeyframe.mockClear();
+    const viewer = {
+      sid: 'sid-early',
+      identity: 'viewer-early',
+      metadata: '{}',
+      audioTrackPublications: new Map(),
+      videoTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    mocks.emitRoom(
+      'dataReceived',
+      new TextEncoder().encode(JSON.stringify({ type: 'screen_keyframe_req', targetOwnerId: 'me-1' })),
+      viewer,
+    );
+    expect(mocks.nativeMediaApi.requestKeyframe).toHaveBeenCalledTimes(1);
+
+    mocks.nativeMediaApi.requestKeyframe.mockClear();
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-k7-start-kf',
+      sourceId: 'monitor:1',
+      codec: 'h264',
+      encoderName: 'Intel HW H264',
+      zeroCopyD3d11: true,
+      audioBackend: null,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 8000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 1,
+    });
+    await startPromise;
+
+    expect(mocks.nativeMediaApi.requestKeyframe).toHaveBeenCalledTimes(1);
+  });
 });

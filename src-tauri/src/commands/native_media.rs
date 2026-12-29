@@ -10,7 +10,8 @@ use crate::native_media::publisher::{
     NativeShareRequest, NativeShareSettingsUpdate, NativeShareStatus, SecondaryLayerRequest,
 };
 use crate::native_media::sources::{
-    list_capture_sources, release_preview_resources, NativeCaptureSourceList,
+    list_capture_sources_filtered, release_preview_resources, CaptureSourceKind,
+    NativeCaptureSourceList,
 };
 use crate::native_media::{probe_capabilities, NativeMediaCapabilities};
 use crate::state::AppState;
@@ -25,9 +26,15 @@ pub async fn native_media_probe_capabilities() -> Result<NativeMediaCapabilities
 #[tauri::command]
 pub async fn native_media_list_sources(
     include_thumbnails: Option<bool>,
+    only_kind: Option<String>,
 ) -> Result<NativeCaptureSourceList, String> {
     let with_thumbs = include_thumbnails.unwrap_or(true);
-    tokio::task::spawn_blocking(move || list_capture_sources(with_thumbs))
+    let parsed_kind = match only_kind.as_deref().map(str::trim) {
+        Some("window") => Some(CaptureSourceKind::Window),
+        Some("monitor") => Some(CaptureSourceKind::Monitor),
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || list_capture_sources_filtered(with_thumbs, parsed_kind))
         .await
         .map_err(|e| format!("native media source listing failed: {e}"))
 }

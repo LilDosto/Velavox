@@ -4,6 +4,7 @@
   import { nativeMediaApi } from '$lib/api/tauri';
   import { uiStore } from '$lib/stores/ui';
   import { mediaStore } from '$lib/stores/media';
+  import { humanizeMediaError } from '$lib/utils/humanizeError';
   import {
     loadScreenShareQuality,
     saveScreenShareQuality,
@@ -89,17 +90,34 @@
     activeTab = src.kind;
   }
 
+  function mergeThumbnails(
+    existing: NativeCaptureSource[],
+    incoming: NativeCaptureSource[],
+  ): NativeCaptureSource[] {
+    if (incoming.length === 0) return existing;
+    const byId = new Map<string, string | null>();
+    for (const src of incoming) {
+      if (src.thumbnail_data_url) byId.set(src.id, src.thumbnail_data_url);
+    }
+    if (byId.size === 0) return existing;
+    return existing.map((src) => {
+      const thumb = byId.get(src.id);
+      return thumb ? { ...src, thumbnail_data_url: thumb } : src;
+    });
+  }
+
   async function refreshSources(autoPickTab = false) {
     const myGen = ++fetchGen;
     loading = true;
     loadError = null;
     try {
-      const sourceList = await nativeMediaApi.listSources(true);
-      if (cleanedUp || myGen !== fetchGen) return;
+      // Phase 1 (Y4): instant metadata-only listing (< 20 ms) — no D3D11/WGC thumbnail stalls.
+      const fastList = await nativeMediaApi.listSources(false);
+      if (cleanedUp || starting || myGen !== fetchGen) return;
 
-      monitors = sourceList.monitors;
-      windows = sourceList.windows;
-      processLoopbackSupported = sourceList.process_loopback_supported;
+      monitors = fastList.monitors;
+      windows = fastList.windows;
+      processLoopbackSupported = fastList.process_loopback_supported;
 
       if (autoPickTab) {
         activeTab = windows.length > 0 ? 'window' : 'monitor';
@@ -110,11 +128,33 @@
         selectedId = preferred[0]?.id ?? all[0]?.id ?? null;
         if (selectedId && monitors.some((m) => m.id === selectedId)) activeTab = 'monitor';
       }
+      loading = false;
+
+      // Phase 2 (Y4): background thumbnail fetch — active tab first, cancelled immediately
+      // on close or "Yayını Başlat" via `fetchGen` + `release_preview_resources()`.
+      const firstTab: CaptureSourceKind = activeTab;
+      const otherTab: CaptureSourceKind = firstTab === 'window' ? 'monitor' : 'window';
+
+      for (const kind of [firstTab, otherTab]) {
+        if (cleanedUp || starting || myGen !== fetchGen) return;
+        const targetCount = kind === 'window' ? windows.length : monitors.length;
+        if (targetCount === 0) continue;
+        try {
+          const thumbList = await nativeMediaApi.listSources(true, kind);
+          if (cleanedUp || starting || myGen !== fetchGen) return;
+          if (kind === 'window') {
+            windows = mergeThumbnails(windows, thumbList.windows);
+          } else {
+            monitors = mergeThumbnails(monitors, thumbList.monitors);
+          }
+        } catch {
+          // Non-fatal: cards remain selectable with fallback icons.
+        }
+      }
     } catch (err) {
-      if (cleanedUp || myGen !== fetchGen) return;
-      loadError = err instanceof Error ? err.message : 'Ekran ve pencereler listelenemedi.';
-    } finally {
-      if (!cleanedUp && myGen === fetchGen) loading = false;
+      if (cleanedUp || starting || myGen !== fetchGen) return;
+      loadError = humanizeMediaError(err, 'picker');
+      loading = false;
     }
   }
 
@@ -316,11 +356,17 @@
             >
               <div class="ssp-thumb">
                 {#if src.thumbnail_data_url}
-                  <img src={src.thumbnail_data_url} alt={src.title} draggable="false" />
+                  <img
+                    src={src.thumbnail_data_url}
+                    alt={src.title}
+                    draggable="false"
+                    decoding="async"
+                    loading="lazy"
+                  />
                 {:else}
                   <div class="ssp-thumb-fallback">
                     <Icon name="monitor" size={24} />
-                    <span>{src.is_minimized ? 'Küçültülmüş' : 'Önizleme yok'}</span>
+                    <span>{src.is_elevated ? 'Yönetici penceresi' : src.is_minimized ? 'Küçültülmüş' : 'Önizleme yok'}</span>
                   </div>
                 {/if}
                 <span class="ssp-res-pill">{src.width}×{src.height}</span>
@@ -338,7 +384,7 @@
                   {#if src.kind === 'monitor'}
                     {src.is_primary ? 'Ana Ekran' : 'Harici Ekran'}
                   {:else}
-                    {src.process_name ?? 'Uygulama'}
+                    {src.process_name ?? 'Uygulama'}{src.is_elevated ? ' · Yönetici' : ''}
                   {/if}
                 </span>
               </div>
@@ -349,6 +395,11 @@
     </div>
 
     <section class="ssp-settings" aria-label="Yayın ayarları">
+      {#if selectedSource?.is_elevated}
+        <p class="ssp-elevated-note" role="status">
+          Yönetici haklarıyla çalışan bu pencere yakalanamazsa 'Ekranlar' sekmesinden tüm ekranı paylaşabilirsin.
+        </p>
+      {/if}
       <div class="ssp-compact-bar">
         <div class="ssp-setting-group ssp-grow-res">
           <span class="ssp-label">
@@ -759,6 +810,17 @@
     align-items: flex-end;
     gap: 12px;
     flex-wrap: wrap;
+  }
+
+  .ssp-elevated-note {
+    margin: 0 0 10px;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+    border-radius: 8px;
+    padding: 6px 10px;
   }
 
   .ssp-grow-res {

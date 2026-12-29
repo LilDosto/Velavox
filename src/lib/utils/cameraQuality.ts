@@ -383,3 +383,43 @@ export function buildWebcamPublishOptions(
     degradationPreference: 'balanced',
   };
 }
+
+export type CameraStallDecision =
+  | 'healthy'
+  | 'ok_alone_dynacast'
+  | 'stalled_local'
+  | 'stalled_encoder';
+
+/**
+ * Pure post-publish camera stall classifier (K5 — dynacast-safe):
+ * - If the local capture track stopped or reports 0x0 capture dimensions, intervene
+ *   even when alone in the room.
+ * - If there are NO real remote viewers (0 non-companion participants), LiveKit
+ *   `dynacast` legitimately pauses outbound encoding, so `framesEncoded === 0`
+ *   must NEVER trigger a codec fallback or camera shutdown.
+ * - When >= 1 real remote viewer is present and the outbound video report still
+ *   shows `framesEncoded === 0 && bytesSent === 0`, flag an encoder stall.
+ */
+export function evaluateCameraStallDecision(input: {
+  localTrackLive: boolean;
+  localCaptureDimsZero: boolean;
+  remoteViewerCount: number;
+  hasOutboundVideoReport: boolean;
+  framesEncoded: number;
+  bytesSent: number;
+}): CameraStallDecision {
+  if (!input.localTrackLive || input.localCaptureDimsZero) {
+    return 'stalled_local';
+  }
+  if (input.remoteViewerCount <= 0) {
+    return 'ok_alone_dynacast';
+  }
+  if (
+    input.hasOutboundVideoReport &&
+    input.framesEncoded <= 0 &&
+    input.bytesSent <= 0
+  ) {
+    return 'stalled_encoder';
+  }
+  return 'healthy';
+}

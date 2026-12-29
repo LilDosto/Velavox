@@ -45,6 +45,46 @@ pub enum FrameRecv<T> {
     Closed,
 }
 
+/// Deadline-accumulating capture frame pacer tolerant of DWM VSync jitter (Y1).
+///
+/// A rigid `elapsed < 16.666ms` check drops 60 Hz frames arriving at 15.8–16.5 ms
+/// and causes stuttering. Accepting frames slightly early (~16% tolerance,
+/// capped at 2.5 ms) keeps 60 Hz steady while still pacing 120/144 Hz cleanly.
+pub struct FramePacer {
+    period: Duration,
+    early_tol: Duration,
+    next_deadline: Option<std::time::Instant>,
+}
+
+impl FramePacer {
+    pub fn new(max_fps: u32) -> Self {
+        let period = Duration::from_secs_f64(1.0 / (max_fps.clamp(1, 120) as f64));
+        let early_tol = (period / 6).min(Duration::from_micros(2_500));
+        Self {
+            period,
+            early_tol,
+            next_deadline: None,
+        }
+    }
+
+    pub fn should_emit(&mut self, now: std::time::Instant) -> bool {
+        let Some(mut deadline) = self.next_deadline else {
+            self.next_deadline = Some(now + self.period);
+            return true;
+        };
+        if now + self.early_tol < deadline {
+            return false;
+        }
+        deadline += self.period;
+        // Snap forward after idle/minimized pauses so resumption never bursts.
+        if now > deadline + self.period {
+            deadline = now + self.period;
+        }
+        self.next_deadline = Some(deadline);
+        true
+    }
+}
+
 /// Single-slot low-latency frame handoff. Pushing a new frame overwrites any
 /// unread older frame and increments `dropped_frames` so stale frames never
 /// queue up behind a slower encoder.
@@ -142,6 +182,9 @@ pub struct VideoCaptureStats {
     pub width: u32,
     pub height: u32,
     pub closed_by_source: bool,
+    pub device_lost: bool,
+    pub paused_minimized: bool,
+    pub hdr_active: bool,
 }
 
 /// GPU-resident NV12 video frame converted by `ID3D11VideoProcessor` (BT.709).
@@ -291,6 +334,26 @@ impl WgcVideoCaptureSession {
         Arc::clone(&self.slot)
     }
 
+    pub fn is_device_lost(&self) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(ref inner) = self.inner {
+                return inner.is_device_lost();
+            }
+        }
+        false
+    }
+
+    pub fn is_paused_minimized(&self) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(ref inner) = self.inner {
+                return inner.is_paused_minimized();
+            }
+        }
+        false
+    }
+
     pub fn stats(&self) -> VideoCaptureStats {
         #[cfg(windows)]
         {
@@ -361,20 +424,26 @@ mod win_impl {
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-        ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
         ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
         D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+        D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
         D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
         D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
-    use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
-    use windows::Win32::Graphics::Gdi::HMONITOR;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIOutput6};
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
@@ -395,6 +464,96 @@ mod win_impl {
         width: AtomicU64,
         height: AtomicU64,
         closed_by_source: AtomicBool,
+        device_lost: AtomicBool,
+        paused_minimized: AtomicBool,
+        hdr_active: AtomicBool,
+    }
+
+    pub(super) fn detect_source_hdr(
+        device: &ID3D11Device,
+        is_monitor: bool,
+        raw_handle: usize,
+    ) -> bool {
+        unsafe {
+            let target_mon = if is_monitor {
+                HMONITOR(raw_handle as *mut _)
+            } else {
+                MonitorFromWindow(HWND(raw_handle as *mut _), MONITOR_DEFAULTTONEAREST)
+            };
+            if target_mon.is_invalid() {
+                return false;
+            }
+            let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() else {
+                return false;
+            };
+            let Ok(adapter): Result<IDXGIAdapter, _> = dxgi_dev.GetAdapter() else {
+                return false;
+            };
+            let mut idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(idx) {
+                idx += 1;
+                if let Ok(desc) = output.GetDesc() {
+                    if desc.Monitor == target_mon {
+                        if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                            if let Ok(desc1) = out6.GetDesc1() {
+                                return desc1.ColorSpace
+                                    == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    pub(super) fn check_hdr_vp_support(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+    ) -> bool {
+        let Ok(video_device) = device.cast::<ID3D11VideoDevice>() else {
+            return false;
+        };
+        if context.cast::<ID3D11VideoContext1>().is_err() {
+            return false;
+        }
+        let fps_num = fps.max(1);
+        unsafe {
+            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps_num,
+                    Denominator: 1,
+                },
+                InputWidth: in_w.max(2),
+                InputHeight: in_h.max(2),
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps_num,
+                    Denominator: 1,
+                },
+                OutputWidth: out_w.max(2),
+                OutputHeight: out_h.max(2),
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+            let Ok(enumerator) = video_device.CreateVideoProcessorEnumerator(&desc) else {
+                return false;
+            };
+            let in_flags = enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_R16G16B16A16_FLOAT)
+                .unwrap_or(0);
+            let out_flags = enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
+                .unwrap_or(0);
+            let in_ok = (in_flags & (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32)) != 0;
+            let out_ok = (out_flags & (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32)) != 0;
+            in_ok && out_ok
+        }
     }
 
     struct BgraToNv12Processor {
@@ -406,6 +565,7 @@ mod win_impl {
         in_h: u32,
         out_w: u32,
         out_h: u32,
+        use_hdr_float: bool,
         nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
         ring_idx: usize,
     }
@@ -419,6 +579,7 @@ mod win_impl {
             out_w: u32,
             out_h: u32,
             fps: u32,
+            use_hdr_float: bool,
         ) -> Result<Self, String> {
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -452,14 +613,30 @@ mod win_impl {
                     .CreateVideoProcessor(&enumerator, 0)
                     .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
 
-                let src_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: CS_RGB_FULL_BT709,
-                };
-                let dst_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: CS_NV12_VIDEO_BT709,
-                };
-                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &src_cs);
-                video_context.VideoProcessorSetOutputColorSpace(&processor, &dst_cs);
+                if use_hdr_float {
+                    let vc1: ID3D11VideoContext1 = video_context
+                        .cast()
+                        .map_err(|e| format!("ID3D11VideoContext1 unavailable: {e}"))?;
+                    vc1.VideoProcessorSetStreamColorSpace1(
+                        &processor,
+                        0,
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                    );
+                    vc1.VideoProcessorSetOutputColorSpace1(
+                        &processor,
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    );
+                } else {
+                    // Exact untouched SDR BT.709 color space path.
+                    let src_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                        _bitfield: CS_RGB_FULL_BT709,
+                    };
+                    let dst_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                        _bitfield: CS_NV12_VIDEO_BT709,
+                    };
+                    video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &src_cs);
+                    video_context.VideoProcessorSetOutputColorSpace(&processor, &dst_cs);
+                }
                 video_context.VideoProcessorSetStreamFrameFormat(
                     &processor,
                     0,
@@ -524,6 +701,7 @@ mod win_impl {
                     in_h,
                     out_w,
                     out_h,
+                    use_hdr_float,
                     nv12_ring,
                     ring_idx: 0,
                 })
@@ -800,10 +978,35 @@ mod win_impl {
                 Width: initial_size.Width.max(2),
                 Height: initial_size.Height.max(2),
             };
+            let max_fps = config.max_fps.clamp(1, 120);
+            let (safe_out_w, safe_out_h) = align_even_dimensions(
+                safe_size.Width as u32,
+                safe_size.Height as u32,
+                config.max_width,
+                config.max_height,
+            );
+            let use_hdr_float = detect_source_hdr(&device, is_monitor, raw_handle)
+                && check_hdr_vp_support(
+                    &device,
+                    &context,
+                    safe_size.Width as u32,
+                    safe_size.Height as u32,
+                    safe_out_w,
+                    safe_out_h,
+                    max_fps,
+                );
+            let pool_pixel_format = if use_hdr_float {
+                DirectXPixelFormat::R16G16B16A16Float
+            } else {
+                DirectXPixelFormat::B8G8R8A8UIntNormalized
+            };
+            if use_hdr_float {
+                tracing::info!("[native-media] HDR monitor detected; using R16G16B16A16Float scRGB -> BT.709 NV12");
+            }
 
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                pool_pixel_format,
                 2,
                 safe_size,
             )
@@ -822,6 +1025,9 @@ mod win_impl {
                 width: AtomicU64::new(0),
                 height: AtomicU64::new(0),
                 closed_by_source: AtomicBool::new(false),
+                device_lost: AtomicBool::new(false),
+                paused_minimized: AtomicBool::new(false),
+                hdr_active: AtomicBool::new(use_hdr_float),
             });
 
             let closed_slot = Arc::clone(&slot);
@@ -839,9 +1045,8 @@ mod win_impl {
             let processor: Arc<Mutex<Option<BgraToNv12Processor>>> = Arc::new(Mutex::new(None));
             let callback_closed: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
             let start_instant = Instant::now();
-            let min_interval = Duration::from_secs_f64(1.0 / (config.max_fps.clamp(1, 120) as f64));
             let last_size = Arc::new(Mutex::new(safe_size));
-            let last_emit = Arc::new(Mutex::new(None::<Instant>));
+            let pacer = Arc::new(Mutex::new(FramePacer::new(max_fps)));
 
             struct SendCom<T>(T);
             unsafe impl<T> Send for SendCom<T> {}
@@ -856,7 +1061,6 @@ mod win_impl {
             let cb_stats = Arc::clone(&stats);
             let max_w = config.max_width;
             let max_h = config.max_height;
-            let max_fps = config.max_fps.clamp(1, 120);
 
             let frame_token = pool
                 .FrameArrived(&TypedEventHandler::<
@@ -882,10 +1086,15 @@ mod win_impl {
                     let Ok(content_size) = frame.ContentSize() else {
                         return Ok(());
                     };
-                    // Minimized or zero-sized window: skip safely without tearing down session.
-                    if content_size.Width < 2 || content_size.Height < 2 {
+                    // Minimized or zero-sized window: pause cleanly without tearing down session.
+                    let is_min = content_size.Width < 2
+                        || content_size.Height < 2
+                        || (!is_monitor && unsafe { IsIconic(HWND(raw_handle as *mut _)).as_bool() });
+                    if is_min {
+                        cb_stats.paused_minimized.store(true, Ordering::Release);
                         return Ok(());
                     }
+                    cb_stats.paused_minimized.store(false, Ordering::Release);
 
                     // Recreate pool seamlessly when window/monitor size changes.
                     // Must drop the active frame BEFORE Recreate, and only commit `last_size` on Ok.
@@ -898,7 +1107,7 @@ mod win_impl {
                         if pool_ref
                             .Recreate(
                                 &cb_winrt_ref.0,
-                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                pool_pixel_format,
                                 2,
                                 content_size,
                             )
@@ -912,15 +1121,12 @@ mod win_impl {
                         return Ok(());
                     }
 
-                    // Pace capture to requested max FPS.
+                    // VSync-jitter-tolerant frame pacing (Y1).
                     let now = Instant::now();
-                    if let Ok(mut prev_ts) = last_emit.lock() {
-                        if let Some(last) = *prev_ts {
-                            if now.duration_since(last) < min_interval {
-                                return Ok(());
-                            }
+                    if let Ok(mut p) = pacer.lock() {
+                        if !p.should_emit(now) {
+                            return Ok(());
                         }
-                        *prev_ts = Some(now);
                     }
 
                     let Ok(surface) = frame.Surface() else {
@@ -944,11 +1150,12 @@ mod win_impl {
                                     || p.in_h != in_h
                                     || p.out_w != out_w
                                     || p.out_h != out_h
+                                    || p.use_hdr_float != use_hdr_float
                             }
                             None => true,
                         };
                         if needs_rebuild {
-                            *proc_guard = BgraToNv12Processor::new(
+                            match BgraToNv12Processor::new(
                                 &cb_device_ref.0,
                                 &cb_context_ref.0,
                                 in_w,
@@ -956,10 +1163,36 @@ mod win_impl {
                                 out_w,
                                 out_h,
                                 max_fps,
-                            )
-                            .ok();
+                                use_hdr_float,
+                            ) {
+                                Ok(p) => *proc_guard = Some(p),
+                                Err(e) => {
+                                    *proc_guard = None;
+                                    if unsafe { cb_device_ref.0.GetDeviceRemovedReason() }.is_err() {
+                                        cb_stats.device_lost.store(true, Ordering::Release);
+                                        cb_slot.close();
+                                        return Ok(());
+                                    }
+                                    tracing::debug!("[native-media] VideoProcessor rebuild deferred: {e}");
+                                }
+                            }
                         }
-                        proc_guard.as_mut().and_then(|p| p.convert(&bgra_tex).ok())
+                        match proc_guard.as_mut() {
+                            Some(p) => match p.convert(&bgra_tex) {
+                                Ok(tex) => Some(tex),
+                                Err(e) => {
+                                    if unsafe { cb_device_ref.0.GetDeviceRemovedReason() }.is_err() {
+                                        cb_stats.device_lost.store(true, Ordering::Release);
+                                        cb_slot.close();
+                                        return Ok(());
+                                    }
+                                    tracing::debug!("[native-media] VideoProcessorBlt transient failure: {e}");
+                                    *proc_guard = None;
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
                     } else {
                         None
                     };
@@ -1003,6 +1236,14 @@ mod win_impl {
             })
         }
 
+        pub fn is_device_lost(&self) -> bool {
+            self.stats.device_lost.load(Ordering::Acquire)
+        }
+
+        pub fn is_paused_minimized(&self) -> bool {
+            self.stats.paused_minimized.load(Ordering::Acquire)
+        }
+
         pub fn stats(&self, slot: &LatestFrameSlot<CapturedNv12Frame>) -> VideoCaptureStats {
             VideoCaptureStats {
                 captured_frames: self.stats.captured_frames.load(Ordering::Relaxed),
@@ -1011,6 +1252,9 @@ mod win_impl {
                 width: self.stats.width.load(Ordering::Relaxed) as u32,
                 height: self.stats.height.load(Ordering::Relaxed) as u32,
                 closed_by_source: self.stats.closed_by_source.load(Ordering::Acquire),
+                device_lost: self.stats.device_lost.load(Ordering::Acquire),
+                paused_minimized: self.stats.paused_minimized.load(Ordering::Acquire),
+                hdr_active: self.stats.hdr_active.load(Ordering::Acquire),
             }
         }
 
@@ -1087,6 +1331,68 @@ mod win_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_pacer_absorbs_60hz_vsync_jitter_and_caps_high_refresh() {
+        let t0 = std::time::Instant::now();
+        // 60 Hz with symmetric DWM VSync jitter (15.800 / 17.534 ms, mean 16.667 ms): must emit 100% of frames.
+        let mut p60 = FramePacer::new(60);
+        let mut t = t0;
+        let mut emitted = 0u32;
+        for i in 0..60 {
+            if p60.should_emit(t) {
+                emitted += 1;
+            }
+            let jitter_us = if i % 2 == 0 { 15_800 } else { 17_534 };
+            t += Duration::from_micros(jitter_us);
+        }
+        assert_eq!(emitted, 60, "60 Hz VSync jitter must not drop frames");
+
+        // 120 Hz monitor with 60 FPS target: must emit ~60 frames across 1s.
+        let mut p120 = FramePacer::new(60);
+        let mut t120 = t0;
+        let mut emitted_120 = 0u32;
+        for _ in 0..120 {
+            if p120.should_emit(t120) {
+                emitted_120 += 1;
+            }
+            t120 += Duration::from_micros(8_333);
+        }
+        assert!((58..=62).contains(&emitted_120), "120 Hz -> 60 FPS emitted {emitted_120}");
+
+        // 30 FPS target on 60 Hz monitor: must emit ~30 frames across 1s.
+        let mut p30 = FramePacer::new(30);
+        let mut t30 = t0;
+        let mut emitted_30 = 0u32;
+        for _ in 0..60 {
+            if p30.should_emit(t30) {
+                emitted_30 += 1;
+            }
+            t30 += Duration::from_micros(16_667);
+        }
+        assert!((29..=31).contains(&emitted_30), "60 Hz -> 30 FPS emitted {emitted_30}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hdr_detection_helper_runs_safely_without_panic() {
+        let list = crate::native_media::sources::list_capture_sources(false);
+        let monitor = list.monitors.first().expect("expected monitor");
+        let (is_mon, raw_h) = parse_source_id(&monitor.id).expect("valid monitor id");
+        assert!(is_mon);
+        let mut cap = WgcVideoCaptureSession::start(VideoCaptureConfig {
+            source_id: monitor.id.clone(),
+            max_width: Some(640),
+            max_height: Some(360),
+            max_fps: 30,
+            capture_cursor: false,
+        })
+        .expect("WGC start failed");
+        let stats = cap.stats();
+        cap.stop();
+        assert!(!stats.device_lost);
+        assert!(raw_h != 0);
+    }
 
     #[test]
     fn align_even_dimensions_handles_odd_windows_and_preserves_aspect() {

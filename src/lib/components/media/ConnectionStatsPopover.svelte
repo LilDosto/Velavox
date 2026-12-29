@@ -1,7 +1,7 @@
 <script lang="ts">
   import { portal } from '$lib/actions/portal';
   import { mediaStore } from '$lib/stores/media';
-  import { mediaStatsStore } from '$lib/stores/mediaLiveState';
+  import { mediaStatsStore, setStatsPopoverOpen } from '$lib/stores/mediaLiveState';
   import { computePopoverPosition } from '$lib/utils/popoverPosition';
   import { isSoftwareCpuBottleneck, type VideoStreamDiag } from '$lib/utils/rtcStats';
 
@@ -18,8 +18,17 @@
   const media = $derived($mediaStore);
   const mediaStats = $derived($mediaStatsStore);
   const stats = $derived(mediaStats.webrtcStats);
+  const nativeShare = $derived(mediaStats.nativeShareStats?.active ? mediaStats.nativeShareStats : null);
 
   let posStyle = $state('');
+
+  $effect(() => {
+    if (!open) return;
+    setStatsPopoverOpen(true);
+    return () => {
+      setStatsPopoverOpen(false);
+    };
+  });
 
   $effect(() => {
     if (!open || !anchor || typeof window === 'undefined') {
@@ -143,6 +152,15 @@
         <span class="veil-rtc-v">{formatQualityLabel(media.connectionQuality)}</span>
       </div>
 
+      <div class="veil-rtc-row">
+        <span class="veil-rtc-k">Şifreleme (E2EE)</span>
+        <span class="veil-rtc-v mono" class:warn={!media.isE2ee}>
+          {media.isE2ee
+            ? `SFrame Aktif${stats?.e2eeEpoch !== undefined && stats?.e2eeEpoch !== null ? ` (#${stats.e2eeEpoch})` : ''}`
+            : 'Kapalı'}
+        </span>
+      </div>
+
       {#if stats?.availableOutgoingKbps !== null && stats?.availableOutgoingKbps !== undefined}
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Tahmini Çıkış</span>
@@ -150,70 +168,120 @@
         </div>
       {/if}
 
-      {#if stats?.outboundVideo}
-        <div class="veil-rtc-section">Giden Video</div>
+      {#if nativeShare}
+        <div class="veil-rtc-section">Ekran Paylaşımı (Yerel)</div>
         <div class="veil-rtc-row">
-          <span class="veil-rtc-k">Codec</span>
-          <span class="veil-rtc-v mono">{stats.outboundVideo.codec ?? '—'}</span>
-        </div>
-        <div class="veil-rtc-row">
-          <span class="veil-rtc-k">Kodlayıcı</span>
-          <span
-            class="veil-rtc-v mono"
-            class:warn={isSoftwareCpuBottleneck(stats.outboundVideo)}
-          >
-            {stats.outboundVideo.encoderImplementation ?? '—'}
+          <span class="veil-rtc-k">Codec / Kodlayıcı</span>
+          <span class="veil-rtc-v mono">
+            {(nativeShare.codec ?? '—').toUpperCase()} · {nativeShare.zeroCopyD3d11 ? 'D3D11' : 'CPU'}
           </span>
         </div>
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Çözünürlük</span>
-          <span class="veil-rtc-v mono">{formatResFps(stats.outboundVideo)}</span>
-        </div>
-        <div class="veil-rtc-row">
-          <span class="veil-rtc-k">Bitrate</span>
-          <span class="veil-rtc-v mono">{formatBitrate(stats.outboundVideo.bitrateKbps)}</span>
-        </div>
-        <div class="veil-rtc-row">
-          <span class="veil-rtc-k">Kısıtlama</span>
-          <span
-            class="veil-rtc-v"
-            class:warn={stats.outboundVideo.qualityLimitationReason === 'bandwidth' || stats.outboundVideo.qualityLimitationReason === 'cpu'}
-          >
-            {formatLimitation(stats.outboundVideo.qualityLimitationReason)}
+          <span class="veil-rtc-v mono">
+            {nativeShare.width && nativeShare.height ? `${nativeShare.width}×${nativeShare.height}` : '—'} @ {nativeShare.measuredFps || nativeShare.fps} FPS
           </span>
         </div>
-        {#if stats.outboundVideo.packetLossPct !== null}
+        <div class="veil-rtc-row">
+          <span class="veil-rtc-k">Gerçek Bitrate</span>
+          <span class="veil-rtc-v mono">
+            {formatBitrate(nativeShare.measuredBitrateKbps || nativeShare.bitrateKbps)}
+          </span>
+        </div>
+        {#if nativeShare.pausedMinimized}
           <div class="veil-rtc-row">
-            <span class="veil-rtc-k">Paket Kaybı</span>
-            <span class="veil-rtc-v mono">%{stats.outboundVideo.packetLossPct.toFixed(1)}</span>
+            <span class="veil-rtc-k">Durum</span>
+            <span class="veil-rtc-v warn">Duraklatıldı (Küçültülmüş)</span>
           </div>
         {/if}
       {/if}
 
-      {#if stats?.inboundVideo}
-        <div class="veil-rtc-section">Gelen Video</div>
+      {#snippet videoBlock(title: string, v: VideoStreamDiag)}
+        <div class="veil-rtc-section">{title}</div>
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Codec</span>
-          <span class="veil-rtc-v mono">{stats.inboundVideo.codec ?? '—'}</span>
+          <span class="veil-rtc-v mono">{v.codec ?? '—'}</span>
         </div>
-        <div class="veil-rtc-row">
-          <span class="veil-rtc-k">Çözücü</span>
-          <span class="veil-rtc-v mono">{stats.inboundVideo.decoderImplementation ?? '—'}</span>
-        </div>
+        {#if v.direction === 'outbound'}
+          <div class="veil-rtc-row">
+            <span class="veil-rtc-k">Kodlayıcı</span>
+            <span class="veil-rtc-v mono" class:warn={isSoftwareCpuBottleneck(v)}>
+              {v.encoderImplementation ?? '—'}
+            </span>
+          </div>
+        {:else}
+          <div class="veil-rtc-row">
+            <span class="veil-rtc-k">Çözücü</span>
+            <span class="veil-rtc-v mono">{v.decoderImplementation ?? '—'}</span>
+          </div>
+        {/if}
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Çözünürlük</span>
-          <span class="veil-rtc-v mono">{formatResFps(stats.inboundVideo)}</span>
+          <span class="veil-rtc-v mono">{formatResFps(v)}</span>
         </div>
         <div class="veil-rtc-row">
           <span class="veil-rtc-k">Bitrate</span>
-          <span class="veil-rtc-v mono">{formatBitrate(stats.inboundVideo.bitrateKbps)}</span>
+          <span class="veil-rtc-v mono">
+            {formatBitrate(v.bitrateKbps)}{v.layerCount && v.layerCount > 1 ? ` (${v.layerCount} katman)` : ''}
+          </span>
         </div>
-        {#if stats.inboundVideo.packetLossPct !== null}
+        {#if v.direction === 'outbound' && v.qualityLimitationReason}
           <div class="veil-rtc-row">
-            <span class="veil-rtc-k">Paket Kaybı</span>
-            <span class="veil-rtc-v mono">%{stats.inboundVideo.packetLossPct.toFixed(1)}</span>
+            <span class="veil-rtc-k">Kısıtlama</span>
+            <span
+              class="veil-rtc-v"
+              class:warn={v.qualityLimitationReason === 'bandwidth' || v.qualityLimitationReason === 'cpu'}
+            >
+              {formatLimitation(v.qualityLimitationReason)}
+            </span>
           </div>
         {/if}
+        {#if v.packetLossPct !== null}
+          <div class="veil-rtc-row">
+            <span class="veil-rtc-k">Paket Kaybı (Anlık)</span>
+            <span class="veil-rtc-v mono" class:warn={v.packetLossPct >= 3}>%{v.packetLossPct.toFixed(1)}</span>
+          </div>
+        {/if}
+        {#if v.direction === 'inbound' && (v.freezeCount || v.framesDropped)}
+          <div class="veil-rtc-row">
+            <span class="veil-rtc-k">Donma / Atlanan</span>
+            <span class="veil-rtc-v mono">{v.freezeCount ?? 0} / {v.framesDropped ?? 0}</span>
+          </div>
+        {/if}
+      {/snippet}
+
+      {#if stats?.outboundCamera || stats?.outboundScreen}
+        {#if stats.outboundCamera}
+          {@render videoBlock('Giden Kamera', stats.outboundCamera)}
+        {/if}
+        {#if stats.outboundScreen}
+          {@render videoBlock('Giden Ekran', stats.outboundScreen)}
+        {/if}
+      {:else if stats?.outboundVideo}
+        {@render videoBlock('Giden Video', stats.outboundVideo)}
+      {/if}
+
+      {#if stats?.inboundCamera || stats?.inboundScreen}
+        {#if stats.inboundCamera}
+          {@render videoBlock('Gelen Kamera', stats.inboundCamera)}
+        {/if}
+        {#if stats.inboundScreen}
+          {@render videoBlock('Gelen Ekran', stats.inboundScreen)}
+        {/if}
+      {:else if stats?.inboundVideo}
+        {@render videoBlock('Gelen Video', stats.inboundVideo)}
+      {/if}
+
+      {#if stats?.inboundAudio}
+        <div class="veil-rtc-section">Ses (Gelen)</div>
+        <div class="veil-rtc-row">
+          <span class="veil-rtc-k">Jitter / Kayıp</span>
+          <span class="veil-rtc-v mono">
+            {stats.inboundAudio.jitterMs !== null ? `${stats.inboundAudio.jitterMs} ms` : '—'}
+            ·
+            {stats.inboundAudio.packetLossPct !== null ? `%${stats.inboundAudio.packetLossPct.toFixed(1)}` : '—'}
+          </span>
+        </div>
       {/if}
     </div>
   </div>

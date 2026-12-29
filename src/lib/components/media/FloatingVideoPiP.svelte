@@ -10,6 +10,7 @@
     resolveSubscriberVideoQuality,
     VIDEO_PLAYOUT_DELAY_HINT_SEC,
   } from '$lib/utils/mediaAdaptation';
+  import { completeTrackAttach, scheduleTrackDetach } from '$lib/utils/videoTrackHandoff';
   import {
     findScreenSharePublications,
     isOwnScreenPublisher,
@@ -313,6 +314,7 @@
       attachedStreamId = stream.id;
       try {
         stream.track.attach(node);
+        completeTrackAttach(stream.track, node);
       } catch {
         if (stream.track.mediaStreamTrack) {
           node.srcObject = new MediaStream([stream.track.mediaStreamTrack]);
@@ -320,6 +322,9 @@
       }
       if (!stream.isLocal) {
         applyVideoPlayoutDelayHint(stream.track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
+        if (stream.kind === 'screen' && stream.isCompanionScreen && stream.ownerId) {
+          void mediaStore.requestScreenKeyframe(stream.ownerId);
+        }
       }
     }
 
@@ -522,10 +527,17 @@
     }
   });
 
+  let pipVideoPortrait = $state(false);
+
   onDestroy(() => {
     releasePipLowLayer();
     cleanupDrag();
-    detachVideo();
+    if (attachedTrack && attachedNode) {
+      scheduleTrackDetach(attachedTrack, attachedNode);
+    }
+    attachedTrack = null;
+    attachedNode = null;
+    attachedStreamId = null;
   });
 </script>
 
@@ -544,9 +556,20 @@
     <video
       bind:this={videoEl}
       class="veil-pip-video"
+      class:contain={activeStream.kind === 'screen' || pipVideoPortrait}
       autoplay
       playsinline
       muted
+      onloadedmetadata={() => {
+        if (videoEl) {
+          pipVideoPortrait = videoEl.videoWidth > 0 && videoEl.videoHeight > videoEl.videoWidth;
+        }
+      }}
+      onresize={() => {
+        if (videoEl) {
+          pipVideoPortrait = videoEl.videoWidth > 0 && videoEl.videoHeight > videoEl.videoWidth;
+        }
+      }}
     ></video>
 
     <div class="veil-pip-overlay">
@@ -662,6 +685,11 @@
     object-fit: cover;
     display: block;
     background: #090b0f;
+  }
+
+  .veil-pip-video.contain {
+    object-fit: contain;
+    background: #000000;
   }
 
   .veil-pip-card.mirror .veil-pip-video {

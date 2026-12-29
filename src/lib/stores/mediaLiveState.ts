@@ -5,10 +5,14 @@
  */
 import { writable, get } from 'svelte/store';
 import type { WebRtcDiagnostics } from '$lib/utils/rtcStats';
+import type { NativeShareStatus } from '$lib/api/tauri';
+
+export type NativeShareLiveStats = NativeShareStatus;
 
 export interface MediaStatsState {
   latencyMs: number | null;
   webrtcStats: WebRtcDiagnostics | null;
+  nativeShareStats: NativeShareLiveStats | null;
 }
 
 export interface MediaSpeakingState {
@@ -20,6 +24,7 @@ export interface MediaSpeakingState {
 const INITIAL_STATS: MediaStatsState = {
   latencyMs: null,
   webrtcStats: null,
+  nativeShareStats: null,
 };
 
 const INITIAL_SPEAKING: MediaSpeakingState = {
@@ -28,6 +33,75 @@ const INITIAL_SPEAKING: MediaSpeakingState = {
 };
 
 export const mediaStatsStore = writable<MediaStatsState>(INITIAL_STATS);
+let statsPopoverOpenCount = 0;
+
+export function setStatsPopoverOpen(open: boolean): void {
+  if (open) {
+    statsPopoverOpenCount++;
+  } else {
+    statsPopoverOpenCount = Math.max(0, statsPopoverOpenCount - 1);
+  }
+}
+
+export function isStatsPopoverOpen(): boolean {
+  return statsPopoverOpenCount > 0;
+}
+
+/**
+ * Returns true ONLY when structural fields of `NativeShareStatus` changed
+ * (ignoring high-frequency live counters like `framesEncoded`, `keyframesSent`,
+ * `measuredFps`, `measuredBitrateKbps`, `bitrateKbps`, and `e2eeEpoch`).
+ */
+export function haveNativeShareStructuralFieldsChanged(
+  a: NativeShareStatus | null,
+  b: NativeShareStatus | null,
+): boolean {
+  if (a === b) return false;
+  if (!a || !b) return true;
+  return (
+    a.active !== b.active ||
+    a.channelId !== b.channelId ||
+    a.sourceId !== b.sourceId ||
+    a.codec !== b.codec ||
+    a.encoderName !== b.encoderName ||
+    a.zeroCopyD3d11 !== b.zeroCopyD3d11 ||
+    a.audioBackend !== b.audioBackend ||
+    a.width !== b.width ||
+    a.height !== b.height ||
+    a.fps !== b.fps ||
+    Boolean(a.secondaryActive) !== Boolean(b.secondaryActive) ||
+    (a.secondaryWidth ?? 0) !== (b.secondaryWidth ?? 0) ||
+    (a.secondaryHeight ?? 0) !== (b.secondaryHeight ?? 0) ||
+    (a.secondaryFps ?? 0) !== (b.secondaryFps ?? 0) ||
+    Boolean(a.pausedMinimized) !== Boolean(b.pausedMinimized)
+  );
+}
+
+function areNativeShareStatsEqual(
+  a: NativeShareLiveStats | null,
+  b: NativeShareLiveStats | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    !haveNativeShareStructuralFieldsChanged(a, b) &&
+    a.framesEncoded === b.framesEncoded &&
+    a.keyframesSent === b.keyframesSent &&
+    a.bitrateKbps === b.bitrateKbps &&
+    a.e2eeEpoch === b.e2eeEpoch &&
+    (a.measuredFps ?? 0) === (b.measuredFps ?? 0) &&
+    (a.measuredBitrateKbps ?? 0) === (b.measuredBitrateKbps ?? 0)
+  );
+}
+
+export function updateNativeShareStats(next: NativeShareStatus | null): void {
+  const prev = get(mediaStatsStore);
+  if (areNativeShareStatsEqual(prev.nativeShareStats, next)) return;
+  mediaStatsStore.set({
+    ...prev,
+    nativeShareStats: next,
+  });
+}
 export const mediaSpeakingStore = writable<MediaSpeakingState>(INITIAL_SPEAKING);
 /** Lightweight boolean mirrors of `mediaStore` (zero LiveKit imports). */
 export const mediaCallActiveStore = writable<boolean>(false);
@@ -135,8 +209,17 @@ function areWebRtcDiagnosticsEqual(
     a.protocol === b.protocol &&
     a.candidateType === b.candidateType &&
     a.availableOutgoingKbps === b.availableOutgoingKbps &&
+    a.e2eeActive === b.e2eeActive &&
+    a.e2eeEpoch === b.e2eeEpoch &&
     videoDiagEqual(a.outboundVideo, b.outboundVideo) &&
-    videoDiagEqual(a.inboundVideo, b.inboundVideo)
+    videoDiagEqual(a.inboundVideo, b.inboundVideo) &&
+    videoDiagEqual(a.outboundCamera ?? null, b.outboundCamera ?? null) &&
+    videoDiagEqual(a.outboundScreen ?? null, b.outboundScreen ?? null) &&
+    videoDiagEqual(a.inboundCamera ?? null, b.inboundCamera ?? null) &&
+    videoDiagEqual(a.inboundScreen ?? null, b.inboundScreen ?? null) &&
+    a.inboundAudio?.bitrateKbps === b.inboundAudio?.bitrateKbps &&
+    a.inboundAudio?.packetLossPct === b.inboundAudio?.packetLossPct &&
+    a.inboundAudio?.jitterMs === b.inboundAudio?.jitterMs
   );
 }
 
@@ -150,6 +233,7 @@ export function updateMediaStats(
     return;
   }
   mediaStatsStore.set({
+    ...prev,
     latencyMs: nextLatency,
     webrtcStats,
   });
@@ -195,7 +279,7 @@ export function isRemoteSpeaking(
 }
 
 export function resetMediaLiveState(): void {
-  mediaStatsStore.set({ latencyMs: null, webrtcStats: null });
+  mediaStatsStore.set({ latencyMs: null, webrtcStats: null, nativeShareStats: null });
   const cur = get(mediaSpeakingStore);
   if (cur.local || cur.remoteIds.size > 0) {
     mediaSpeakingStore.set({ local: false, remoteIds: new Set<string>() });

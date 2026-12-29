@@ -191,6 +191,191 @@ export function sanitizeTechnicalMessage(message: string, fallback = DEFAULT_FAL
   return candidate;
 }
 
+export type MediaErrorContext = 'camera' | 'screen' | 'audio' | 'picker';
+
+function mediaFallbackForContext(context: MediaErrorContext): string {
+  switch (context) {
+    case 'camera':
+      return 'Kamera başlatılamadı. Kameranın bağlı ve başka bir uygulamada açık olmadığından emin ol.';
+    case 'audio':
+      return 'Mikrofon veya ses cihazı başlatılamadı. Cihaz bağlantısını kontrol et.';
+    case 'picker':
+      return 'Ekran ve pencereler listelenemedi. Lütfen tekrar dene.';
+    case 'screen':
+    default:
+      return 'Ekran paylaşımı başlatılamadı. Lütfen tekrar dene.';
+  }
+}
+
+function hasMediaTechnicalLeak(text: string): boolean {
+  return (
+    looksTechnicalOrOpaque(text) ||
+    /0x[0-9a-f]{6,}/i.test(text) ||
+    /\b(hresult|winrt|com\s+error|d3d11|dxgi|wasapi|mft|icodecapi|domexception|video\s+track|audio\s+track|processinput|processoutput|createforwindow|createformonitor|createfreethreaded|startcapture|mfcreate|mftenumex|livekit|publish_track|getusermedia)\b/i.test(text)
+  );
+}
+
+/**
+ * Context-aware sanitizer for camera, screen-share, picker, and audio errors.
+ * Prevents COM/WinRT/MFT/WASAPI/DOMException jargon from leaking to end users
+ * and stops hardware `'not found'` / `'permission denied'` from misrouting to
+ * server/channel RBAC messages. Always logs the raw error to `console.warn`.
+ */
+export function humanizeMediaError(err: unknown, context: MediaErrorContext): string {
+  console.warn(`[Velavox:${context}]`, err);
+
+  const errName =
+    err && typeof err === 'object' && typeof (err as { name?: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  const raw = extractRawText(err).trim();
+  const combined = `${errName} ${raw}`.trim();
+  const s = combined.toLowerCase();
+
+  // GPU TDR / device removed
+  if (
+    s.includes('0x887a0005') ||
+    s.includes('0x887a0006') ||
+    s.includes('0x887a0007') ||
+    s.includes('dxgi_error_device_removed') ||
+    s.includes('dxgi_error_device_reset') ||
+    s.includes('dxgi_error_device_hung')
+  ) {
+    return 'Ekran kartı sürücüsü sıfırlandı. Ekran paylaşımını yeniden başlat.';
+  }
+
+  // UAC / elevated window
+  if (
+    s.includes('0x80070005') ||
+    s.includes('e_accessdenied') ||
+    s.includes('yönetici haklarıyla') ||
+    s.includes('elevated')
+  ) {
+    if (context === 'screen' || context === 'picker') {
+      return 'Bu pencere yönetici haklarıyla çalışıyor ve doğrudan yakalanamıyor. "Ekranlar" sekmesinden tüm ekranı paylaşabilirsin.';
+    }
+    return 'Cihaza erişim izni reddedildi. Gizlilik ayarlarını kontrol et.';
+  }
+
+  // Hardware permission errors
+  if (
+    errName === 'NotAllowedError' ||
+    errName === 'PermissionDeniedError' ||
+    errName === 'SecurityError' ||
+    s.includes('notallowederror') ||
+    s.includes('permissiondeniederror') ||
+    s.includes('securityerror') ||
+    s.includes('permission denied')
+  ) {
+    if (context === 'camera') {
+      return 'Kamera izni verilmedi. Windows gizlilik ayarlarından kamera erişimini aç.';
+    }
+    if (context === 'audio') {
+      return 'Mikrofon izni verilmedi. Windows gizlilik ayarlarından mikrofon erişimini aç.';
+    }
+    return 'Ekran paylaşımı izni verilmedi.';
+  }
+
+  // Device / window not found
+  if (
+    errName === 'NotFoundError' ||
+    errName === 'DevicesNotFoundError' ||
+    s.includes('notfounderror') ||
+    s.includes('devicesnotfounderror') ||
+    s.includes('device not found') ||
+    s.includes('requested device not found')
+  ) {
+    if (context === 'camera') {
+      return 'Kamera bulunamadı. Kameranın bağlı olduğundan emin ol.';
+    }
+    if (context === 'audio') {
+      return 'Mikrofon veya ses cihazı bulunamadı.';
+    }
+    return 'Seçilen pencere veya ekran bulunamadı.';
+  }
+
+  // Device busy / unreadable / driver start failure
+  if (
+    errName === 'NotReadableError' ||
+    errName === 'TrackStartError' ||
+    errName === 'AbortError' ||
+    s.includes('notreadableerror') ||
+    s.includes('trackstarterror') ||
+    s.includes('aborterror') ||
+    s.includes('sourceunavailable') ||
+    s.includes('could not start video source') ||
+    s.includes('could not start audio source')
+  ) {
+    if (context === 'audio') {
+      return 'Mikrofon başka bir uygulama tarafından kullanılıyor veya başlatılamadı.';
+    }
+    return 'Kamera başka bir uygulama tarafından kullanılıyor veya başlatılamadı.';
+  }
+
+  // Constraints
+  if (errName === 'OverconstrainedError' || s.includes('overconstrainederror')) {
+    return 'Kamera istenen çözünürlüğü desteklemiyor.';
+  }
+
+  // Hardware/software MFT encoder failures
+  if (
+    s.includes('mftenumex') ||
+    s.includes('mfcreate') ||
+    s.includes('processinput') ||
+    s.includes('processoutput') ||
+    s.includes('hardware mft') ||
+    s.includes('icodecapi') ||
+    s.includes('mfstartup') ||
+    s.includes('encoder') ||
+    /\bmft\b/.test(s)
+  ) {
+    return 'Donanım video kodlayıcısı başlatılamadı. Grafik sürücünün güncel olduğundan emin ol.';
+  }
+
+  // WASAPI / audio loopback
+  if (
+    s.includes('wasapi') ||
+    s.includes('iaudioclient') ||
+    s.includes('activateaudiointerfaceasync') ||
+    s.includes('0x8889') ||
+    s.includes('process loopback')
+  ) {
+    return 'Uygulama veya sistem sesi yakalanamadı.';
+  }
+
+  // WGC / D3D11 capture
+  if (
+    s.includes('createforwindow') ||
+    s.includes('createformonitor') ||
+    s.includes('startcapture') ||
+    s.includes('createfreethreaded') ||
+    s.includes('graphicscapture') ||
+    s.includes('d3d11') ||
+    /\bwgc\b/.test(s)
+  ) {
+    return 'Seçilen ekran veya pencere yakalanamadı. Başka bir kaynak seçip tekrar dene.';
+  }
+
+  // LiveKit / connection timeout
+  if (
+    s.includes('livekit') ||
+    s.includes('publish_track') ||
+    s.includes('timed out') ||
+    s.includes('timeout') ||
+    s.includes('zaman aşımı')
+  ) {
+    return 'Yayın sunucusuna bağlanılamadı. İnternet bağlantını kontrol et.';
+  }
+
+  // Keep already-clean Turkish sentences; sanitize any technical/English leaks.
+  const candidate = stripTechnicalPrefixes(raw);
+  if (candidate && !hasMediaTechnicalLeak(candidate) && /[çğıöşüÇĞİÖŞÜ]/.test(candidate)) {
+    return candidate;
+  }
+
+  return mediaFallbackForContext(context);
+}
+
 /**
  * Converts any caught error (`unknown`) into a clean, end-user Turkish string
  * and logs technical details strictly to `console.error`.

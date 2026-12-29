@@ -202,8 +202,8 @@ fn enum_mft_encoders(subtype: windows::core::GUID) -> Vec<String> {
     use windows::core::PWSTR;
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, MFMediaType_Video, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-        MFT_REGISTER_TYPE_INFO,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -212,9 +212,8 @@ fn enum_mft_encoders(subtype: windows::core::GUID) -> Vec<String> {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
     };
-    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
 
-    unsafe {
+    let collect_activates = |flags, require_hw_url: bool, names: &mut Vec<String>| unsafe {
         let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
         if MFTEnumEx(
@@ -227,13 +226,30 @@ fn enum_mft_encoders(subtype: windows::core::GUID) -> Vec<String> {
         )
         .is_err()
         {
-            return names;
+            return;
         }
-
         if !activates_ptr.is_null() && count > 0 {
             let slice = std::slice::from_raw_parts(activates_ptr, count as usize);
             for slot in slice {
                 if let Some(activate) = slot {
+                    if require_hw_url {
+                        let mut hw_ptr = PWSTR::null();
+                        let mut hw_len = 0u32;
+                        let has_hw = activate
+                            .GetAllocatedString(
+                                &MFT_ENUM_HARDWARE_URL_Attribute,
+                                &mut hw_ptr,
+                                &mut hw_len,
+                            )
+                            .is_ok()
+                            && !hw_ptr.is_null();
+                        if !hw_ptr.is_null() {
+                            CoTaskMemFree(Some(hw_ptr.0 as *const std::ffi::c_void));
+                        }
+                        if !has_hw || hw_len == 0 {
+                            continue;
+                        }
+                    }
                     let mut name_ptr = PWSTR::null();
                     let mut name_len = 0u32;
                     if activate
@@ -250,12 +266,20 @@ fn enum_mft_encoders(subtype: windows::core::GUID) -> Vec<String> {
                     }
                 }
             }
-            // Drop each IMFActivate COM reference before freeing the outer array.
             for idx in 0..count as usize {
                 std::ptr::drop_in_place(activates_ptr.add(idx));
             }
             CoTaskMemFree(Some(activates_ptr as *const std::ffi::c_void));
         }
+    };
+
+    collect_activates(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, false, &mut names);
+    if names.is_empty() {
+        collect_activates(
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            true,
+            &mut names,
+        );
     }
     names
 }

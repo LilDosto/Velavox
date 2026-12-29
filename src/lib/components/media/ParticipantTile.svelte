@@ -23,6 +23,7 @@
     stepSubscriberVideoQuality,
     VIDEO_PLAYOUT_DELAY_HINT_SEC,
   } from '$lib/utils/mediaAdaptation';
+  import { completeTrackAttach, scheduleTrackDetach } from '$lib/utils/videoTrackHandoff';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
@@ -85,6 +86,9 @@
   let camUpgradeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastCamAppliedQuality: number | null = null;
   let qualityPubSid: string | null = null;
+  let prevFocused = false;
+  let prevCompact = false;
+  let isPortraitVideo = $state(false);
 
   function clearCamUpgradeTimer() {
     if (camUpgradeTimer) {
@@ -136,10 +140,7 @@
     clearSubscribeRetry();
     clearCamUpgradeTimer();
     if (attachedTrack && attachedNode) {
-      try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
-    }
-    if (attachedNode) {
-      attachedNode.srcObject = null;
+      scheduleTrackDetach(attachedTrack, attachedNode);
     }
     attachedTrack = null;
     attachedNode = null;
@@ -434,6 +435,7 @@
       attachedKey = trackKey;
       try {
         track.attach(node);
+        completeTrackAttach(track, node);
       } catch {
         if (msTrack) {
           node.srcObject = new MediaStream([msTrack]);
@@ -480,11 +482,17 @@
       connectionQuality: media.connectionQuality,
       isScreenShare: false,
     });
+    const layoutExpanded =
+      (focused && !prevFocused) || (!compact && prevCompact);
+    prevFocused = focused;
+    prevCompact = compact;
     const stepped = stepSubscriberVideoQuality(
       camHysteresisState,
       desired,
       media.connectionQuality,
       Date.now(),
+      undefined,
+      { bypassDwell: layoutExpanded },
     );
     camHysteresisState = stepped.state;
     clearCamUpgradeTimer();
@@ -772,14 +780,22 @@
   <video
     class="veil-tile-video"
     class:mirrored={isLocal && isMirrored}
-    class:contain={focused}
+    class:contain={focused || isPortraitVideo}
     bind:this={videoEl}
     muted
     autoplay
     playsinline
     aria-hidden="true"
     onloadedmetadata={() => {
-      if (videoEl?.paused && isVideoOn) void videoEl.play().catch(() => {});
+      if (videoEl) {
+        isPortraitVideo = videoEl.videoWidth > 0 && videoEl.videoHeight > videoEl.videoWidth;
+        if (videoEl.paused && isVideoOn) void videoEl.play().catch(() => {});
+      }
+    }}
+    onresize={() => {
+      if (videoEl) {
+        isPortraitVideo = videoEl.videoWidth > 0 && videoEl.videoHeight > videoEl.videoWidth;
+      }
     }}
     oncanplay={() => {
       if (videoEl?.paused && isVideoOn) void videoEl.play().catch(() => {});

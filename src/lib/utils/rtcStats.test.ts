@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   createRttSmoother,
   extractActiveCandidatePairStats,
+  extractAudioStreamDiag,
+  extractSplitVideoDiags,
   pushRttSample,
+  type BitrateCounterSnapshot,
 } from './rtcStats';
 
 describe('rtcStats', () => {
@@ -116,5 +119,217 @@ describe('rtcStats', () => {
 
     out = pushRttSample(smoother, 38, 13_000);
     expect(out.smoothedMs).toBe(38);
+  });
+
+  it('computes interval-delta inbound packet loss, sums simulcast layers, and splits camera vs screen (Y6)', () => {
+    const counters = new Map<string, BitrateCounterSnapshot>();
+
+    const outReport1 = new Map<string, Record<string, unknown>>([
+      ['codec_h264', { id: 'codec_h264', type: 'codec', mimeType: 'video/H264' }],
+      [
+        'out_cam_lo',
+        {
+          id: 'out_cam_lo',
+          type: 'outbound-rtp',
+          kind: 'video',
+          active: true,
+          trackIdentifier: 'cam-1',
+          codecId: 'codec_h264',
+          frameWidth: 854,
+          frameHeight: 480,
+          framesPerSecond: 30,
+          bytesSent: 100_000,
+          timestamp: 1000,
+        },
+      ],
+      [
+        'out_cam_hi',
+        {
+          id: 'out_cam_hi',
+          type: 'outbound-rtp',
+          kind: 'video',
+          active: true,
+          trackIdentifier: 'cam-1',
+          codecId: 'codec_h264',
+          frameWidth: 1280,
+          frameHeight: 720,
+          framesPerSecond: 30,
+          bytesSent: 400_000,
+          timestamp: 1000,
+        },
+      ],
+      [
+        'out_scr',
+        {
+          id: 'out_scr',
+          type: 'outbound-rtp',
+          kind: 'video',
+          active: true,
+          trackIdentifier: 'scr-1',
+          codecId: 'codec_h264',
+          frameWidth: 1920,
+          frameHeight: 1080,
+          framesPerSecond: 60,
+          bytesSent: 1_000_000,
+          timestamp: 1000,
+        },
+      ],
+    ]) as unknown as RTCStatsReport;
+
+    const hints = {
+      cameraTrackIds: new Set(['cam-1']),
+      screenTrackIds: new Set(['scr-1']),
+    };
+    extractSplitVideoDiags(outReport1, 'outbound', counters, hints);
+
+    const outReport2 = new Map<string, Record<string, unknown>>([
+      ['codec_h264', { id: 'codec_h264', type: 'codec', mimeType: 'video/H264' }],
+      [
+        'out_cam_lo',
+        {
+          id: 'out_cam_lo',
+          type: 'outbound-rtp',
+          kind: 'video',
+          active: true,
+          trackIdentifier: 'cam-1',
+          codecId: 'codec_h264',
+          frameWidth: 854,
+          frameHeight: 480,
+          framesPerSecond: 30,
+          bytesSent: 150_000, // +50k bytes / 1s = 400 kbps
+          timestamp: 2000,
+        },
+      ],
+      [
+        'out_cam_hi',
+        {
+          id: 'out_cam_hi',
+          type: 'outbound-rtp',
+          kind: 'video',
+          active: true,
+          trackIdentifier: 'cam-1',
+          codecId: 'codec_h264',
+          frameWidth: 1280,
+          frameHeight: 720,
+          framesPerSecond: 30,
+          bytesSent: 650_000, // +250k bytes / 1s = 2000 kbps
+          timestamp: 2000,
+        },
+      ],
+      [
+        'out_scr',
+        {
+          id: 'out_scr',
+          type: 'outbound-rtp',
+          kind: 'video',
+          active: true,
+          trackIdentifier: 'scr-1',
+          codecId: 'codec_h264',
+          frameWidth: 1920,
+          frameHeight: 1080,
+          framesPerSecond: 60,
+          bytesSent: 1_500_000, // +500k bytes / 1s = 4000 kbps
+          timestamp: 2000,
+        },
+      ],
+    ]) as unknown as RTCStatsReport;
+
+    const splitOut = extractSplitVideoDiags(outReport2, 'outbound', counters, hints);
+    expect(splitOut.camera?.layerCount).toBe(2);
+    expect(splitOut.camera?.bitrateKbps).toBe(2400);
+    expect(splitOut.screen?.bitrateKbps).toBe(4000);
+
+    // Inbound delta packet loss: 50 lifetime losses earlier must yield 0.0% on a clean interval!
+    const in1 = new Map<string, Record<string, unknown>>([
+      ['codec_vp9', { id: 'codec_vp9', type: 'codec', mimeType: 'video/VP9' }],
+      [
+        'in_scr',
+        {
+          id: 'in_scr',
+          type: 'inbound-rtp',
+          kind: 'video',
+          trackIdentifier: 'scr-1',
+          codecId: 'codec_vp9',
+          frameWidth: 1920,
+          frameHeight: 1080,
+          framesPerSecond: 60,
+          bytesReceived: 500_000,
+          packetsReceived: 1000,
+          packetsLost: 50,
+          freezeCount: 2,
+          framesDropped: 5,
+          timestamp: 1000,
+        },
+      ],
+    ]) as unknown as RTCStatsReport;
+    extractSplitVideoDiags(in1, 'inbound', counters, hints);
+
+    const in2 = new Map<string, Record<string, unknown>>([
+      ['codec_vp9', { id: 'codec_vp9', type: 'codec', mimeType: 'video/VP9' }],
+      [
+        'in_scr',
+        {
+          id: 'in_scr',
+          type: 'inbound-rtp',
+          kind: 'video',
+          trackIdentifier: 'scr-1',
+          codecId: 'codec_vp9',
+          frameWidth: 1920,
+          frameHeight: 1080,
+          framesPerSecond: 60,
+          bytesReceived: 1_000_000,
+          packetsReceived: 1500,
+          packetsLost: 50, // zero NEW losses in this interval!
+          freezeCount: 2,
+          framesDropped: 6,
+          timestamp: 2000,
+        },
+      ],
+    ]) as unknown as RTCStatsReport;
+    const splitIn = extractSplitVideoDiags(in2, 'inbound', counters, hints);
+    expect(splitIn.screen?.packetLossPct).toBe(0);
+    expect(splitIn.screen?.freezeCount).toBe(2);
+    expect(splitIn.screen?.framesDropped).toBe(6);
+
+    // Audio jitter & delta packet loss
+    const aud1 = new Map<string, Record<string, unknown>>([
+      ['codec_opus', { id: 'codec_opus', type: 'codec', mimeType: 'audio/opus' }],
+      [
+        'aud_in',
+        {
+          id: 'aud_in',
+          type: 'inbound-rtp',
+          kind: 'audio',
+          codecId: 'codec_opus',
+          bytesReceived: 10_000,
+          packetsReceived: 100,
+          packetsLost: 2,
+          jitter: 0.015,
+          timestamp: 1000,
+        },
+      ],
+    ]) as unknown as RTCStatsReport;
+    extractAudioStreamDiag(aud1, 'inbound', counters);
+    const aud2 = new Map<string, Record<string, unknown>>([
+      ['codec_opus', { id: 'codec_opus', type: 'codec', mimeType: 'audio/opus' }],
+      [
+        'aud_in',
+        {
+          id: 'aud_in',
+          type: 'inbound-rtp',
+          kind: 'audio',
+          codecId: 'codec_opus',
+          bytesReceived: 18_000,
+          packetsReceived: 198,
+          packetsLost: 4, // 2 lost out of 100 total delta = 2.0%
+          jitter: 0.018,
+          timestamp: 2000,
+        },
+      ],
+    ]) as unknown as RTCStatsReport;
+    const audDiag = extractAudioStreamDiag(aud2, 'inbound', counters);
+    expect(audDiag?.codec).toBe('OPUS');
+    expect(audDiag?.jitterMs).toBe(18);
+    expect(audDiag?.packetLossPct).toBe(2);
   });
 });

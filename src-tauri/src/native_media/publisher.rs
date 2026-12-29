@@ -31,8 +31,8 @@ use crate::native_media::audio_capture::{
     AUDIO_FRAME_SAMPLES_PER_CH, AUDIO_SAMPLE_RATE,
 };
 use crate::native_media::encoder::{
-    compute_native_encode_plan, ContentMode, EncoderConfig, HardwareCodec, LayerStrategy,
-    MfHardwareEncoder,
+    compute_native_encode_plan, is_gpu_device_lost_error, ContentMode, EncoderConfig,
+    HardwareCodec, LayerStrategy, MfHardwareEncoder, NativeBitrateController,
 };
 use crate::native_media::video_capture::{
     align_even_dimensions, parse_source_id, CapturedNv12Frame, FrameRecv, GpuNv12Downscaler,
@@ -43,7 +43,7 @@ pub const PRIMARY_SCREEN_TRACK_NAME: &str = "screen";
 pub const LOW_SCREEN_TRACK_NAME: &str = "screen-low";
 pub const KEY_RING_SIZE: u64 = 16;
 
-const STARTUP_IDR_DELAYS_MS: [u64; 3] = [500, 1500, 3000];
+const STARTUP_IDR_DELAYS_MS: [u64; 4] = [200, 700, 1500, 3000];
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Deserialize)]
@@ -157,6 +157,9 @@ pub struct NativeShareStatus {
     pub secondary_width: u32,
     pub secondary_height: u32,
     pub secondary_fps: u32,
+    pub paused_minimized: bool,
+    pub measured_fps: u32,
+    pub measured_bitrate_kbps: u32,
 }
 
 struct ShareTelemetry {
@@ -170,6 +173,9 @@ struct ShareTelemetry {
     secondary_width: AtomicU64,
     secondary_height: AtomicU64,
     secondary_fps: AtomicU64,
+    paused_minimized: AtomicBool,
+    measured_fps: AtomicU64,
+    measured_bitrate_kbps: AtomicU64,
 }
 
 struct ActiveAudioHandle {
@@ -678,6 +684,9 @@ fn spawn_video_publisher_thread(
     my_video_gen: u64,
     video_gen_arc: Arc<AtomicU64>,
     runtime_hooks: Option<ShareRuntimeHooks>,
+    source_id: String,
+    cap_max_w: Option<u32>,
+    cap_max_h: Option<u32>,
     mut video_cap: WgcVideoCaptureSession,
     encoder_config: EncoderConfig,
     content_mode: ContentMode,
@@ -751,18 +760,31 @@ fn spawn_video_publisher_thread(
                 v_tel: Option<&ShareTelemetry>,
                 v_min_bps: u32,
                 v_max_bps: u32,
+                mut bitrate_ctrl: Option<&mut NativeBitrateController>,
+                mut win_counters: Option<&mut (Instant, u64, u64)>,
                 frame: &CapturedNv12Frame,
             ) -> Result<bool, String> {
                 if let Some(rc) = v_source.take_rate_control_request() {
-                    let target = (rc.target_bitrate_bps as u32).clamp(v_min_bps, v_max_bps);
-                    encoder.update_bitrate(target);
-                    if let Some(t) = v_tel {
-                        t.bitrate_bps.store(target as u64, Ordering::Relaxed);
+                    let raw_target = rc.target_bitrate_bps as u32;
+                    if let Some(ctrl) = bitrate_ctrl.as_deref_mut() {
+                        if let Some(next_bps) = ctrl.on_rate_control(raw_target, Instant::now()) {
+                            encoder.update_bitrate(next_bps);
+                            if let Some(t) = v_tel {
+                                t.bitrate_bps.store(next_bps as u64, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        let target = raw_target.clamp(v_min_bps, v_max_bps);
+                        encoder.update_bitrate(target);
+                        if let Some(t) = v_tel {
+                            t.bitrate_bps.store(target as u64, Ordering::Relaxed);
+                        }
                     }
                 }
                 let pkts = encoder.encode_d3d11_frame(frame)?;
                 let mut sent_keyframe = false;
                 for pkt in pkts {
+                    let pkt_bytes = pkt.data.len() as u64;
                     let evf = EncodedVideoFrame {
                         codec: hw_to_encoded_codec(pkt.codec),
                         payload: &pkt.data,
@@ -787,6 +809,23 @@ fn spawn_video_publisher_thread(
                             }
                             t.width.store(pkt.width as u64, Ordering::Relaxed);
                             t.height.store(pkt.height as u64, Ordering::Relaxed);
+                            if let Some((ref mut win_at, ref mut win_frames, ref mut win_bytes)) =
+                                win_counters.as_deref_mut()
+                            {
+                                *win_frames += 1;
+                                *win_bytes += pkt_bytes;
+                                let elapsed = win_at.elapsed();
+                                if elapsed >= Duration::from_secs(1) {
+                                    let dt = elapsed.as_secs_f64();
+                                    let fps = ((*win_frames as f64) / dt).round() as u64;
+                                    let kbps = ((*win_bytes as f64 * 8.0) / dt / 1000.0).round() as u64;
+                                    t.measured_fps.store(fps, Ordering::Relaxed);
+                                    t.measured_bitrate_kbps.store(kbps, Ordering::Relaxed);
+                                    *win_at = Instant::now();
+                                    *win_frames = 0;
+                                    *win_bytes = 0;
+                                }
+                            }
                         } else if pkt.is_keyframe {
                             sent_keyframe = true;
                         }
@@ -803,9 +842,14 @@ fn spawn_video_publisher_thread(
             )> = None;
 
             let started_at = Instant::now();
+            let pts_origin = first_frame.pts_us;
+            let mut bitrate_ctrl =
+                NativeBitrateController::new(v_bitrate_bps, cur_min_bps, cur_max_bps, started_at);
             let mut startup_idr_idx = 0usize;
             let mut last_idr_at = Instant::now();
             let mut last_pushed_pts_us = first_frame.pts_us;
+            let mut tdr_rebuilds: u32 = 0;
+            let mut stats_win: (Instant, u64, u64) = (started_at, 0, 0);
 
             let maybe_force_idr = |enc: &mut MfHardwareEncoder,
                                        last_idr: &Instant,
@@ -843,6 +887,8 @@ fn spawn_video_publisher_thread(
                 Some(&v_tel),
                 cur_min_bps,
                 cur_max_bps,
+                Some(&mut bitrate_ctrl),
+                Some(&mut stats_win),
                 &first_frame,
             ) {
                 Ok(sent_kf) => {
@@ -856,12 +902,110 @@ fn spawn_video_publisher_thread(
             }
             let mut last_frame = first_frame;
 
+            let attempt_tdr_rebuild = |sec_state: &mut Option<(
+                GpuNv12Downscaler,
+                MfHardwareEncoder,
+                SecondaryLayerPlan,
+                i64,
+            )>,
+                                       encoder: &mut MfHardwareEncoder,
+                                       video_cap: &mut WgcVideoCaptureSession,
+                                       tdr_rebuilds: &mut u32|
+             -> Result<(CapturedNv12Frame, MfHardwareEncoder, NativeBitrateController), String> {
+                *tdr_rebuilds += 1;
+                tracing::warn!("[native-media] GPU TDR detected; attempting single-thread 1x rebuild");
+                if let Some((_, mut se, _, _)) = sec_state.take() {
+                    se.shutdown();
+                }
+                encoder.shutdown();
+                video_cap.stop();
+
+                let sleep_deadline = Instant::now() + Duration::from_millis(150);
+                while Instant::now() < sleep_deadline {
+                    if session_stop.load(Ordering::Acquire) || v_stop.load(Ordering::Acquire) {
+                        return Err("Ekran paylaşımı iptal edildi.".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+
+                let mut new_cap = WgcVideoCaptureSession::start(VideoCaptureConfig {
+                    source_id: source_id.clone(),
+                    max_width: cap_max_w,
+                    max_height: cap_max_h,
+                    max_fps: v_fps,
+                    capture_cursor: true,
+                })?;
+                if SHARE_GEN.load(Ordering::Acquire) == my_gen {
+                    if let Ok(mut hk) = active_stop_hooks().lock() {
+                        hk.slot = Some(new_cap.slot_close_handle());
+                    }
+                }
+                let frame_deadline = Instant::now() + Duration::from_millis(1200);
+                let new_first = loop {
+                    if session_stop.load(Ordering::Acquire) || v_stop.load(Ordering::Acquire) {
+                        new_cap.stop();
+                        return Err("Ekran paylaşımı iptal edildi.".to_string());
+                    }
+                    match new_cap.recv_frame_timeout(Duration::from_millis(50)) {
+                        FrameRecv::Frame(f) => break f,
+                        FrameRecv::Closed => {
+                            new_cap.stop();
+                            return Err("Seçilen pencere veya ekran kapandı.".to_string());
+                        }
+                        FrameRecv::Timeout => {
+                            if Instant::now() >= frame_deadline {
+                                new_cap.stop();
+                                return Err("İlk kare alınamadı.".to_string());
+                            }
+                        }
+                    }
+                };
+                let rebuilt_plan = compute_native_encode_plan(
+                    new_first.width,
+                    new_first.height,
+                    v_fps,
+                    content_mode,
+                    None,
+                    v_temporal_layers > 1,
+                );
+                let mut new_enc = match MfHardwareEncoder::new(
+                    EncoderConfig {
+                        codec_preference: Some(locked_codec),
+                        width: new_first.width,
+                        height: new_first.height,
+                        fps: v_fps,
+                        bitrate_bps: rebuilt_plan.start_bitrate_bps,
+                        temporal_layers: v_temporal_layers,
+                        e2ee_mode: true,
+                    },
+                    Some(&new_first),
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        new_cap.stop();
+                        return Err(e);
+                    }
+                };
+                new_enc.request_keyframe();
+                let new_ctrl = NativeBitrateController::new(
+                    rebuilt_plan.start_bitrate_bps,
+                    rebuilt_plan.min_bitrate_bps,
+                    rebuilt_plan.max_bitrate_bps,
+                    Instant::now(),
+                );
+                *video_cap = new_cap;
+                Ok((new_first, new_enc, new_ctrl))
+            };
+
             while fatal_err.is_none()
                 && !session_stop.load(Ordering::Acquire)
                 && !v_stop.load(Ordering::Acquire)
             {
                 match video_cap.recv_frame_timeout(Duration::from_millis(25)) {
                     FrameRecv::Frame(mut frame) => {
+                        if v_tel.paused_minimized.swap(false, Ordering::AcqRel) {
+                            encoder.request_keyframe();
+                        }
                         if frame.width != cur_w || frame.height != cur_h {
                             // Rebuild MFT cleanly on live window resize keeping the published codec
                             // locked and updating bitrate ceilings for the new resolution (Y7).
@@ -897,6 +1041,12 @@ fn spawn_video_publisher_thread(
                                     cur_h = frame.height;
                                     cur_min_bps = resized_plan.min_bitrate_bps;
                                     cur_max_bps = resized_plan.max_bitrate_bps;
+                                    bitrate_ctrl = NativeBitrateController::new(
+                                        next_bitrate,
+                                        cur_min_bps,
+                                        cur_max_bps,
+                                        Instant::now(),
+                                    );
                                     v_tel.width.store(cur_w as u64, Ordering::Relaxed);
                                     v_tel.height.store(cur_h as u64, Ordering::Relaxed);
                                     v_tel
@@ -924,6 +1074,8 @@ fn spawn_video_publisher_thread(
                             Some(&v_tel),
                             cur_min_bps,
                             cur_max_bps,
+                            Some(&mut bitrate_ctrl),
+                            Some(&mut stats_win),
                             &frame,
                         ) {
                             Ok(sent_kf) => {
@@ -932,6 +1084,32 @@ fn spawn_video_publisher_thread(
                                 }
                             }
                             Err(e) => {
+                                if is_gpu_device_lost_error(&e) && tdr_rebuilds == 0 {
+                                    match attempt_tdr_rebuild(
+                                        &mut sec_state,
+                                        &mut encoder,
+                                        &mut video_cap,
+                                        &mut tdr_rebuilds,
+                                    ) {
+                                        Ok((new_first, new_enc, new_ctrl)) => {
+                                            cur_w = new_first.width;
+                                            cur_h = new_first.height;
+                                            encoder = new_enc;
+                                            bitrate_ctrl = new_ctrl;
+                                            v_tel.width.store(cur_w as u64, Ordering::Relaxed);
+                                            v_tel.height.store(cur_h as u64, Ordering::Relaxed);
+                                            last_frame = new_first;
+                                            last_idr_at = Instant::now();
+                                            continue;
+                                        }
+                                        Err(re) if !session_stop.load(Ordering::Acquire) && !v_stop.load(Ordering::Acquire) => {
+                                            tracing::warn!("[native-media] TDR rebuild failed: {re}");
+                                            fatal_err = Some("Ekran kartı sürücüsü sıfırlandı ve yayın kurtarılamadı. Ekran paylaşımını yeniden başlatın.".to_string());
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                                 fatal_err = Some(e);
                                 break;
                             }
@@ -998,6 +1176,8 @@ fn spawn_video_publisher_thread(
                                                 None,
                                                 p.min_bitrate_bps,
                                                 p.max_bitrate_bps,
+                                                None,
+                                                None,
                                                 &low_frame,
                                             );
                                         }
@@ -1009,16 +1189,71 @@ fn spawn_video_publisher_thread(
                         last_frame = frame;
                     }
                     FrameRecv::Closed => {
+                        if video_cap.is_device_lost()
+                            && tdr_rebuilds == 0
+                            && !session_stop.load(Ordering::Acquire)
+                            && !v_stop.load(Ordering::Acquire)
+                        {
+                            match attempt_tdr_rebuild(
+                                &mut sec_state,
+                                &mut encoder,
+                                &mut video_cap,
+                                &mut tdr_rebuilds,
+                            ) {
+                                Ok((new_first, new_enc, new_ctrl)) => {
+                                    cur_w = new_first.width;
+                                    cur_h = new_first.height;
+                                    encoder = new_enc;
+                                    bitrate_ctrl = new_ctrl;
+                                    v_tel.width.store(cur_w as u64, Ordering::Relaxed);
+                                    v_tel.height.store(cur_h as u64, Ordering::Relaxed);
+                                    last_frame = new_first;
+                                    last_idr_at = Instant::now();
+                                    continue;
+                                }
+                                Err(re) if !session_stop.load(Ordering::Acquire) && !v_stop.load(Ordering::Acquire) => {
+                                    tracing::warn!("[native-media] TDR rebuild failed: {re}");
+                                    fatal_err = Some("Ekran kartı sürücüsü sıfırlandı ve yayın kurtarılamadı. Ekran paylaşımını yeniden başlatın.".to_string());
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         closed_organically = !session_stop.load(Ordering::Acquire)
                             && !v_stop.load(Ordering::Acquire);
                         break;
                     }
                     FrameRecv::Timeout => {
-                        // On static desktops, still emit startup/periodic/PLI IDR keyframes.
+                        // Graceful minimized window pause (Y3/O4): keep room alive without stale IDR spam.
+                        #[cfg(windows)]
+                        let minimized_now = if let Some((false, raw_hwnd)) = parse_source_id(&source_id) {
+                            unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::IsIconic(
+                                    windows::Win32::Foundation::HWND(raw_hwnd as *mut _),
+                                )
+                                .as_bool()
+                            }
+                        } else {
+                            video_cap.is_paused_minimized()
+                        };
+                        #[cfg(not(windows))]
+                        let minimized_now = video_cap.is_paused_minimized();
+
+                        v_tel.paused_minimized.store(minimized_now, Ordering::Release);
+                        if minimized_now {
+                            v_tel.measured_fps.store(0, Ordering::Relaxed);
+                            v_tel.measured_bitrate_kbps.store(0, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        // On static desktops, still emit startup/periodic/PLI IDR keyframes
+                        // using real monotonic wall-clock PTS (Y1).
                         let need_kf =
                             maybe_force_idr(&mut encoder, &last_idr_at, &mut startup_idr_idx);
                         if need_kf {
-                            last_pushed_pts_us += 33_333;
+                            let wall_pts =
+                                pts_origin.saturating_add(started_at.elapsed().as_micros() as i64);
+                            last_pushed_pts_us = wall_pts.max(last_pushed_pts_us + 1_000);
                             last_frame.pts_us = last_pushed_pts_us;
                             match encode_and_push(
                                 &mut encoder,
@@ -1026,6 +1261,8 @@ fn spawn_video_publisher_thread(
                                 Some(&v_tel),
                                 cur_min_bps,
                                 cur_max_bps,
+                                Some(&mut bitrate_ctrl),
+                                Some(&mut stats_win),
                                 &last_frame,
                             ) {
                                 Ok(sent_kf) => {
@@ -1134,13 +1371,34 @@ async fn open_capture_and_plan(
     };
     let clamped_fps = req_fps.clamp(12, 60);
 
-    let mut video_cap = WgcVideoCaptureSession::start(VideoCaptureConfig {
+    let elevated_uac_hint = || -> bool {
+        #[cfg(windows)]
+        {
+            if let Some((false, raw_hwnd)) = parse_source_id(source_id) {
+                return crate::native_media::sources::is_hwnd_elevated(raw_hwnd);
+            }
+        }
+        false
+    };
+
+    let mut video_cap = match WgcVideoCaptureSession::start(VideoCaptureConfig {
         source_id: source_id.to_string(),
         max_width: max_w,
         max_height: max_h,
         max_fps: clamped_fps,
         capture_cursor: true,
-    })?;
+    }) {
+        Ok(vc) => vc,
+        Err(e) => {
+            if elevated_uac_hint() {
+                return Err(
+                    "Bu pencere yönetici haklarıyla çalışıyor ve doğrudan yakalanamıyor. 'Ekranlar' sekmesinden tüm ekranı paylaşabilirsin."
+                        .to_string(),
+                );
+            }
+            return Err(e);
+        }
+    };
 
     let first_frame = match video_cap.recv_frame_timeout(Duration::from_millis(1200)) {
         FrameRecv::Frame(f) => f,
@@ -1150,6 +1408,12 @@ async fn open_capture_and_plan(
         }
         FrameRecv::Timeout => {
             video_cap.stop();
+            if elevated_uac_hint() {
+                return Err(
+                    "Bu pencere yönetici haklarıyla çalışıyor ve doğrudan yakalanamıyor. 'Ekranlar' sekmesinden tüm ekranı paylaşabilirsin."
+                        .to_string(),
+                );
+            }
             return Err("İlk video karesi alınamadı (zaman aşımı).".to_string());
         }
     };
@@ -1301,17 +1565,33 @@ async fn start_native_share_with_hooks(
         secondary_width: AtomicU64::new(0),
         secondary_height: AtomicU64::new(0),
         secondary_fps: AtomicU64::new(0),
+        paused_minimized: AtomicBool::new(false),
+        measured_fps: AtomicU64::new(0),
+        measured_bitrate_kbps: AtomicU64::new(0),
     });
 
     // 2. Spawn video publisher thread FIRST so MfHardwareEncoder init, resize, and
     // shutdown run 100% on the exact same OS thread (K4).
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoThreadInitMeta, String>>(1);
     let (source_tx, source_rx) = std::sync::mpsc::channel::<NativeVideoSource>();
+    let cap_max_w = if req.width.is_none() && req.height.is_none() {
+        None
+    } else {
+        req.width.map(|w| (w.max(2)) & !1)
+    };
+    let cap_max_h = if req.width.is_none() && req.height.is_none() {
+        None
+    } else {
+        req.height.map(|h| (h.max(2)) & !1)
+    };
     let video_thread = match spawn_video_publisher_thread(
         my_gen,
         1,
         Arc::clone(&video_gen_arc),
         runtime_hooks.clone(),
+        req.source_id.clone(),
+        cap_max_w,
+        cap_max_h,
         video_cap,
         EncoderConfig {
             codec_preference: HardwareCodec::from_pref(req.codec_pref.as_deref()),
@@ -1546,6 +1826,9 @@ async fn start_native_share_with_hooks(
         secondary_width: 0,
         secondary_height: 0,
         secondary_fps: 0,
+        paused_minimized: false,
+        measured_fps: 0,
+        measured_bitrate_kbps: 0,
     };
 
     NATIVE_SHARE_ACTIVE_FAST.store(true, Ordering::Release);
@@ -1791,11 +2074,24 @@ pub async fn update_native_share_settings(
         let (init_tx, init_rx) =
             std::sync::mpsc::sync_channel::<Result<VideoThreadInitMeta, String>>(1);
 
+        let upd_max_w = if update.width.is_none() && update.height.is_none() {
+            None
+        } else {
+            update.width.map(|w| (w.max(2)) & !1)
+        };
+        let upd_max_h = if update.width.is_none() && update.height.is_none() {
+            None
+        } else {
+            update.height.map(|h| (h.max(2)) & !1)
+        };
         let new_thread = match spawn_video_publisher_thread(
             my_gen,
             new_video_gen,
             video_gen_arc,
             runtime_hooks.clone(),
+            source_id.clone(),
+            upd_max_w,
+            upd_max_h,
             video_cap,
             EncoderConfig {
                 // Lock codec to the already-published LiveKit track (Y2).
@@ -2078,6 +2374,9 @@ pub async fn get_native_share_status() -> NativeShareStatus {
             secondary_width: active.telemetry.secondary_width.load(Ordering::Relaxed) as u32,
             secondary_height: active.telemetry.secondary_height.load(Ordering::Relaxed) as u32,
             secondary_fps: active.telemetry.secondary_fps.load(Ordering::Relaxed) as u32,
+            paused_minimized: active.telemetry.paused_minimized.load(Ordering::Acquire),
+            measured_fps: active.telemetry.measured_fps.load(Ordering::Relaxed) as u32,
+            measured_bitrate_kbps: active.telemetry.measured_bitrate_kbps.load(Ordering::Relaxed) as u32,
         };
     }
     NativeShareStatus::default()
@@ -2386,6 +2685,19 @@ mod tests {
         assert!(compute_share_active(false, true, true));
         assert!(!compute_share_active(true, false, true));
         assert!(!compute_share_active(true, true, true));
+    }
+
+    #[test]
+    fn native_share_status_serializes_measured_fps_and_bitrate() {
+        let s = NativeShareStatus {
+            active: true,
+            measured_fps: 59,
+            measured_bitrate_kbps: 6_420,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&s).expect("serialize NativeShareStatus");
+        assert_eq!(v["measuredFps"], 59);
+        assert_eq!(v["measuredBitrateKbps"], 6_420);
     }
 
     #[test]

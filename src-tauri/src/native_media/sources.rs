@@ -59,7 +59,21 @@ pub struct NativeCaptureSource {
     pub height: u32,
     pub is_primary: bool,
     pub is_minimized: bool,
+    pub is_elevated: bool,
     pub thumbnail_data_url: Option<String>,
+}
+
+/// Return true if a process image name belongs to the UWP `ApplicationFrameHost.exe` wrapper.
+pub(crate) fn is_uwp_frame_host_name(name: Option<&str>) -> bool {
+    name.map(|n| n.trim().eq_ignore_ascii_case("applicationframehost.exe"))
+        .unwrap_or(false)
+}
+
+/// Return true if the target HWND belongs to a higher-privilege (UAC/Admin)
+/// process than the current Velavox process.
+#[cfg(windows)]
+pub fn is_hwnd_elevated(raw_hwnd: usize) -> bool {
+    win_impl::is_hwnd_elevated_win(raw_hwnd)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,13 +99,14 @@ pub struct WindowFilterCandidate<'a> {
     pub is_tool_window: bool,
     pub is_app_window: bool,
     pub has_owner: bool,
+    pub is_layered_transparent: bool,
 }
 
 pub fn should_include_window(c: &WindowFilterCandidate<'_>) -> bool {
     if c.pid == 0 || c.pid == c.self_pid {
         return false;
     }
-    if !c.is_visible || c.is_cloaked {
+    if !c.is_visible || c.is_cloaked || c.is_layered_transparent {
         return false;
     }
     if c.title.trim().is_empty() {
@@ -188,17 +203,26 @@ fn is_preview_aborted(my_gen: u64) -> bool {
 /// one-shot live thumbnail previews. All GPU capture objects are released
 /// before this function returns.
 pub fn list_capture_sources(include_thumbnails: bool) -> NativeCaptureSourceList {
+    list_capture_sources_filtered(include_thumbnails, None)
+}
+
+/// Enumerate capture sources optionally limiting thumbnail capture to a single
+/// source kind (`"window"` or `"monitor"`) for two-phase progressive loading.
+pub fn list_capture_sources_filtered(
+    include_thumbnails: bool,
+    only_kind: Option<CaptureSourceKind>,
+) -> NativeCaptureSourceList {
     let my_gen = PREVIEW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     PREVIEW_CANCELLED.store(false, Ordering::SeqCst);
 
     #[cfg(windows)]
     {
-        win_impl::list_capture_sources_win(include_thumbnails, my_gen)
+        win_impl::list_capture_sources_win(include_thumbnails, only_kind, my_gen)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (include_thumbnails, my_gen);
+        let _ = (include_thumbnails, only_kind, my_gen);
         NativeCaptureSourceList {
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -221,7 +245,8 @@ mod win_impl {
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, TRUE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, TRUE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -237,7 +262,7 @@ mod win_impl {
     };
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::WinRT::Direct3D11::{
@@ -245,9 +270,10 @@ mod win_impl {
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        GWL_EXSTYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowLongW,
+        GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+        WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
@@ -267,6 +293,7 @@ mod win_impl {
         width: u32,
         height: u32,
         is_minimized: bool,
+        is_elevated: bool,
     }
 
     struct ScopedD3d11 {
@@ -447,6 +474,7 @@ mod win_impl {
 
     pub fn list_capture_sources_win(
         include_thumbnails: bool,
+        only_kind: Option<CaptureSourceKind>,
         my_gen: u64,
     ) -> NativeCaptureSourceList {
         let caps_build = crate::native_media::query_windows_build_number_pub();
@@ -455,9 +483,20 @@ mod win_impl {
         let process_loopback_supported =
             caps_build >= crate::native_media::MIN_PROCESS_LOOPBACK_BUILD;
 
-        let mut raw_monitors = enumerate_monitors();
+        let want_monitors = only_kind.is_none() || only_kind == Some(CaptureSourceKind::Monitor);
+        let want_windows = only_kind.is_none() || only_kind == Some(CaptureSourceKind::Window);
+
+        let mut raw_monitors = if want_monitors {
+            enumerate_monitors()
+        } else {
+            Vec::new()
+        };
         raw_monitors.sort_by_key(|m| !m.is_primary);
-        let raw_windows = enumerate_windows(std::process::id());
+        let raw_windows = if want_windows {
+            enumerate_windows(std::process::id())
+        } else {
+            Vec::new()
+        };
 
         let d3d = if include_thumbnails && wgc_supported && !is_preview_aborted(my_gen) {
             ScopedD3d11::new()
@@ -504,13 +543,18 @@ mod win_impl {
                 height: h,
                 is_primary: m.is_primary,
                 is_minimized: false,
+                is_elevated: false,
                 thumbnail_data_url: thumb,
             });
         }
 
         let mut windows_out = Vec::with_capacity(raw_windows.len());
         for w in raw_windows {
-            let thumb = if include_thumbnails && !w.is_minimized && !is_preview_aborted(my_gen) {
+            let thumb = if include_thumbnails
+                && !w.is_minimized
+                && !w.is_elevated
+                && !is_preview_aborted(my_gen)
+            {
                 let wgc_thumb = match (&d3d, &interop) {
                     (Some(ctx), Some(it)) => unsafe {
                         it.CreateForWindow::<GraphicsCaptureItem>(w.hwnd)
@@ -534,6 +578,7 @@ mod win_impl {
                 height: w.height,
                 is_primary: false,
                 is_minimized: w.is_minimized,
+                is_elevated: w.is_elevated,
                 thumbnail_data_url: thumb,
             });
         }
@@ -585,6 +630,7 @@ mod win_impl {
     fn enumerate_windows(self_pid: u32) -> Vec<RawWindow> {
         struct EnumCtx {
             self_pid: u32,
+            self_elevated: bool,
             out: Vec<RawWindow>,
         }
 
@@ -628,6 +674,8 @@ mod win_impl {
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
             let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+            let is_layered_transparent =
+                (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT.0) != 0;
             let has_owner = GetWindow(hwnd, GW_OWNER).map(|h| !h.is_invalid()).unwrap_or(false);
 
             let is_minimized = IsIconic(hwnd).as_bool();
@@ -663,17 +711,28 @@ mod win_impl {
                 is_tool_window,
                 is_app_window,
                 has_owner,
+                is_layered_transparent,
             };
 
             if should_include_window(&candidate) {
+                let mut process_name = lookup_process_name(pid);
+                let mut effective_pid = pid;
+                if is_uwp_frame_host_name(process_name.as_deref()) {
+                    if let Some(child_pid) = resolve_uwp_child_pid(hwnd, pid) {
+                        effective_pid = child_pid;
+                        process_name = lookup_process_name(child_pid).or(process_name);
+                    }
+                }
+                let is_elevated = !ctx.self_elevated && is_process_elevated(effective_pid);
                 ctx.out.push(RawWindow {
                     hwnd,
                     title,
-                    process_name: lookup_process_name(pid),
-                    pid,
+                    process_name,
+                    pid: effective_pid,
                     width: width.max(0) as u32,
                     height: height.max(0) as u32,
                     is_minimized,
+                    is_elevated,
                 });
             }
 
@@ -682,12 +741,115 @@ mod win_impl {
 
         let mut ctx = EnumCtx {
             self_pid,
+            self_elevated: is_process_elevated(self_pid),
             out: Vec::new(),
         };
         unsafe {
             let _ = EnumWindows(Some(proc_cb), LPARAM(&mut ctx as *mut _ as isize));
         }
         ctx.out
+    }
+
+    pub(super) fn is_hwnd_elevated_win(raw_hwnd: usize) -> bool {
+        if raw_hwnd == 0 {
+            return false;
+        }
+        let self_elevated = is_process_elevated(std::process::id());
+        if self_elevated {
+            return false;
+        }
+        let hwnd = HWND(raw_hwnd as *mut _);
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 {
+            return false;
+        }
+        let proc_name = lookup_process_name(pid);
+        let effective_pid = if is_uwp_frame_host_name(proc_name.as_deref()) {
+            resolve_uwp_child_pid(hwnd, pid).unwrap_or(pid)
+        } else {
+            pid
+        };
+        is_process_elevated(effective_pid)
+    }
+
+    fn is_process_elevated(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => h,
+                Err(e) => {
+                    let code = e.code().0 as u32;
+                    return code == ERROR_ACCESS_DENIED.to_hresult().0 as u32
+                        || code == ERROR_ACCESS_DENIED.0;
+                }
+            };
+            let mut token = HANDLE::default();
+            if let Err(e) = OpenProcessToken(handle, TOKEN_QUERY, &mut token) {
+                let _ = CloseHandle(handle);
+                let code = e.code().0 as u32;
+                return code == ERROR_ACCESS_DENIED.to_hresult().0 as u32
+                    || code == ERROR_ACCESS_DENIED.0;
+            }
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elev as *mut TOKEN_ELEVATION as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            let _ = CloseHandle(handle);
+            ok && elev.TokenIsElevated != 0
+        }
+    }
+
+    fn resolve_uwp_child_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
+        struct ChildSearch {
+            host_pid: u32,
+            core_window_pid: Option<u32>,
+            first_other_pid: Option<u32>,
+        }
+
+        unsafe extern "system" fn child_cb(child: HWND, data: LPARAM) -> BOOL {
+            let s = &mut *(data.0 as *mut ChildSearch);
+            let mut cpid = 0u32;
+            GetWindowThreadProcessId(child, Some(&mut cpid));
+            if cpid != 0 && cpid != s.host_pid {
+                let mut cbuf = [0u16; 64];
+                let clen = GetClassNameW(child, &mut cbuf);
+                let cname = String::from_utf16_lossy(&cbuf[..clen.max(0) as usize]);
+                if cname.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+                    s.core_window_pid = Some(cpid);
+                    return BOOL(0);
+                }
+                if s.first_other_pid.is_none() {
+                    s.first_other_pid = Some(cpid);
+                }
+            }
+            TRUE
+        }
+
+        let mut search = ChildSearch {
+            host_pid,
+            core_window_pid: None,
+            first_other_pid: None,
+        };
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(child_cb),
+                LPARAM(&mut search as *mut _ as isize),
+            );
+        }
+        search.core_window_pid.or(search.first_other_pid)
     }
 
     fn lookup_process_name(pid: u32) -> Option<String> {
@@ -838,6 +1000,7 @@ mod tests {
             is_tool_window: false,
             is_app_window: false,
             has_owner: false,
+            is_layered_transparent: false,
         }
     }
 
@@ -877,6 +1040,10 @@ mod tests {
         let mut c = base_candidate();
         c.has_owner = true;
         assert!(!should_include_window(&c), "must exclude owned popup without WS_EX_APPWINDOW");
+
+        let mut c = base_candidate();
+        c.is_layered_transparent = true;
+        assert!(!should_include_window(&c), "must exclude click-through layered transparent overlay");
     }
 
     #[test]
@@ -916,6 +1083,34 @@ mod tests {
         let info = reader.next_frame(&mut out).expect("decoded frame");
         assert!(info.buffer_size() >= 3);
         assert_eq!(&out[0..3], &[255, 0, 0], "BGRA red must decode as RGB red");
+    }
+
+    #[test]
+    fn uwp_frame_host_detection_is_case_insensitive() {
+        assert!(is_uwp_frame_host_name(Some("ApplicationFrameHost.exe")));
+        assert!(is_uwp_frame_host_name(Some("applicationframehost.exe")));
+        assert!(is_uwp_frame_host_name(Some("  APPLICATIONFRAMEHOST.EXE  ")));
+        assert!(!is_uwp_frame_host_name(Some("explorer.exe")));
+        assert!(!is_uwp_frame_host_name(None));
+    }
+
+    #[test]
+    fn capture_source_serializes_is_elevated() {
+        let src = NativeCaptureSource {
+            id: "window:0x123".to_string(),
+            kind: CaptureSourceKind::Window,
+            title: "Admin Game".to_string(),
+            process_name: Some("game.exe".to_string()),
+            pid: Some(42),
+            width: 1920,
+            height: 1080,
+            is_primary: false,
+            is_minimized: false,
+            is_elevated: true,
+            thumbnail_data_url: None,
+        };
+        let v = serde_json::to_value(&src).expect("serialize NativeCaptureSource");
+        assert_eq!(v["is_elevated"], true);
     }
 
     #[cfg(windows)]

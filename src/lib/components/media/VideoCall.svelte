@@ -582,70 +582,77 @@
 
   <!-- Main Unified Discord Call & Stream Stage -->
   <main class="veil-vc-content" class:watch-active={watchOpen}>
-    {#if watchOpen}
-      {#if coViewingActive}
-        <div class="veil-vc-stage-bar" role="toolbar" aria-label="Sahne görünüm modu">
-          <div class="veil-vc-stage-modes">
-            <button
-              type="button"
-              class="veil-stage-mode-btn"
-              class:active={effectiveStageMode === 'watch'}
-              onclick={() => (stageMode = 'watch')}
-            >
-              Birlikte İzle
-            </button>
-            <button
-              type="button"
-              class="veil-stage-mode-btn"
-              class:active={effectiveStageMode === 'split'}
-              onclick={() => (stageMode = 'split')}
-            >
-              Yan Yana
-            </button>
-            <button
-              type="button"
-              class="veil-stage-mode-btn"
-              class:active={effectiveStageMode === 'screen'}
-              onclick={() => (stageMode = 'screen')}
-            >
-              Ekran Paylaşımı
-            </button>
-          </div>
-
-          <div class="veil-vc-stage-bar-right">
-            {#if activeScreenShares.length > 1}
-              <div class="veil-vc-stream-chips" role="group" aria-label="Aktif ekran paylaşımları">
-                {#each activeScreenShares as share (share.tileId)}
-                  <button
-                    type="button"
-                    class="veil-stage-chip"
-                    class:active={activeScreenShare?.tileId === share.tileId}
-                    onclick={() => {
-                      activeScreenTileId = share.tileId;
-                      if (stageMode === 'watch') stageMode = 'split';
-                    }}
-                  >
-                    {share.isLocal ? 'Senin Yayının' : (share.participant.name ?? share.participant.identity)}
-                  </button>
-                {/each}
-              </div>
-            {/if}
-
-            <button
-              type="button"
-              class="veil-stage-split-toggle"
-              class:active={effectiveStageMode === 'split'}
-              onclick={() => (stageMode = effectiveStageMode === 'split' ? 'screen' : 'split')}
-              title={effectiveStageMode === 'split' ? 'Tek Ekran Moduna Geç' : 'Yan Yana İzle'}
-            >
-              <Icon name={effectiveStageMode === 'split' ? 'maximize-2' : 'grid'} size={13} />
-              <span>{effectiveStageMode === 'split' ? 'Tek Ekran' : 'Yan Yana'}</span>
-            </button>
-          </div>
+    {#if watchOpen && coViewingActive}
+      <div class="veil-vc-stage-bar" role="toolbar" aria-label="Sahne görünüm modu">
+        <div class="veil-vc-stage-modes">
+          <button
+            type="button"
+            class="veil-stage-mode-btn"
+            class:active={effectiveStageMode === 'watch'}
+            onclick={() => (stageMode = 'watch')}
+          >
+            Birlikte İzle
+          </button>
+          <button
+            type="button"
+            class="veil-stage-mode-btn"
+            class:active={effectiveStageMode === 'split'}
+            onclick={() => (stageMode = 'split')}
+          >
+            Yan Yana
+          </button>
+          <button
+            type="button"
+            class="veil-stage-mode-btn"
+            class:active={effectiveStageMode === 'screen'}
+            onclick={() => (stageMode = 'screen')}
+          >
+            Ekran Paylaşımı
+          </button>
         </div>
-      {/if}
 
-      <div class="veil-vc-stage-grid mode-{effectiveStageMode}">
+        <div class="veil-vc-stage-bar-right">
+          {#if activeScreenShares.length > 1}
+            <div class="veil-vc-stream-chips" role="group" aria-label="Aktif ekran paylaşımları">
+              {#each activeScreenShares as share (share.tileId)}
+                <button
+                  type="button"
+                  class="veil-stage-chip"
+                  class:active={activeScreenShare?.tileId === share.tileId}
+                  onclick={() => {
+                    activeScreenTileId = share.tileId;
+                    if (stageMode === 'watch') stageMode = 'split';
+                  }}
+                >
+                  {share.isLocal ? 'Senin Yayının' : (share.participant.name ?? share.participant.identity)}
+                </button>
+              {/each}
+            </div>
+          {/if}
+
+          <button
+            type="button"
+            class="veil-stage-split-toggle"
+            class:active={effectiveStageMode === 'split'}
+            onclick={() => (stageMode = effectiveStageMode === 'split' ? 'screen' : 'split')}
+            title={effectiveStageMode === 'split' ? 'Tek Ekran Moduna Geç' : 'Yan Yana İzle'}
+          >
+            <Icon name={effectiveStageMode === 'split' ? 'maximize-2' : 'grid'} size={13} />
+            <span>{effectiveStageMode === 'split' ? 'Tek Ekran' : 'Yan Yana'}</span>
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Single persistent ParticipantGrid container (K6): prevents black flash when toggling Watch Together. -->
+    <div
+      class="veil-vc-stage-grid"
+      class:watch-open={watchOpen}
+      class:mode-watch={watchOpen && effectiveStageMode === 'watch'}
+      class:mode-split={watchOpen && effectiveStageMode === 'split'}
+      class:mode-screen={watchOpen && effectiveStageMode === 'screen'}
+    >
+      {#if watchOpen}
         <div
           class="veil-vc-watch-slot"
           class:is-minimized={effectiveStageMode === 'screen'}
@@ -685,42 +692,25 @@
             />
           </div>
         {/if}
+      {/if}
 
-        <div class="veil-vc-grid is-strip">
-          <ParticipantGrid
-            participants={remotes}
-            localParticipant={room?.localParticipant ?? null}
-            screenShares={stripScreenShares}
-            {room}
-            focusedTileId={null}
-            {hideOthers}
-            {isFullscreen}
-            stripMode={true}
-            onFocusTile={focusTile}
-            onExitFocus={exitFocus}
-            onToggleHideOthers={toggleHideOthers}
-            onToggleFullscreen={toggleFullscreen}
-          />
-        </div>
-      </div>
-    {:else}
-      <div class="veil-vc-grid">
+      <div class="veil-vc-grid" class:is-strip={watchOpen}>
         <ParticipantGrid
           participants={remotes}
           localParticipant={room?.localParticipant ?? null}
-          screenShares={activeScreenShares}
+          screenShares={watchOpen ? stripScreenShares : activeScreenShares}
           {room}
-          focusedTileId={isFocused ? focusedTileId : null}
+          focusedTileId={watchOpen ? null : (isFocused ? focusedTileId : null)}
           {hideOthers}
           {isFullscreen}
-          stripMode={false}
+          stripMode={watchOpen}
           onFocusTile={focusTile}
           onExitFocus={exitFocus}
           onToggleHideOthers={toggleHideOthers}
           onToggleFullscreen={toggleFullscreen}
         />
       </div>
-    {/if}
+    </div>
   </main>
 
 
@@ -1193,12 +1183,6 @@
     background: rgba(38, 43, 55, 0.95);
   }
 
-  .veil-topbar-pill-btn.active {
-    background: #f3f4f6;
-    border-color: #f3f4f6;
-    color: #090b0e;
-  }
-
   .veil-vc-content {
     flex: 1;
     min-height: 0;
@@ -1221,7 +1205,6 @@
     padding-bottom: 76px;
   }
 
-  .veil-vc-watch-stage,
   .veil-vc-stage-grid {
     flex: 1;
     min-height: 0;
@@ -1232,6 +1215,16 @@
     grid-template-rows: minmax(0, 1fr) clamp(74px, 24%, 114px);
     gap: 10px;
     overflow: hidden;
+  }
+
+  .veil-vc-stage-grid:not(.watch-open) {
+    grid-template-rows: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .veil-vc-stage-grid:not(.watch-open) .veil-vc-grid {
+    grid-column: 1;
+    grid-row: 1;
   }
 
   .veil-vc-stage-grid.mode-watch .veil-vc-watch-slot {

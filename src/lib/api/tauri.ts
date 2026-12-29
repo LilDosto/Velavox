@@ -513,10 +513,10 @@ export const nativeMediaApi = {
       'native_media_probe_capabilities',
     );
   },
-  listSources(includeThumbnails = true) {
+  listSources(includeThumbnails = true, onlyKind?: 'window' | 'monitor') {
     return invoke<import('$lib/utils/screenShareQuality').NativeCaptureSourceList>(
       'native_media_list_sources',
-      { includeThumbnails },
+      { includeThumbnails, onlyKind: onlyKind ?? null },
     );
   },
   releasePreviewResources() {
@@ -586,6 +586,9 @@ export interface NativeShareStatus {
   secondaryWidth?: number;
   secondaryHeight?: number;
   secondaryFps?: number;
+  pausedMinimized?: boolean;
+  measuredFps?: number;
+  measuredBitrateKbps?: number;
 }
 
 // ── Files ────────────────────────────────────────────────────────

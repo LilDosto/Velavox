@@ -587,6 +587,7 @@ export function stepSubscriberVideoQuality(
   connectionQuality: LiveConnectionQuality,
   nowMs: number,
   dwellMs: number = SUBSCRIBER_STEP_UP_DWELL_MS,
+  opts?: { bypassDwell?: boolean },
 ): { quality: VideoQuality; state: SubscriberHysteresisState; pendingUpgradeMs: number | null } {
   const current = state.activeQuality;
 
@@ -611,6 +612,16 @@ export function stepSubscriberVideoQuality(
     return {
       quality: current,
       state: { activeQuality: current, upgradeCandidateSince: null },
+      pendingUpgradeMs: null,
+    };
+  }
+
+  // Layout growth (e.g. expanding a compact/grid tile into focus) skips the 10s dwell
+  // when the connection is healthy so text/video snaps sharp immediately.
+  if (opts?.bypassDwell) {
+    return {
+      quality: desiredQuality,
+      state: { activeQuality: desiredQuality, upgradeCandidateSince: null },
       pendingUpgradeMs: null,
     };
   }

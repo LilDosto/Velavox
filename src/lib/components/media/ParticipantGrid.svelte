@@ -147,6 +147,10 @@
     focusedTileId ? (stageTiles.find((t) => t.tileId === focusedTileId) ?? null) : null
   );
 
+  const stageMode = $derived<'focus' | 'strip' | 'solo' | 'grid'>(
+    focusedTile ? 'focus' : stripMode ? 'strip' : soloTile ? 'solo' : 'grid'
+  );
+
   const otherTiles = $derived(
     focusedTile ? stageTiles.filter((t) => t.tileId !== focusedTile.tileId) : []
   );
@@ -158,8 +162,8 @@
   });
 
   function handleFilmstripWheel(e: WheelEvent) {
-    if (!filmstripEl) return;
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    if (stageMode !== 'focus' || !filmstripEl) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && filmstripEl.scrollWidth > filmstripEl.clientWidth) {
       filmstripEl.scrollLeft += e.deltaY;
       e.preventDefault();
     }
@@ -246,60 +250,87 @@
   bind:clientHeight={containerHeight}
   aria-label="Görüşme sahnesi"
 >
-  {#if focusedTile?.participant}
-    <!-- Discord Focus Stage: Primary Focused Tile + Optional Compact Horizontal Filmstrip -->
-    <div class="veil-focus-layout" class:no-strip={hideOthers || otherTiles.length === 0}>
-      <div class="veil-focus-primary">
-        {#if focusedTile.kind === 'screen'}
+  <!-- Single persistent keyed stage tree (K6): mode changes update CSS layout
+       only, so <ParticipantTile> and <ScreenShare> never unmount/flash black. -->
+  <div
+    class="veil-stage-tiles mode-{stageMode}"
+    class:no-strip={stageMode === 'focus' && (hideOthers || otherTiles.length === 0)}
+    class:scrollable={stageMode === 'grid' && equalGridLayout.scrollable}
+    bind:this={filmstripEl}
+    onwheel={handleFilmstripWheel}
+    style={stageMode === 'grid'
+      ? `--tile-w: ${equalGridLayout.tileW}px; --tile-h: ${equalGridLayout.tileH}px; --grid-gap: ${equalGridLayout.gap}px;`
+      : undefined}
+    role="list"
+    aria-label="Katılımcılar ve yayınlar"
+  >
+    {#each stageTiles as item (item.tileId)}
+      {@const isFocusedItem = stageMode === 'focus' && focusedTile?.tileId === item.tileId}
+      {@const isCompactItem =
+        (stageMode === 'focus' && !isFocusedItem) ||
+        stageMode === 'strip' ||
+        (stageMode === 'grid' && totalCount > 6)}
+      <div
+        class="veil-stage-tile"
+        class:animated={mounted && (stageMode === 'solo' || stageMode === 'grid')}
+        class:is-focused-primary={isFocusedItem}
+        class:is-filmstrip-item={stageMode === 'focus' && !isFocusedItem}
+        class:is-hidden-other={stageMode === 'focus' && !isFocusedItem && hideOthers}
+        role="listitem"
+      >
+        {#if item.kind === 'screen'}
           <ScreenShare
-            participant={focusedTile.participant}
+            participant={item.participant}
             {room}
-            isLocal={focusedTile?.isLocal ?? false}
-            focused
-            isStageFullscreen={isFullscreen}
-            {hideOthers}
-            otherCount={otherTiles.length}
-            onExitFocus={onExitFocus}
-            onDoubleClick={onToggleFullscreen}
-            onToggleHideOthers={onToggleHideOthers}
-            onToggleFullscreen={onToggleFullscreen}
+            isLocal={item.isLocal}
+            focused={isFocusedItem}
+            compact={isCompactItem}
+            isStageFullscreen={isFocusedItem ? isFullscreen : false}
+            hideOthers={isFocusedItem ? hideOthers : false}
+            otherCount={isFocusedItem ? otherTiles.length : 0}
+            onSelect={isFocusedItem ? undefined : () => onFocusTile?.(item.tileId)}
+            onExitFocus={isFocusedItem ? onExitFocus : undefined}
+            onDoubleClick={isFocusedItem ? onToggleFullscreen : undefined}
+            onToggleHideOthers={isFocusedItem ? onToggleHideOthers : undefined}
+            onToggleFullscreen={isFocusedItem ? onToggleFullscreen : undefined}
           />
         {:else}
           <ParticipantTile
-            participant={focusedTile.participant}
-            isLocal={focusedTile?.isLocal ?? false}
+            participant={item.participant}
+            isLocal={item.isLocal}
             {room}
-            focused
-            onSelect={onExitFocus}
-            onDoubleClick={onToggleFullscreen}
+            focused={isFocusedItem}
+            compact={isCompactItem}
+            onSelect={isFocusedItem ? onExitFocus : () => onFocusTile?.(item.tileId)}
+            onDoubleClick={isFocusedItem ? onToggleFullscreen : undefined}
           />
 
-          <!-- Hover overlay toolbar for focused participant tile -->
-          <div class="veil-focus-overlay">
-            <div class="veil-focus-label">
-              <Icon name="pin" size={12} />
-              <span class="veil-focus-label-text">{focusedParticipantLabel}</span>
-            </div>
+          {#if isFocusedItem}
+            <div class="veil-focus-overlay">
+              <div class="veil-focus-label">
+                <Icon name="pin" size={12} />
+                <span class="veil-focus-label-text">{focusedParticipantLabel}</span>
+              </div>
 
-            <div class="veil-focus-actions">
-              {#if onExitFocus}
-                <button
-                  type="button"
-                  class="veil-stage-pill-btn"
-                  onclick={(e) => { e.stopPropagation(); onExitFocus(); }}
-                  title="Odaktan Çık (Eşit Görünüm)"
-                  aria-label="Odaktan çık"
-                >
-                  <Icon name="grid" size={13} />
-                  <span>Odaktan Çık</span>
-                </button>
-              {/if}
-
+              <div class="veil-focus-actions">
+                {#if onExitFocus}
+                  <button
+                    type="button"
+                    class="veil-stage-pill-btn"
+                    onclick={(e) => { e.stopPropagation(); onExitFocus(); }}
+                    title="Odaktan Çık (Eşit Görünüm)"
+                    aria-label="Odaktan çık"
+                  >
+                    <Icon name="grid" size={13} />
+                    <span>Odaktan Çık</span>
+                  </button>
+                {/if}
+              </div>
             </div>
-          </div>
+          {/if}
         {/if}
 
-        {#if onToggleHideOthers && otherTiles.length > 0}
+        {#if isFocusedItem && onToggleHideOthers && otherTiles.length > 0}
           <button
             type="button"
             class="veil-strip-chevron-btn"
@@ -313,149 +344,39 @@
           </button>
         {/if}
       </div>
+    {/each}
+  </div>
 
-      {#if !hideOthers && otherTiles.length > 0}
-        <div
-          class="veil-filmstrip-wrap"
-          bind:this={filmstripEl}
-          onwheel={handleFilmstripWheel}
-          role="list"
-          aria-label="Diğer katılımcılar ve yayınlar"
-        >
-          <div class="veil-filmstrip-track">
-            {#each otherTiles as item (item.tileId)}
-              <div class="veil-filmstrip-card" role="listitem">
-                {#if item.kind === 'screen'}
-                  <ScreenShare
-                    participant={item.participant}
-                    {room}
-                    isLocal={item.isLocal}
-                    compact
-                    onSelect={() => onFocusTile?.(item.tileId)}
-                  />
-                {:else}
-                  <ParticipantTile
-                    participant={item.participant}
-                    isLocal={item.isLocal}
-                    {room}
-                    compact
-                    onSelect={() => onFocusTile?.(item.tileId)}
-                  />
-                {/if}
-              </div>
-            {/each}
-          </div>
-        </div>
-      {/if}
-    </div>
-  {:else if stripMode}
-    <!-- Compact single-row horizontal filmstrip under Activity stage -->
-    <div class="veil-activity-strip" role="list" aria-label="Ses kanalı katılımcıları">
-      {#each stageTiles as item (item.tileId)}
-        <div class="veil-activity-strip-tile" role="listitem">
-          {#if item.kind === 'screen'}
-            <ScreenShare
-              participant={item.participant}
-              {room}
-              isLocal={item.isLocal}
-              compact
-              onSelect={() => onFocusTile?.(item.tileId)}
-            />
-          {:else}
-            <ParticipantTile
-              participant={item.participant}
-              isLocal={item.isLocal}
-              {room}
-              compact
-              onSelect={() => onFocusTile?.(item.tileId)}
-            />
-          {/if}
-        </div>
-      {/each}
-    </div>
-  {:else if soloTile?.participant}
-    <div class="veil-solo-stage">
-      <div class="veil-solo-slot">
-        <div class="veil-solo-card" class:animated={mounted}>
-          {#if soloTile.kind === 'screen'}
-            <ScreenShare
-              participant={soloTile.participant}
-              {room}
-              isLocal={soloTile?.isLocal ?? false}
-              onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
-            />
-          {:else}
-            <ParticipantTile
-              participant={soloTile.participant}
-              isLocal={soloTile?.isLocal ?? false}
-              {room}
-              onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
-            />
-          {/if}
-        </div>
-      </div>
-      <div class="veil-solo-actions">
-        {#if $uiStore.activeSpaceId}
-          <button
-            type="button"
-            class="veil-solo-action-btn"
-            onclick={() => uiStore.openModal('invite', { spaceId: $uiStore.activeSpaceId, channelId: $mediaStore.channelId })}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-              <circle cx="8.5" cy="7" r="4" />
-              <line x1="20" y1="8" x2="20" y2="14" />
-              <line x1="23" y1="11" x2="17" y2="11" />
-            </svg>
-            <span>Sesli Sohbete Davet Et</span>
-          </button>
-        {/if}
+  {#if stageMode === 'solo' && soloTile?.participant}
+    <div class="veil-solo-actions">
+      {#if $uiStore.activeSpaceId}
         <button
           type="button"
           class="veil-solo-action-btn"
-          onclick={() => uiStore.toggleWatchTogether()}
+          onclick={() => uiStore.openModal('invite', { spaceId: $uiStore.activeSpaceId, channelId: $mediaStore.channelId })}
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z" />
-            <path d="m6.2 5.3 3.1 3.9" />
-            <path d="m12.4 3.4 3.1 4" />
-            <path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+            <circle cx="8.5" cy="7" r="4" />
+            <line x1="20" y1="8" x2="20" y2="14" />
+            <line x1="23" y1="11" x2="17" y2="11" />
           </svg>
-          <span>Birlikte İzle</span>
+          <span>Sesli Sohbete Davet Et</span>
         </button>
-      </div>
-    </div>
-  {:else}
-    <!-- Default State: Equal-Size Balanced Grid (Participants + Streams Treated Equally) -->
-    <div
-      class="veil-equal-grid"
-      class:scrollable={equalGridLayout.scrollable}
-      style="
-        --tile-w: {equalGridLayout.tileW}px;
-        --tile-h: {equalGridLayout.tileH}px;
-        --grid-gap: {equalGridLayout.gap}px;
-      "
-    >
-      {#each stageTiles as item (item.tileId)}
-        <div class="veil-equal-tile" class:animated={mounted}>
-          {#if item.kind === 'screen'}
-            <ScreenShare
-              participant={item.participant}
-              {room}
-              isLocal={item.isLocal}
-              onSelect={() => onFocusTile?.(item.tileId)}
-            />
-          {:else}
-            <ParticipantTile
-              participant={item.participant}
-              isLocal={item.isLocal}
-              {room}
-              compact={totalCount > 6}
-              onSelect={() => onFocusTile?.(item.tileId)}
-            />
-          {/if}
-        </div>
-      {/each}
+      {/if}
+      <button
+        type="button"
+        class="veil-solo-action-btn"
+        onclick={() => uiStore.toggleWatchTogether()}
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z" />
+          <path d="m6.2 5.3 3.1 3.9" />
+          <path d="m12.4 3.4 3.1 4" />
+          <path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+        </svg>
+        <span>Birlikte İzle</span>
+      </button>
     </div>
   {/if}
 </div>
@@ -469,8 +390,10 @@
     min-width: 0;
     min-height: 0;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 10px;
     overflow: hidden;
     position: relative;
     padding: 10px 12px;
@@ -479,27 +402,44 @@
 
   .veil-stage-root.is-fullscreen {
     padding: 0;
+    gap: 0;
   }
 
   .veil-stage-root.is-strip {
     padding: 0 4px;
+    gap: 0;
   }
 
-  .veil-activity-strip {
+  .veil-stage-tiles {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
     display: flex;
+    box-sizing: border-box;
+  }
+
+  .veil-stage-tile {
+    display: flex;
+    align-items: stretch;
+    justify-content: stretch;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    box-sizing: border-box;
+  }
+
+  .veil-stage-tiles.mode-strip {
     align-items: center;
     justify-content: safe center;
     gap: 10px;
-    width: 100%;
-    height: 100%;
     overflow-x: auto;
     overflow-y: hidden;
     padding: 0 8px;
-    box-sizing: border-box;
     scrollbar-width: thin;
   }
 
-  .veil-activity-strip-tile {
+  .veil-stage-tiles.mode-strip .veil-stage-tile {
     height: 100%;
     width: auto;
     min-height: 64px;
@@ -507,42 +447,16 @@
     max-width: 196px;
     min-width: 114px;
     flex: 0 0 auto;
-    display: flex;
-    align-items: stretch;
-    justify-content: stretch;
   }
 
-  .veil-stage-root.scrollable {
-    overflow-y: auto;
-    align-items: flex-start;
-  }
-
-  .veil-solo-stage {
-    width: 100%;
-    height: 100%;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 6px 14px;
-    box-sizing: border-box;
-  }
-
-  .veil-solo-slot {
+  .veil-stage-tiles.mode-solo {
     flex: 1 1 0;
-    width: 100%;
-    min-width: 0;
-    min-height: 88px;
-    display: flex;
     align-items: center;
     justify-content: center;
     container-type: size;
   }
 
-  .veil-solo-card {
+  .veil-stage-tiles.mode-solo .veil-stage-tile {
     width: min(780px, 100cqw, calc(100cqh * 16 / 9));
     height: min(439px, 100cqh, calc(100cqw * 9 / 16));
     aspect-ratio: 16 / 9;
@@ -551,13 +465,107 @@
     max-width: 100%;
     max-height: 100%;
     flex: 0 0 auto;
-    display: flex;
-    align-items: stretch;
-    justify-content: stretch;
   }
 
-  .veil-solo-card.animated {
+  .veil-stage-tiles.mode-grid {
+    flex-wrap: wrap;
+    align-content: center;
+    justify-content: center;
+    align-items: center;
+    gap: var(--grid-gap, 12px);
+    overflow: hidden;
+  }
+
+  .veil-stage-tiles.mode-grid.scrollable {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    align-content: flex-start;
+    padding-bottom: 16px;
+  }
+
+  .veil-stage-tiles.mode-grid .veil-stage-tile {
+    width: var(--tile-w, 320px);
+    height: var(--tile-h, 180px);
+    max-width: 100%;
+    max-height: 100%;
+    flex: 0 0 auto;
+    place-self: center;
+  }
+
+  .veil-stage-tile.animated {
     transition: width 0.18s cubic-bezier(0.2, 0, 0, 1), height 0.18s cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .veil-stage-tiles.mode-focus {
+    --focus-strip-h: 112px;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    justify-content: center;
+    gap: 10px;
+  }
+
+  .veil-stage-tiles.mode-focus.no-strip {
+    --focus-strip-h: 0px;
+    gap: 0;
+  }
+
+  .veil-stage-root.is-fullscreen .veil-stage-tiles.mode-focus {
+    --focus-strip-h: 178px;
+    gap: 0;
+  }
+
+  .veil-stage-root.is-fullscreen .veil-stage-tiles.mode-focus.no-strip {
+    --focus-strip-h: 0px;
+  }
+
+  .veil-stage-tiles.mode-focus .veil-stage-tile.is-focused-primary {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    height: calc(100% - var(--focus-strip-h));
+    min-height: 0;
+    border-radius: var(--radius-xl, 14px);
+    overflow: hidden;
+  }
+
+  .veil-stage-root.is-fullscreen .veil-stage-tiles.mode-focus .veil-stage-tile.is-focused-primary {
+    border-radius: 0;
+  }
+
+  .veil-stage-root.is-fullscreen .veil-stage-tile.is-focused-primary :global(.veil-participant-tile),
+  .veil-stage-root.is-fullscreen .veil-stage-tile.is-focused-primary :global(.veil-screen-share) {
+    border-radius: 0;
+    border-color: transparent;
+  }
+
+  .veil-stage-tiles.mode-focus .veil-stage-tile.is-filmstrip-item {
+    height: 100px;
+    aspect-ratio: 16 / 9;
+    flex: 0 1 178px;
+    min-width: 104px;
+    max-width: 204px;
+  }
+
+  .veil-stage-root.is-fullscreen .veil-stage-tiles.mode-focus .veil-stage-tile.is-filmstrip-item {
+    height: 150px;
+    flex: 0 1 266px;
+    max-width: 280px;
+    margin: 8px 4px 76px;
+  }
+
+  .veil-stage-tiles.mode-focus .veil-stage-tile.is-hidden-other {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .veil-stage-root.scrollable {
+    overflow-y: auto;
+    align-items: flex-start;
   }
 
   .veil-solo-actions {
@@ -591,88 +599,6 @@
     border-color: rgba(255, 255, 255, 0.26);
   }
 
-  /* Equal-size balanced grid with centered last row */
-  .veil-equal-grid {
-    display: flex;
-    flex-wrap: wrap;
-    align-content: center;
-    justify-content: center;
-    align-items: center;
-    gap: var(--grid-gap, 12px);
-    width: 100%;
-    height: 100%;
-    max-width: 100%;
-    max-height: 100%;
-    overflow: hidden;
-    box-sizing: border-box;
-  }
-
-  .veil-equal-grid.scrollable {
-    height: auto;
-    max-height: none;
-    overflow: visible;
-    align-content: flex-start;
-    padding-bottom: 16px;
-  }
-
-  .veil-equal-tile {
-    width: var(--tile-w, 320px);
-    height: var(--tile-h, 180px);
-    max-width: 100%;
-    max-height: 100%;
-    min-width: 0;
-    min-height: 0;
-    flex: 0 0 auto;
-    display: flex;
-    align-items: stretch;
-    justify-content: stretch;
-    place-self: center;
-  }
-
-  .veil-equal-tile.animated {
-    transition: width 0.18s cubic-bezier(0.2, 0, 0, 1), height 0.18s cubic-bezier(0.2, 0, 0, 1);
-  }
-
-  /* Discord Focus Layout */
-  .veil-focus-layout {
-    display: flex;
-    flex-direction: column;
-    width: 100%;
-    height: 100%;
-    min-width: 0;
-    min-height: 0;
-    gap: 10px;
-    box-sizing: border-box;
-  }
-
-  .veil-focus-layout.no-strip,
-  .veil-stage-root.is-fullscreen .veil-focus-layout {
-    gap: 0;
-  }
-
-  .veil-focus-primary {
-    position: relative;
-    flex: 1;
-    min-height: 0;
-    min-width: 0;
-    width: 100%;
-    display: flex;
-    align-items: stretch;
-    justify-content: stretch;
-    border-radius: var(--radius-xl, 14px);
-    overflow: hidden;
-  }
-
-  .veil-stage-root.is-fullscreen .veil-focus-primary {
-    border-radius: 0;
-  }
-
-  .veil-stage-root.is-fullscreen .veil-focus-primary :global(.veil-participant-tile),
-  .veil-stage-root.is-fullscreen .veil-focus-primary :global(.veil-screen-share) {
-    border-radius: 0;
-    border-color: transparent;
-  }
-
   /* Hover overlay toolbar for focused participant */
   .veil-focus-overlay {
     position: absolute;
@@ -691,8 +617,8 @@
     transition: opacity 0.18s ease;
   }
 
-  .veil-focus-primary:hover .veil-focus-overlay,
-  .veil-focus-primary:focus-within .veil-focus-overlay {
+  .veil-stage-tile.is-focused-primary:hover .veil-focus-overlay,
+  .veil-stage-tile.is-focused-primary:focus-within .veil-focus-overlay {
     opacity: 1;
   }
 
@@ -770,8 +696,8 @@
     transition: opacity 0.18s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, bottom 0.18s ease;
   }
 
-  .veil-focus-primary:hover .veil-strip-chevron-btn,
-  .veil-focus-primary:focus-within .veil-strip-chevron-btn,
+  .veil-stage-tile.is-focused-primary:hover .veil-strip-chevron-btn,
+  .veil-stage-tile.is-focused-primary:focus-within .veil-strip-chevron-btn,
   .veil-strip-chevron-btn:focus-visible {
     opacity: 1;
   }
@@ -786,62 +712,17 @@
     bottom: 76px;
   }
 
-  .veil-stage-root.is-fullscreen:not(.hide-others) .veil-filmstrip-wrap {
-    height: 168px;
-    min-height: 158px;
-    max-height: 184px;
-    padding: 8px 12px 76px;
-    background: #0b0c0e;
-  }
-
-  /* Compact Horizontal Bottom Filmstrip */
-  .veil-filmstrip-wrap {
-    height: clamp(72px, 22%, 118px);
-    min-height: 68px;
-    max-height: 124px;
-    width: 100%;
-    flex-shrink: 0;
-    overflow-x: auto;
-    overflow-y: hidden;
-    display: flex;
-    align-items: center;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
-    padding: 2px 0;
-    box-sizing: border-box;
-  }
-
-  .veil-filmstrip-track {
-    display: flex;
-    align-items: stretch;
-    gap: 8px;
-    height: 100%;
-    margin: 0 auto;
-    padding: 0 4px;
-    box-sizing: border-box;
-  }
-
-  .veil-filmstrip-card {
-    height: 100%;
-    width: auto;
-    min-height: 64px;
-    aspect-ratio: 16 / 9;
-    min-width: 114px;
-    max-width: 204px;
-    flex: 0 0 auto;
-    display: flex;
-  }
-
   @media (max-width: 640px) {
     .veil-stage-root {
       padding: 6px 8px;
     }
-    .veil-filmstrip-wrap {
-      height: 82px;
-      min-height: 74px;
+    .veil-stage-tiles.mode-focus {
+      --focus-strip-h: 88px;
     }
-    .veil-filmstrip-card {
-      min-width: 120px;
+    .veil-stage-tiles.mode-focus .veil-stage-tile.is-filmstrip-item {
+      height: 76px;
+      min-width: 112px;
+      flex-basis: 136px;
     }
   }
 </style>

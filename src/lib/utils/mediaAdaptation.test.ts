@@ -339,4 +339,28 @@ describe('mediaAdaptation', () => {
     expect(applyVideoPlayoutDelayHint({ kind: 'video' })).toBe(false);
     expect(applyVideoPlayoutDelayHint(null)).toBe(false);
   });
+
+  it('bypasses 10s step-up dwell on layout expansion while still guarding poor connections (O2)', () => {
+    const lowState = createSubscriberHysteresisState(VideoQuality.LOW);
+    const snapped = stepSubscriberVideoQuality(
+      lowState,
+      VideoQuality.HIGH,
+      'excellent',
+      1_000,
+      undefined,
+      { bypassDwell: true },
+    );
+    expect(snapped.quality).toBe(VideoQuality.HIGH);
+    expect(snapped.pendingUpgradeMs).toBeNull();
+
+    const guarded = stepSubscriberVideoQuality(
+      lowState,
+      VideoQuality.HIGH,
+      'poor',
+      1_000,
+      undefined,
+      { bypassDwell: true },
+    );
+    expect(guarded.quality).toBe(VideoQuality.LOW);
+  });
 });
