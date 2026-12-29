@@ -186,17 +186,23 @@ export function fallbackWebcamProfile(id: WebcamProfileId): WebcamProfileId | nu
  * and 16:9 aspectRatio so webcams without 1080p or 60 FPS gracefully pick the
  * closest supported hardware mode instead of throwing OverconstrainedError.
  */
+function normalizeCameraDeviceId(deviceId?: string | null): string | null {
+  const trimmed = typeof deviceId === 'string' ? deviceId.trim() : '';
+  return trimmed && trimmed !== 'default' ? trimmed : null;
+}
+
 export function buildWebcamMediaTrackConstraints(
   profileId: WebcamProfileId,
   deviceId?: string | null,
 ): MediaTrackConstraints {
   const spec = WEBCAM_PROFILES[normalizeWebcamProfile(profileId)];
+  const normalizedId = normalizeCameraDeviceId(deviceId);
   return {
     width: { ideal: spec.width },
     height: { ideal: spec.height },
     frameRate: { ideal: spec.fps },
     aspectRatio: { ideal: 16 / 9 },
-    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    ...(normalizedId ? { deviceId: { exact: normalizedId } } : {}),
   };
 }
 
@@ -206,6 +212,7 @@ export function buildWebcamCaptureOptions(
   deviceId: string | null,
 ): VideoCaptureOptions {
   const spec = WEBCAM_PROFILES[normalizeWebcamProfile(profileId)];
+  const normalizedId = normalizeCameraDeviceId(deviceId);
   return {
     resolution: {
       width: spec.width,
@@ -213,7 +220,7 @@ export function buildWebcamCaptureOptions(
       frameRate: spec.fps,
       aspectRatio: 16 / 9,
     },
-    deviceId: deviceId ? { exact: deviceId } : { ideal: 'default' },
+    ...(normalizedId ? { deviceId: { exact: normalizedId } } : {}),
   };
 }
 
@@ -227,18 +234,39 @@ export interface HardwareWebcamCodecResult {
 /**
  * Probe WebRTC sender capabilities + MediaCapabilities (`powerEfficient: true`)
  * to pick a GPU hardware-accelerated codec in strict priority order:
- *   AV1 → VP9 → H.264 → VP8
+ * - Non-E2EE: AV1 -> VP9 -> H.264 -> VP8
+ * - E2EE:     VP9 -> H.264 -> VP8 (AV1 is explicitly unsupported by livekit-client JS FrameCryptor)
  *
  * CRITICAL: AV1 is NEVER selected without `powerEfficient: true` verification
- * so older GPUs never fall back to CPU software AV1 encoding.
+ * so older GPUs never fall back to CPU software AV1 encoding, and NEVER selected
+ * when `e2eeActive` is true.
  */
 export async function detectHardwareWebcamCodec(opts?: {
   lowBandwidth?: boolean;
+  e2eeActive?: boolean;
+  hardwareAcceleration?: boolean;
 }): Promise<HardwareWebcamCodecResult> {
   const hw = await probeHardwareVideoCodecs();
   const lowBw = Boolean(opts?.lowBandwidth);
+  const e2eeActive = Boolean(opts?.e2eeActive);
+  const hwAccelEnabled = opts?.hardwareAcceleration !== false;
 
-  if (hw.senderHas.av1 && hw.av1PowerEfficient) {
+  if (!hwAccelEnabled) {
+    if (hw.senderHas.h264) {
+      return {
+        codec: 'h264',
+        mode: lowBw ? 'single' : 'simulcast',
+        powerEfficient: false,
+      };
+    }
+    return {
+      codec: 'vp8',
+      mode: lowBw ? 'single' : 'simulcast',
+      powerEfficient: false,
+    };
+  }
+
+  if (!e2eeActive && hw.senderHas.av1 && hw.av1PowerEfficient) {
     return {
       codec: 'av1',
       mode: 'svc',

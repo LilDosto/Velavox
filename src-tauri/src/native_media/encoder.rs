@@ -508,7 +508,7 @@ mod win_impl {
         METransformHaveOutput, METransformNeedInput, MFSTARTUP_NOSOCKET,
         MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFT_REGISTER_TYPE_INFO,
         MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -582,7 +582,7 @@ mod win_impl {
         fps: u32,
         bitrate_bps: u32,
         is_async: bool,
-        mft: IMFTransform,
+        mft: Option<IMFTransform>,
         codec_api: Option<ICodecAPI>,
         event_gen: Option<IMFMediaEventGenerator>,
         dxgi_manager: Option<IMFDXGIDeviceManager>,
@@ -868,7 +868,7 @@ mod win_impl {
                 fps,
                 bitrate_bps: config.bitrate_bps.max(300_000),
                 is_async,
-                mft,
+                mft: Some(mft),
                 codec_api,
                 event_gen,
                 dxgi_manager,
@@ -943,6 +943,10 @@ mod win_impl {
                     self.pending_force_keyframe = false;
                 }
 
+                let mft = self
+                    .mft
+                    .clone()
+                    .ok_or_else(|| "Encoder MFT already shut down".to_string())?;
                 let frame_pts_us = frame.pts_us;
                 let mut packets = Vec::new();
                 if self.is_async {
@@ -951,7 +955,7 @@ mod win_impl {
                         // Fast path: feed immediately when pipelined MFT already signaled NeedInput.
                         if self.need_input_budget > 0 {
                             let submit_at = Instant::now();
-                            match self.mft.ProcessInput(0, &sample, 0) {
+                            match mft.ProcessInput(0, &sample, 0) {
                                 Ok(()) => {
                                     self.record_submit(frame_pts_us, submit_at);
                                     self.need_input_budget = self.need_input_budget.saturating_sub(1);
@@ -967,7 +971,7 @@ mod win_impl {
                                     mem_sample.SetSampleTime(frame_pts_us * 10).map_err(|se| se.to_string())?;
                                     let _ = mem_sample.SetSampleDuration(frame_dur_100ns);
                                     let fb_submit_at = Instant::now();
-                                    self.mft
+                                    mft
                                         .ProcessInput(0, &mem_sample, 0)
                                         .map_err(|se| format!("ProcessInput(staging fallback) failed: {se}"))?;
                                     self.record_submit(frame_pts_us, fb_submit_at);
@@ -982,35 +986,41 @@ mod win_impl {
                         }
 
                         // Non-blocking event pump: wait up to 250ms only before first emitted
-                        // packet; once streaming, cap post-input wait at 18ms to avoid stalls.
+                        // packet; once streaming, cap post-input wait at 4ms to preserve the
+                        // 60 FPS (16.6ms) budget and drain up to 8 ready events per call.
                         let mut wait_deadline = if input_fed && self.has_emitted_output {
-                            Instant::now() + std::time::Duration::from_millis(18)
+                            Instant::now() + std::time::Duration::from_millis(4)
                         } else {
                             Instant::now() + std::time::Duration::from_millis(250)
                         };
-                        while Instant::now() < wait_deadline {
+                        let mut drained_events = 0u32;
+                        while drained_events < 8 {
                             let ev = match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                                 Ok(e) => e,
                                 Err(_) => {
                                     if input_fed && !packets.is_empty() {
                                         break;
                                     }
+                                    if Instant::now() >= wait_deadline {
+                                        break;
+                                    }
                                     std::thread::sleep(std::time::Duration::from_millis(1));
                                     continue;
                                 }
                             };
+                            drained_events += 1;
                             let ev_type = ev.GetType().unwrap_or_default();
                             if ev_type == (METransformNeedInput.0 as u32) {
                                 self.need_input_budget = self.need_input_budget.saturating_add(1);
                                 if !input_fed {
                                     let submit_at = Instant::now();
-                                    match self.mft.ProcessInput(0, &sample, 0) {
+                                    match mft.ProcessInput(0, &sample, 0) {
                                         Ok(()) => {
                                             self.record_submit(frame_pts_us, submit_at);
                                             self.need_input_budget = self.need_input_budget.saturating_sub(1);
                                             input_fed = true;
                                             if self.has_emitted_output {
-                                                wait_deadline = Instant::now() + std::time::Duration::from_millis(18);
+                                                wait_deadline = Instant::now() + std::time::Duration::from_millis(4);
                                             }
                                         }
                                         Err(e) if self.zero_copy_d3d11 => {
@@ -1024,14 +1034,14 @@ mod win_impl {
                                             mem_sample.SetSampleTime(frame_pts_us * 10).map_err(|se| se.to_string())?;
                                             let _ = mem_sample.SetSampleDuration(frame_dur_100ns);
                                             let fb_submit_at = Instant::now();
-                                            self.mft
+                                            mft
                                                 .ProcessInput(0, &mem_sample, 0)
                                                 .map_err(|se| format!("ProcessInput(staging fallback) failed: {se}"))?;
                                             self.record_submit(frame_pts_us, fb_submit_at);
                                             self.need_input_budget = self.need_input_budget.saturating_sub(1);
                                             input_fed = true;
                                             if self.has_emitted_output {
-                                                wait_deadline = Instant::now() + std::time::Duration::from_millis(18);
+                                                wait_deadline = Instant::now() + std::time::Duration::from_millis(4);
                                             }
                                         }
                                         Err(e) => {
@@ -1044,21 +1054,18 @@ mod win_impl {
                                     self.has_emitted_output = true;
                                     packets.push(pkt);
                                 }
-                                if input_fed {
-                                    break;
-                                }
                             }
                         }
                         if !input_fed && self.need_input_budget > 0 {
                             let submit_at = Instant::now();
-                            if self.mft.ProcessInput(0, &sample, 0).is_ok() {
+                            if mft.ProcessInput(0, &sample, 0).is_ok() {
                                 self.record_submit(frame_pts_us, submit_at);
                                 self.need_input_budget = self.need_input_budget.saturating_sub(1);
                             }
                         }
                     } else {
                         let submit_at = Instant::now();
-                        self.mft
+                        mft
                             .ProcessInput(0, &sample, 0)
                             .map_err(|e| format!("ProcessInput failed: {e}"))?;
                         self.record_submit(frame_pts_us, submit_at);
@@ -1069,7 +1076,7 @@ mod win_impl {
                     }
                 } else {
                     let submit_at = Instant::now();
-                    self.mft
+                    mft
                         .ProcessInput(0, &sample, 0)
                         .map_err(|e| format!("ProcessInput failed: {e}"))?;
                     self.record_submit(frame_pts_us, submit_at);
@@ -1140,17 +1147,21 @@ mod win_impl {
                 dwStatus: 0,
                 pEvents: std::mem::ManuallyDrop::new(None),
             }];
+            let mft = self
+                .mft
+                .as_ref()
+                .ok_or_else(|| "Encoder MFT already shut down".to_string())?;
             let mut status = 0u32;
-            let hr = self.mft.ProcessOutput(0, &mut output_buffers, &mut status);
+            let hr = mft.ProcessOutput(0, &mut output_buffers, &mut status);
             let mut sample_opt = std::mem::ManuallyDrop::take(&mut output_buffers[0].pSample);
             let _ = std::mem::ManuallyDrop::take(&mut output_buffers[0].pEvents);
 
             if let Err(ref err) = hr {
                 // Handle MF_E_TRANSFORM_STREAM_CHANGE (0xC00D6D61) once cleanly.
                 if err.code().0 as u32 == 0xC00D_6D61 {
-                    if let Ok(avail) = self.mft.GetOutputAvailableType(0, 0) {
-                        let _ = self.mft.SetOutputType(0, &avail, 0);
-                        if let Ok(si) = self.mft.GetOutputStreamInfo(0) {
+                    if let Ok(avail) = mft.GetOutputAvailableType(0, 0) {
+                        let _ = mft.SetOutputType(0, &avail, 0);
+                        if let Ok(si) = mft.GetOutputStreamInfo(0) {
                             self.output_buf_size = si.cbSize.max(self.width * self.height);
                         }
                     }
@@ -1171,7 +1182,7 @@ mod win_impl {
                         dwStatus: 0,
                         pEvents: std::mem::ManuallyDrop::new(None),
                     }];
-                    let retry_hr = self.mft.ProcessOutput(0, &mut retry_bufs, &mut status);
+                    let retry_hr = mft.ProcessOutput(0, &mut retry_bufs, &mut status);
                     sample_opt = std::mem::ManuallyDrop::take(&mut retry_bufs[0].pSample);
                     let _ = std::mem::ManuallyDrop::take(&mut retry_bufs[0].pEvents);
                     if retry_hr.is_err() {
@@ -1257,10 +1268,14 @@ mod win_impl {
             }
             self.stopped = true;
             unsafe {
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                // Flush without NOTIFY_END_OF_STREAM so async HW MFTs never stall draining.
+                if let Some(ref mft) = self.mft {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                }
+                // Drop ALL COM / Media Foundation objects strictly BEFORE MFShutdown & CoUninitialize.
                 self.event_gen.take();
                 self.codec_api.take();
+                self.mft.take();
                 self.dxgi_manager.take();
                 if self.did_mf {
                     let _ = MFShutdown();

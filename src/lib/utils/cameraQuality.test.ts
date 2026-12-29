@@ -40,6 +40,11 @@ describe('cameraQuality automatic high-clarity SVC/Simulcast webcam profiles', (
     expect(constraints.aspectRatio).toEqual({ ideal: 16 / 9 });
     expect(constraints.deviceId).toEqual({ exact: 'cam-1' });
 
+    // K3: Default/empty camera selection must omit deviceId completely (never 'default').
+    expect(buildWebcamMediaTrackConstraints('1080p60', null).deviceId).toBeUndefined();
+    expect(buildWebcamMediaTrackConstraints('1080p60', 'default').deviceId).toBeUndefined();
+    expect(buildWebcamMediaTrackConstraints('1080p60', '').deviceId).toBeUndefined();
+
     expect(fallbackWebcamProfile('1080p60')).toBe('1080p30');
     expect(fallbackWebcamProfile('1080p30')).toBe('720p60');
     expect(fallbackWebcamProfile('720p60')).toBe('720p30');

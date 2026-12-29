@@ -482,6 +482,7 @@
 
     const pHasEvents = typeof p.on === 'function' && typeof p.off === 'function';
     if (pHasEvents) {
+      p.on(ParticipantEvent.TrackPublished, tryAttach);
       p.on(ParticipantEvent.TrackSubscribed, tryAttach);
       p.on(ParticipantEvent.TrackUnsubscribed, tryAttach);
       p.on(ParticipantEvent.TrackMuted, tryAttach);
@@ -492,6 +493,7 @@
 
     const rHasEvents = currentRoom && typeof currentRoom.on === 'function' && typeof currentRoom.off === 'function';
     if (rHasEvents) {
+      currentRoom.on(RoomEvent.TrackPublished, tryAttach);
       currentRoom.on(RoomEvent.TrackSubscribed, tryAttach);
       currentRoom.on(RoomEvent.TrackUnsubscribed, tryAttach);
       currentRoom.on(RoomEvent.LocalTrackPublished, tryAttach);
@@ -508,6 +510,7 @@
 
     return () => {
       if (pHasEvents) {
+        p.off(ParticipantEvent.TrackPublished, tryAttach);
         p.off(ParticipantEvent.TrackSubscribed, tryAttach);
         p.off(ParticipantEvent.TrackUnsubscribed, tryAttach);
         p.off(ParticipantEvent.TrackMuted, tryAttach);
@@ -516,6 +519,7 @@
         p.off(ParticipantEvent.LocalTrackUnpublished, tryAttach);
       }
       if (rHasEvents) {
+        currentRoom.off(RoomEvent.TrackPublished, tryAttach);
         currentRoom.off(RoomEvent.TrackSubscribed, tryAttach);
         currentRoom.off(RoomEvent.TrackUnsubscribed, tryAttach);
         currentRoom.off(RoomEvent.LocalTrackPublished, tryAttach);

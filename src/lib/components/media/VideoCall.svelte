@@ -32,7 +32,6 @@
   import { watchTogetherStore } from '$lib/stores/watchTogether';
   import {
     loadScreenShareQuality,
-    saveScreenShareQuality,
     SCREEN_SHARE_QUALITY_EVENT,
     type ScreenShareQuality,
   } from '$lib/utils/screenShareQuality';
@@ -212,10 +211,12 @@
       // Never render our own Rust companion `screen:<ownUserId>` as a remote share.
       if (isOwnScreenPublisher(p.identity, localIdentity, p.metadata)) continue;
       const { primary, low } = findScreenSharePublications(p);
+      // Include unmuted screen publications even while subscription is still pending
+      // so ScreenShare mounts immediately and runs its subscribe/retry flow (O3).
       const activePub =
-        (primary && primary.isSubscribed && !primary.isMuted && primary.track)
+        (primary && !primary.isMuted)
           ? primary
-          : (low && low.isSubscribed && !low.isMuted && low.track)
+          : (low && !low.isMuted)
             ? low
             : undefined;
       if (activePub) {
@@ -501,10 +502,7 @@
 
   async function updateScreenQuality(next: ScreenShareQuality) {
     screenQuality = next;
-    // Persist even when not currently sharing: the next share must start with
-    // this preset instead of silently keeping the previous one.
-    saveScreenShareQuality(next);
-    if (media.isScreenSharing) await mediaStore.applyScreenShareQuality(next);
+    await mediaStore.applyScreenShareQuality(next);
   }
 
   async function toggleScreenShareDirect() {
@@ -793,6 +791,8 @@
             type="button"
             class="ld-dock-btn"
             class:feature-on={media.isCameraOn}
+            disabled={media.isCameraBusy}
+            aria-busy={media.isCameraBusy}
             onclick={() => mediaStore.toggleCamera()}
             title={media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç'}
             aria-label="Kamerayı aç/kapat"
@@ -1581,8 +1581,8 @@
   }
 
   .ld-dock-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
+    opacity: 0.55;
+    cursor: wait;
   }
 
   .ld-dock-btn.speaking {

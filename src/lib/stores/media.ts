@@ -61,6 +61,7 @@ const VideoPresets = {
 import { settingsApi, mlsApi, nativeMediaApi, type NativeShareStatus } from '$lib/api/tauri';
 import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
+import { settingsPrefs } from '$lib/stores/settingsPrefs';
 import {
   isLowScreenTrackPublication,
   isOwnScreenPublisher,
@@ -254,6 +255,7 @@ export interface VoiceState {
   micUnavailable: boolean;
   micError: string | null;
   isCameraOn: boolean;
+  isCameraBusy: boolean;
   cameraQuality: WebcamProfileId;
   activeCameraTier: CameraQualityTier;
   isScreenSharing: boolean;
@@ -474,6 +476,7 @@ function createMediaStore() {
     micUnavailable: false,
     micError: null,
     isCameraOn: false,
+    isCameraBusy: false,
     cameraQuality: initialCameraQuality,
     activeCameraTier: initialCameraTier,
     isScreenSharing: false,
@@ -543,10 +546,15 @@ function createMediaStore() {
    * ghost room or clobbering the newest session.
    */
   let joinSeq = 0;
+  let screenShareGen = 0;
   let latestVoiceIntent: 'join' | 'leave' = 'leave';
   let pendingLeaveCleanup: Promise<void> | null = null;
   /** True while the native Rust companion publisher (`screen:<userId>`) is active. */
   let nativeShareActive = false;
+  let nativeShareUpdating = false;
+  let screenQualityUpdateSeq = 0;
+  let pendingScreenQuality: ScreenSharePreset | null = null;
+  let screenQualityDrainPromise: Promise<void> | null = null;
   let nativeShareStatusPollInFlight = false;
   let nativeMediaEventsWired = false;
   const secondaryLayerRequesters = new SecondaryLayerRequesterRegistry();
@@ -554,7 +562,10 @@ function createMediaStore() {
 
   function clearNativeShareLocalState(emitStopSfx = false) {
     const hadNative = nativeShareActive;
+    screenShareGen++;
     nativeShareActive = false;
+    nativeShareUpdating = false;
+    pendingScreenQuality = null;
     nativeShareStatusPollInFlight = false;
     secondaryLayerRequesters.clear();
     lastSecondaryTargetKey = 'off';
@@ -608,6 +619,13 @@ function createMediaStore() {
   /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
   let mutedByUser = false;
   let previewStream: MediaStream | null = null;
+  let cameraGen = 0;
+  let cameraWantedByUser = false;
+  let activeCameraEndedCleanup: (() => void) | null = null;
+  let cameraHotplugRecoveryInFlight = false;
+  let cameraEndedRetryUsed = false;
+  let lastEncryptionErrorRecoveryAt = 0;
+  const ENCRYPTION_ERROR_RECOVERY_COOLDOWN_MS = 20_000;
   /** Peer of the 1:1 call this client initiated (for decline/end filtering). */
   let callPeerId: string | null = null;
   let activeCallId: string | null = null;
@@ -1431,6 +1449,14 @@ function createMediaStore() {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) return false;
 
+      // Never mutate scaleResolutionDownBy on active SVC encodings (can throw or reset encoder).
+      const hasSvc = params.encodings.some((enc) =>
+        Boolean((enc as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode),
+      );
+      if (hasSvc) {
+        return false;
+      }
+
       const profileSpec = getWebcamProfile(get({ subscribe }).cameraQuality);
       const msSettings =
         typeof (pub.track as { mediaStreamTrack?: MediaStreamTrack }).mediaStreamTrack?.getSettings === 'function'
@@ -1515,46 +1541,66 @@ function createMediaStore() {
    * NotFoundError, NotReadableError) is retried once with the default camera —
    * otherwise the call silently stays without video. Never swallows an error.
    */
-  async function enableCamera(preferredDeviceId?: string | null): Promise<LocalTrackPublication> {
+  async function enableCamera(
+    preferredDeviceId?: string | null,
+    opts?: { gen?: number; fromRecovery?: boolean },
+  ): Promise<LocalTrackPublication> {
     const activeRoom = room;
     if (!activeRoom) throw new Error('Ses odasına bağlı değilsiniz.');
     const startGen = joinSeq;
+    const camGen = opts?.gen ?? cameraGen;
     const lp = activeRoom.localParticipant;
-    const isStaleCameraAttempt = () => room !== activeRoom || joinSeq !== startGen;
+    const isStaleCameraAttempt = () =>
+      room !== activeRoom || joinSeq !== startGen || cameraGen !== camGen;
 
-    let deviceId: string | null = preferredDeviceId ?? null;
+    let deviceId: string | null =
+      preferredDeviceId !== undefined ? normalizeDeviceId(preferredDeviceId) : null;
     if (preferredDeviceId === undefined) {
       try {
-        deviceId = (await settingsApi.get()).videoDeviceId ?? null;
+        deviceId = normalizeDeviceId((await settingsApi.get()).videoDeviceId ?? null);
       } catch { /* fall back to the default camera */ }
       if (isStaleCameraAttempt()) {
         throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
       }
     }
 
-    const dropCameraPublication = async () => {
-      const pub = lp.getTrackPublication(Track.Source.Camera);
-      if (pub?.track) {
-        try { pub.track.stop(); } catch { /* best effort */ }
-        try { pub.track.mediaStreamTrack?.stop(); } catch { /* best effort */ }
-        await lp.unpublishTrack(pub.track).catch(() => {});
-      }
-    };
-
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
+      // Always drop any previous/muted camera publication first so LiveKit never
+      // silently ignores capOpts/pubOpts by falling into track.unmute().
+      if (typeof lp.getTrackPublication === 'function' && lp.getTrackPublication(Track.Source.Camera)) {
+        await dropCameraPublication(activeRoom);
+        if (isStaleCameraAttempt()) {
+          throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+        }
+      }
+      setRoomVideoCaptureDevice(activeRoom, id);
+
       let profileId = normalizeWebcamProfile(get({ subscribe }).cameraQuality);
       const tier = initialTierForPreset(profileId);
       camCounters = createAdaptationCounters();
       update(s => ({ ...s, activeCameraTier: tier }));
 
       const stCurr = get({ subscribe });
+      // Do NOT feed audio-only availableOutgoingBitrate into initial camera BWE checks
+      // (a mic-only room typically reports 300-1500 kbps and wrongly throttles cameras to 480p24).
       const lowBandwidth = isLowBandwidthUplink({
-        availableOutgoingBitrate: lastAvailableOutgoingBitrate,
+        availableOutgoingBitrate: null,
         connectionQuality: stCurr.connectionQuality,
         saveData: getSaveDataPref(),
         downlinkMbps: getEstimatedDownlinkMbps(),
       });
-      const hw = await detectHardwareWebcamCodec({ lowBandwidth });
+      const e2eeActive = Boolean(
+        activeRoom.localParticipant?.isE2EEEnabled || stCurr.isE2ee || activeKeyProvider,
+      );
+      const hardwareAcceleration = get(settingsPrefs).hardwareAcceleration !== false;
+      const hw = await detectHardwareWebcamCodec({
+        lowBandwidth,
+        e2eeActive,
+        hardwareAcceleration,
+      });
+      if (isStaleCameraAttempt()) {
+        throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+      }
       activeCameraCodec = hw.codec;
       let pub: LocalTrackPublication | undefined;
       while (true) {
@@ -1566,11 +1612,15 @@ function createMediaStore() {
           lowBandwidth,
         });
         try {
-          pub = await lp.setCameraEnabled(true, capOpts, pubOpts);
+          pub = await withTimeout(
+            lp.setCameraEnabled(true, capOpts, pubOpts),
+            10_000,
+            'Kamera başlatma',
+          );
           break;
         } catch (primaryErr) {
           if (isStaleCameraAttempt()) {
-            await dropCameraPublication();
+            await dropCameraPublication(activeRoom);
             throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
           }
           const errName = (primaryErr as { name?: string } | null)?.name;
@@ -1581,33 +1631,49 @@ function createMediaStore() {
               profileId = lower;
               continue;
             }
+            await dropCameraPublication(activeRoom);
             throw primaryErr;
           }
           if (errName === 'NotFoundError' || errName === 'NotReadableError' || errName === 'NotAllowedError') {
+            await dropCameraPublication(activeRoom);
             throw primaryErr;
           }
-          await dropCameraPublication();
+          await dropCameraPublication(activeRoom);
+          if (isStaleCameraAttempt()) {
+            throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+          }
           const fallbackCodec: VideoCodecId = hw.codec === 'h264' ? 'vp8' : 'h264';
           activeCameraCodec = fallbackCodec;
-          pub = await lp.setCameraEnabled(
-            true,
-            capOpts,
-            buildWebcamPublishOptions(profileId, fallbackCodec, { lowBandwidth }),
-          );
+          try {
+            pub = await withTimeout(
+              lp.setCameraEnabled(
+                true,
+                capOpts,
+                buildWebcamPublishOptions(profileId, fallbackCodec, { lowBandwidth }),
+              ),
+              10_000,
+              'Kamera başlatma',
+            );
+          } catch (fallbackErr) {
+            await dropCameraPublication(activeRoom);
+            throw fallbackErr;
+          }
           break;
         }
       }
-      pub = pub ?? lp.getTrackPublication(Track.Source.Camera);
+      pub = pub ?? (typeof lp.getTrackPublication === 'function' ? lp.getTrackPublication(Track.Source.Camera) : undefined);
       if (isStaleCameraAttempt()) {
         if (pub?.track) {
           try { pub.track.stop(); } catch { /* best effort */ }
           try { pub.track.mediaStreamTrack?.stop(); } catch { /* best effort */ }
           await lp.unpublishTrack(pub.track).catch(() => {});
         }
+        await dropCameraPublication(activeRoom);
         throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
       }
       const msTrack = pub?.track?.mediaStreamTrack;
       if (!pub?.track || msTrack?.readyState !== 'live') {
+        await dropCameraPublication(activeRoom);
         throw new Error('Kamera yayını oluştu ama canlı video track yok');
       }
       const spec = WEBCAM_PROFILES[profileId];
@@ -1616,8 +1682,12 @@ function createMediaStore() {
           msTrack.contentHint = spec.contentHint;
         } catch { /* unsupported */ }
       }
+      wireActiveCameraHotplug(activeRoom);
+      if (!opts?.fromRecovery) {
+        cameraEndedRetryUsed = false;
+      }
       const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
-      console.info('[camera] published local', pub.trackSid, pub.source, `profile=${profileId} simulcast=${spec.simulcast}`, activeId ?? id ?? 'default');
+      console.info('[camera] published local', pub.trackSid, pub.source, `profile=${profileId} codec=${activeCameraCodec} simulcast=${spec.simulcast}`, activeId ?? id ?? 'default');
       return pub;
     };
 
@@ -1628,14 +1698,22 @@ function createMediaStore() {
       } catch (err) {
         firstError = err;
         console.warn('[camera] saved deviceId failed, retrying with default camera:', err);
-        // Unpublish (not mute): unmute would re-capture with the same stale
-        // constraints that just failed.
-        await dropCameraPublication();
+        await dropCameraPublication(activeRoom);
+        setRoomVideoCaptureDevice(activeRoom, null);
+        if (isStaleCameraAttempt()) {
+          throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+        }
+        // Give exclusive Windows camera drivers a brief moment to release the handle.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        if (isStaleCameraAttempt()) {
+          throw new Error('Kamera başlatma iptal edildi (oturum değişti).');
+        }
       }
     }
     try {
       return await publish(null);
     } catch (err) {
+      await dropCameraPublication(activeRoom);
       throw firstError ?? err;
     }
   }
@@ -1786,7 +1864,7 @@ function createMediaStore() {
         }
 
         // 2. Native companion screen-share health sync (detect closed target window/game)
-        if (nativeShareActive && !nativeShareStatusPollInFlight) {
+        if (nativeShareActive && !nativeShareUpdating && !nativeShareStatusPollInFlight) {
           if (secondaryLayerRequesters.prune(now)) {
             syncSecondaryLayerTarget();
           }
@@ -1794,16 +1872,10 @@ function createMediaStore() {
           void nativeMediaApi
             .getShareStatus()
             .then((ns) => {
-              if (!nativeShareActive) return;
+              if (!nativeShareActive || nativeShareUpdating) return;
               if (ns && !ns.active) {
-                nativeShareActive = false;
-                update((s) => ({
-                  ...s,
-                  isScreenSharing: Boolean(room?.localParticipant?.isScreenShareEnabled),
-                  nativeShareStatus: null,
-                  selectedNativeSource: null,
-                }));
-                playSfx('streamStop');
+                clearNativeShareLocalState(true);
+                void nativeMediaApi.stopShare().catch(() => {});
               } else if (ns && ns.active) {
                 update((s) => ({ ...s, nativeShareStatus: ns }));
               }
@@ -1879,11 +1951,28 @@ function createMediaStore() {
    * Tear down a room that either lost the connect race or is being left:
    * terminate its E2EE worker, stop its captures and disconnect it.
    */
+  function stopPreviewStream() {
+    if (previewStream) {
+      previewStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch { /* best effort */ }
+      });
+      previewStream = null;
+    }
+  }
+
+  function teardownCameraHotplug() {
+    if (activeCameraEndedCleanup) {
+      activeCameraEndedCleanup();
+      activeCameraEndedCleanup = null;
+    }
+  }
+
   function teardownHotplugListeners() {
     if (activeMicEndedCleanup) {
       activeMicEndedCleanup();
       activeMicEndedCleanup = null;
     }
+    teardownCameraHotplug();
     if (deviceChangeCleanup) {
       deviceChangeCleanup();
       deviceChangeCleanup = null;
@@ -1893,6 +1982,85 @@ function createMediaStore() {
   function normalizeDeviceId(deviceId: string | null | undefined): string | null {
     const trimmed = typeof deviceId === 'string' ? deviceId.trim() : '';
     return trimmed && trimmed !== 'default' ? trimmed : null;
+  }
+
+  function setRoomVideoCaptureDevice(targetRoom: Room | null, deviceId: string | null): void {
+    if (!targetRoom) return;
+    const opts = (targetRoom as unknown as { options?: { videoCaptureDefaults?: VideoCaptureOptions } }).options;
+    if (!opts?.videoCaptureDefaults) return;
+    const normalizedId = normalizeDeviceId(deviceId);
+    if (normalizedId) {
+      opts.videoCaptureDefaults.deviceId = { exact: normalizedId };
+    } else {
+      delete opts.videoCaptureDefaults.deviceId;
+    }
+  }
+
+  async function dropCameraPublication(targetRoom: Room | null): Promise<void> {
+    // Always detach the `ended` listener BEFORE stopping our own track so
+    // intentional stops/switches never trigger automatic recovery.
+    teardownCameraHotplug();
+    const lp = targetRoom?.localParticipant;
+    if (!lp) return;
+    const pub = typeof lp.getTrackPublication === 'function'
+      ? lp.getTrackPublication(Track.Source.Camera)
+      : undefined;
+    if (pub?.track) {
+      try { pub.track.stop(); } catch { /* best effort */ }
+      try { pub.track.mediaStreamTrack?.stop(); } catch { /* best effort */ }
+      if (typeof lp.unpublishTrack === 'function') {
+        await lp.unpublishTrack(pub.track).catch(() => {});
+      }
+    }
+  }
+
+  function wireActiveCameraHotplug(targetRoom: Room): void {
+    teardownCameraHotplug();
+    const lp = targetRoom.localParticipant;
+    const pub = typeof lp?.getTrackPublication === 'function'
+      ? lp.getTrackPublication(Track.Source.Camera)
+      : undefined;
+    const rawTrack = pub?.videoTrack?.mediaStreamTrack ?? pub?.track?.mediaStreamTrack;
+    if (!rawTrack || typeof rawTrack.addEventListener !== 'function') return;
+
+    const onEnded = () => {
+      if (room !== targetRoom || !cameraWantedByUser || cameraHotplugRecoveryInFlight) return;
+      if (cameraEndedRetryUsed) {
+        cameraWantedByUser = false;
+        void dropCameraPublication(targetRoom).finally(() => {
+          if (room === targetRoom) syncLocalState();
+        });
+        toastStore.warning('Kamera bağlantısı koptu.');
+        return;
+      }
+      cameraHotplugRecoveryInFlight = true;
+      cameraEndedRetryUsed = true;
+      console.warn('[camera] active camera track ended unexpectedly — attempting single recovery');
+      void (async () => {
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          if (room !== targetRoom || !cameraWantedByUser) return;
+          await dropCameraPublication(targetRoom);
+          if (room !== targetRoom || !cameraWantedByUser) return;
+          const recoveryGen = ++cameraGen;
+          await enableCamera(undefined, { gen: recoveryGen, fromRecovery: true });
+          if (room === targetRoom) syncLocalState();
+        } catch (err) {
+          console.warn('[camera] single recovery failed:', err);
+          cameraWantedByUser = false;
+          await dropCameraPublication(targetRoom).catch(() => {});
+          if (room === targetRoom) syncLocalState();
+          toastStore.warning('Kamera bağlantısı koptu.');
+        } finally {
+          cameraHotplugRecoveryInFlight = false;
+        }
+      })();
+    };
+
+    rawTrack.addEventListener('ended', onEnded);
+    activeCameraEndedCleanup = () => {
+      rawTrack.removeEventListener('ended', onEnded);
+    };
   }
 
   function setRoomAudioCaptureDevice(targetRoom: Room | null, deviceId: string | null): void {
@@ -2112,6 +2280,46 @@ function createMediaStore() {
                 const nextId = savedId && inputs.some((d) => d.deviceId === savedId) ? savedId : null;
                 await switchActiveDeviceInternal('audioinput', nextId);
               }
+
+              // Camera hotplug: only react to videoinput changes (never touch camera for unrelated audio events).
+              const videoInputs = list.filter((d) => d.kind === 'videoinput');
+              let savedVideoId: string | null = null;
+              try {
+                savedVideoId = normalizeDeviceId((await settingsApi.get()).videoDeviceId ?? null);
+              } catch { /* ignore */ }
+              if (room !== targetRoom) return;
+              if (savedVideoId && !videoInputs.some((d) => d.deviceId === savedVideoId)) {
+                try {
+                  const s = await settingsApi.get();
+                  await settingsApi.update({ ...s, videoDeviceId: null });
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
+                  }
+                } catch { /* best effort */ }
+                setRoomVideoCaptureDevice(targetRoom, null);
+                if (
+                  cameraWantedByUser &&
+                  !cameraHotplugRecoveryInFlight &&
+                  !cameraEndedRetryUsed &&
+                  videoInputs.length > 0
+                ) {
+                  cameraHotplugRecoveryInFlight = true;
+                  cameraEndedRetryUsed = true;
+                  try {
+                    await dropCameraPublication(targetRoom);
+                    const recoveryGen = ++cameraGen;
+                    await enableCamera(null, { gen: recoveryGen, fromRecovery: true });
+                    if (room === targetRoom) syncLocalState();
+                  } catch {
+                    cameraWantedByUser = false;
+                    await dropCameraPublication(targetRoom).catch(() => {});
+                    if (room === targetRoom) syncLocalState();
+                    toastStore.warning('Seçili kamera bağlantısı koptu.');
+                  } finally {
+                    cameraHotplugRecoveryInFlight = false;
+                  }
+                }
+              }
             })
             .catch(() => {});
         }, 350);
@@ -2133,9 +2341,18 @@ function createMediaStore() {
   ): Promise<boolean> {
     if (!room) return false;
     const normalizedId = normalizeDeviceId(deviceId);
-    // Selecting a camera while it is off must only persist the choice — never
-    // silently turn the camera light on.
-    if (kind === 'videoinput' && !get({ subscribe }).isCameraOn) return true;
+    // Selecting a camera while it is off must only persist the choice & clear any
+    // stale muted camera publication — never silently turn the camera light on.
+    if (kind === 'videoinput' && !get({ subscribe }).isCameraOn) {
+      setRoomVideoCaptureDevice(room, normalizedId);
+      const stalePub = typeof room.localParticipant?.getTrackPublication === 'function'
+        ? room.localParticipant.getTrackPublication(Track.Source.Camera)
+        : undefined;
+      if (stalePub) {
+        await dropCameraPublication(room);
+      }
+      return true;
+    }
     const applyOutputSink = async () => {
       if (kind !== 'audiooutput') return;
       const sinkId = normalizedId ?? 'default';
@@ -2244,36 +2461,63 @@ function createMediaStore() {
       }
     }
 
+    if (kind === 'videoinput') {
+      const targetRoom = room;
+      const myCamGen = ++cameraGen;
+      setRoomVideoCaptureDevice(targetRoom, normalizedId);
+      update((s) => ({ ...s, isCameraBusy: true }));
+      try {
+        // Windows Chromium has no virtual `'default'` videoinput deviceId; passing
+        // `{ exact: 'default' }` always fails with OverconstrainedError.
+        if (normalizedId === null) {
+          await dropCameraPublication(targetRoom);
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          if (room !== targetRoom || cameraGen !== myCamGen) return false;
+          cameraWantedByUser = true;
+          await enableCamera(null, { gen: myCamGen });
+          return true;
+        }
+        try {
+          await targetRoom.switchActiveDevice('videoinput', normalizedId);
+          const pub = typeof targetRoom.localParticipant?.getTrackPublication === 'function'
+            ? targetRoom.localParticipant.getTrackPublication(Track.Source.Camera)
+            : undefined;
+          const msTrack = pub?.track?.mediaStreamTrack;
+          if (!pub?.track || (msTrack && msTrack.readyState !== 'live')) {
+            throw new Error('switched camera track is not live');
+          }
+          wireActiveCameraHotplug(targetRoom);
+          cameraEndedRetryUsed = false;
+          return true;
+        } catch (err) {
+          console.warn('LiveKit switchActiveDevice failed (videoinput):', err);
+          await dropCameraPublication(targetRoom);
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          if (room !== targetRoom || cameraGen !== myCamGen) return false;
+          cameraWantedByUser = true;
+          await enableCamera(normalizedId, { gen: myCamGen });
+          return true;
+        }
+      } catch (cameraErr) {
+        cameraWantedByUser = false;
+        await dropCameraPublication(targetRoom).catch(() => {});
+        console.warn('[camera] device switch failed:', cameraErr);
+        toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(cameraErr)}`);
+        return false;
+      } finally {
+        update((s) => ({ ...s, isCameraBusy: false }));
+        if (room === targetRoom) syncLocalState();
+      }
+    }
+
     try {
       await room.switchActiveDevice(kind, normalizedId ?? 'default');
-      if (kind === 'videoinput') {
-        await new Promise(r => setTimeout(r, 100));
-        syncLocalState();
-      }
       await applyOutputSink();
       return true;
     } catch (err) {
       console.warn(`LiveKit switchActiveDevice failed (${kind}):`, err);
-      if (kind === 'videoinput') {
-        try {
-          const lp = room.localParticipant;
-          const camPub = typeof lp.getTrackPublication === 'function'
-            ? lp.getTrackPublication(Track.Source.Camera)
-            : undefined;
-          if (camPub?.track && typeof lp.unpublishTrack === 'function') {
-            await lp.unpublishTrack(camPub.track).catch(() => {});
-          }
-          await enableCamera(normalizedId).catch((cameraErr) => {
-            console.warn('[camera] device switch failed:', cameraErr);
-            toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(cameraErr)}`);
-          });
-          syncLocalState();
-        } catch (fallbackErr) {
-          console.warn(`Device switch fallback failed (${kind}):`, fallbackErr);
-        }
-      }
       await applyOutputSink();
-      return kind !== 'videoinput';
+      return true;
     }
   }
 
@@ -2317,7 +2561,15 @@ function createMediaStore() {
     e2eeKeyFingerprint = null;
     e2eeRefreshSeq++;
     e2eeScopeLabel = '';
+    cameraGen++;
+    cameraWantedByUser = false;
+    cameraEndedRetryUsed = false;
+    cameraHotplugRecoveryInFlight = false;
+    screenShareGen++;
+    stopPreviewStream();
     nativeShareActive = false;
+    nativeShareUpdating = false;
+    pendingScreenQuality = null;
     nativeShareStatusPollInFlight = false;
     secondaryLayerRequesters.clear();
     lastSecondaryTargetKey = 'off';
@@ -2385,6 +2637,7 @@ function createMediaStore() {
       micUnavailable: false,
       micError: null,
       isCameraOn: false,
+      isCameraBusy: false,
       cameraQuality: previous.cameraQuality,
       activeCameraTier: initialTierForPreset(previous.cameraQuality),
       isScreenSharing: false,
@@ -2479,7 +2732,6 @@ function createMediaStore() {
       // never silently unmute the microphone or clear an active deafen.
       const previousMuted = mutedByUser;
       const previousDeafened = current.isDeafened;
-      const previousCameraOn = current.isCameraOn;
 
       let targetRoom: Room | null = null;
       let targetWorker: Worker | null = null;
@@ -2505,15 +2757,13 @@ function createMediaStore() {
         await disposeRoomSession(staleRoom, targetWorker);
         if (joinedBackendVoice && latestVoiceIntent === 'leave' && !room) {
           joinedBackendVoice = false;
+          void nativeMediaApi.stopShare().catch(() => {});
           await invoke('leave_voice_channel').catch(() => {});
         }
         return true;
       };
 
-      if (previewStream) {
-        previewStream.getTracks().forEach(t => t.stop());
-        previewStream = null;
-      }
+      stopPreviewStream();
       if (room) {
         const oldRoom = room;
         const oldWorker = activeE2eeWorker;
@@ -2910,6 +3160,7 @@ function createMediaStore() {
           refresh();
         });
         r.on(RoomEvent.LocalTrackUnpublished, (publication) => {
+          if (room !== r) return;
           if (publication.source === Track.Source.Camera) {
             console.debug('[camera] unpublished', publication.trackSid, publication.source);
           }
@@ -2929,6 +3180,22 @@ function createMediaStore() {
           if (room !== r) return;
           console.warn('[media] E2EE encryption error:', error);
           update((s) => ({ ...s, isE2ee: Boolean(r.localParticipant?.isE2EEEnabled) }));
+          const msg = String(error?.message ?? '');
+          const reason = String((error as { reason?: unknown } | null)?.reason ?? '').toLowerCase();
+          // Ignore permanent codec incompatibility errors (never spam key rotation for them).
+          if (/not yet supported|\bav1\b|codec/i.test(msg)) return;
+          const isKeyOrDecryptError =
+            reason === 'missing_key' ||
+            reason === 'decrypt_error' ||
+            reason === 'invalid_key' ||
+            /decrypt|missing\s*key|key\s*set|ratchet|invalid\s*key/i.test(msg);
+          if (!isKeyOrDecryptError) return;
+          const now = Date.now();
+          if (now - lastEncryptionErrorRecoveryAt < ENCRYPTION_ERROR_RECOVERY_COOLDOWN_MS) return;
+          const activeChId = get({ subscribe }).channelId;
+          if (!activeChId) return;
+          lastEncryptionErrorRecoveryAt = now;
+          void mediaStore.refreshE2eeKey(activeChId);
         });
         r.on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakersChanged);
         r.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
@@ -3193,6 +3460,7 @@ function createMediaStore() {
                 activeE2eeWorker = null;
                 activeKeyProvider = null;
                 resetState();
+                void nativeMediaApi.stopShare().catch(() => {});
                 await disposeRoomSession(r, worker);
                 await invoke('leave_voice_channel').catch(() => {});
                 return;
@@ -3206,7 +3474,34 @@ function createMediaStore() {
               syncLocalState();
               resetAdaptiveCounters();
               const latestSt = get({ subscribe });
-              if (latestSt.isCameraOn) {
+              if (cameraWantedByUser) {
+                const camPub = typeof r.localParticipant?.getTrackPublication === 'function'
+                  ? r.localParticipant.getTrackPublication(Track.Source.Camera)
+                  : undefined;
+                const camLive = Boolean(
+                  camPub?.track &&
+                  !camPub.isMuted &&
+                  (!camPub.track.mediaStreamTrack || camPub.track.mediaStreamTrack.readyState === 'live'),
+                );
+                if (!camLive) {
+                  try {
+                    await dropCameraPublication(r);
+                    if (room !== r) return;
+                    const recGen = ++cameraGen;
+                    await enableCamera(undefined, { gen: recGen, fromRecovery: true });
+                    if (room === r) syncLocalState();
+                  } catch (err) {
+                    console.warn('[camera] reconnect recovery failed:', err);
+                    cameraWantedByUser = false;
+                    await dropCameraPublication(r).catch(() => {});
+                    if (room === r) syncLocalState();
+                    toastStore.warning('Yeniden bağlanma sonrası kamera geri açılamadı.');
+                  }
+                } else {
+                  wireActiveCameraHotplug(r);
+                  void applyCameraTierToActiveSender(r, latestSt.activeCameraTier);
+                }
+              } else if (latestSt.isCameraOn) {
                 void applyCameraTierToActiveSender(r, latestSt.activeCameraTier);
               }
               if (latestSt.isScreenSharing) {
@@ -3224,6 +3519,7 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
+            screenShareGen++;
             const worker = activeE2eeWorker;
             room = null;
             activeE2eeWorker = null;
@@ -3273,6 +3569,7 @@ function createMediaStore() {
           if (activeE2eeWorker === failedWorker) activeE2eeWorker = null;
           activeKeyProvider = null;
           resetState();
+          void nativeMediaApi.stopShare().catch(() => {});
           await disposeRoomSession(failedRoom, failedWorker);
           await invoke('leave_voice_channel').catch(() => {});
           throw new Error(failMsg);
@@ -3366,7 +3663,11 @@ function createMediaStore() {
           // Publish explicitly instead of going through toggleCamera(): the
           // pre-join preview also sets `isCameraOn`, so a state flip there left
           // "camera on" published as nothing at all.
-          await enableCamera().catch((err) => {
+          cameraWantedByUser = true;
+          cameraEndedRetryUsed = false;
+          const myCamGen = ++cameraGen;
+          await enableCamera(undefined, { gen: myCamGen }).catch((err) => {
+            cameraWantedByUser = false;
             console.warn('[camera] auto-enable failed:', err);
             toastStore.error(`Kamera açılamadı: ${cameraErrorText(err)}`);
           });
@@ -3612,7 +3913,13 @@ function createMediaStore() {
       // so a slow join cannot re-attach after the user already left.
       latestVoiceIntent = 'leave';
       joinSeq++;
+      cameraGen++;
+      cameraWantedByUser = false;
+      cameraEndedRetryUsed = false;
+      screenShareGen++;
       isJoining = false;
+      stopPreviewStream();
+      teardownCameraHotplug();
       clearDirectCallTimers();
       const r = room;
       const worker = activeE2eeWorker;
@@ -3647,6 +3954,12 @@ function createMediaStore() {
       // the user's mute/deafen state into the new channel. Note we do NOT advance
       // `joinSeq` twice; `joinVoice` below increments `joinSeq` and handles stale guard.
       isJoining = false;
+      cameraGen++;
+      cameraWantedByUser = false;
+      cameraEndedRetryUsed = false;
+      screenShareGen++;
+      stopPreviewStream();
+      teardownCameraHotplug();
       clearDirectCallTimers();
       stopRingSfx();
       const oldRoom = room;
@@ -4155,14 +4468,18 @@ function createMediaStore() {
         prevSpec.fps !== nextSpec.fps;
 
       if (needsRepublish) {
-        if (pub?.track) {
-          try { pub.track.stop(); } catch { /* best effort */ }
-          await r.localParticipant.unpublishTrack(pub.track).catch(() => {});
-        }
-        await enableCamera().catch((err) => {
+        const myCamGen = ++cameraGen;
+        update((s) => ({ ...s, isCameraBusy: true }));
+        try {
+          await dropCameraPublication(r);
+          await enableCamera(undefined, { gen: myCamGen });
+        } catch (err) {
+          cameraWantedByUser = false;
           toastStore.error(`Kamera kalitesi güncellenemedi: ${cameraErrorText(err)}`);
-        });
-        syncLocalState();
+        } finally {
+          update((s) => ({ ...s, isCameraBusy: false }));
+          if (room === r) syncLocalState();
+        }
         return;
       }
 
@@ -4173,15 +4490,18 @@ function createMediaStore() {
     },
 
     async toggleCamera() {
+      if (get({ subscribe }).isCameraBusy) return;
       if (!room) {
-        // Pre-join preview only: this must never be mistaken for a published
-        // camera, so callers that join with video publish explicitly.
+        // Never spawn an orphaned preview stream while a voice join is in flight.
+        if (isJoining) return;
         const previewOn = Boolean(previewStream);
         if (!previewOn) {
           const previewStartGen = joinSeq;
+          const myCamGen = ++cameraGen;
+          update((st) => ({ ...st, isCameraBusy: true }));
           try {
             const s = await settingsApi.get().catch(() => null);
-            if (room || joinSeq !== previewStartGen) return;
+            if (room || isJoining || joinSeq !== previewStartGen || cameraGen !== myCamGen) return;
             const profileId = get({ subscribe }).cameraQuality;
             const constraints: MediaStreamConstraints = {
               video: buildWebcamMediaTrackConstraints(profileId, s?.videoDeviceId ?? null),
@@ -4191,7 +4511,6 @@ function createMediaStore() {
             try {
               nextStream = await navigator.mediaDevices.getUserMedia(constraints);
             } catch (err) {
-              // Same stale-device fallback as the in-call publish path.
               if (!s?.videoDeviceId) throw err;
               console.warn('[camera] preview deviceId failed, retrying with default camera:', err);
               nextStream = await navigator.mediaDevices.getUserMedia({
@@ -4199,45 +4518,63 @@ function createMediaStore() {
                 audio: false,
               });
             }
-            if (room || joinSeq !== previewStartGen) {
+            if (room || isJoining || joinSeq !== previewStartGen || cameraGen !== myCamGen) {
               nextStream.getTracks().forEach(t => t.stop());
               return;
             }
-            if (previewStream) {
-              previewStream.getTracks().forEach(t => t.stop());
-            }
+            stopPreviewStream();
             previewStream = nextStream;
             update(st => ({ ...st, isCameraOn: true }));
           } catch (e) {
-            update(st => ({ ...st, isCameraOn: false }));
-            toastStore.error(`Kamera açılamadı: ${cameraErrorText(e)}`);
+            if (!room && cameraGen === myCamGen) {
+              update(st => ({ ...st, isCameraOn: false }));
+              toastStore.error(`Kamera açılamadı: ${cameraErrorText(e)}`);
+            }
+          } finally {
+            update((st) => ({ ...st, isCameraBusy: false }));
           }
         } else {
-          previewStream?.getTracks().forEach(t => t.stop());
-          previewStream = null;
+          cameraGen++;
+          stopPreviewStream();
           update(s => ({ ...s, isCameraOn: false }));
         }
         return;
       }
 
-      // LiveKit stops the camera sensor itself when a camera track is muted
-      // (LocalVideoTrack.mute), and unmute() re-captures. Stopping the
-      // MediaStreamTrack by hand here left a muted publication whose track could
-      // never come back live, so the camera stayed black after off → on.
-      const lp = room.localParticipant;
+      const targetRoom = room;
+      const lp = targetRoom.localParticipant;
+      const myCamGen = ++cameraGen;
+      update((s) => ({ ...s, isCameraBusy: true }));
       try {
-        if (lp.isCameraEnabled) {
-          const sid = lp.getTrackPublication(Track.Source.Camera)?.trackSid;
-          await lp.setCameraEnabled(false);
+        const existingPub = typeof lp.getTrackPublication === 'function'
+          ? lp.getTrackPublication(Track.Source.Camera)
+          : undefined;
+        const isLiveCam = Boolean(
+          lp.isCameraEnabled && existingPub?.track && !existingPub.isMuted,
+        );
+        if (isLiveCam) {
+          cameraWantedByUser = false;
+          cameraEndedRetryUsed = false;
+          const sid = existingPub?.trackSid;
+          // True unpublish + stop (not mute) so re-enabling always picks up
+          // fresh deviceId, resolution, and codec constraints.
+          await dropCameraPublication(targetRoom);
           console.info('[camera] unpublished local', sid);
         } else {
-          await enableCamera();
+          cameraWantedByUser = true;
+          cameraEndedRetryUsed = false;
+          await enableCamera(undefined, { gen: myCamGen });
         }
       } catch (err) {
-        console.error('[camera] toggle failed:', err);
-        toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(err)}`);
+        if (room === targetRoom && cameraGen === myCamGen) {
+          cameraWantedByUser = false;
+          await dropCameraPublication(targetRoom).catch(() => {});
+          console.error('[camera] toggle failed:', err);
+          toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(err)}`);
+        }
       } finally {
-        syncLocalState();
+        update((s) => ({ ...s, isCameraBusy: false }));
+        if (room === targetRoom) syncLocalState();
       }
     },
 
@@ -4247,20 +4584,24 @@ function createMediaStore() {
       if (!activeChannelId) return;
       const shareRoom = room;
       const startGen = joinSeq;
+      const myShareGen = ++screenShareGen;
       const nativeSource = options?.nativeSource ?? null;
       if (!nativeSource) {
         toastStore.warning('Lütfen paylaşılacak pencere veya ekranı seçin.');
         return;
       }
       ensureNativeMediaEventListeners();
+      const isStale = () =>
+        room !== shareRoom || joinSeq !== startGen || screenShareGen !== myShareGen;
       try {
         // Always stop any lingering native companion session unconditionally before starting.
         await nativeMediaApi.stopShare().catch(() => {});
+        if (isStale()) return;
         if (shareRoom.localParticipant?.isScreenShareEnabled) {
           await shareRoom.localParticipant.setScreenShareEnabled(false).catch(() => {});
         }
         nativeShareActive = false;
-        if (room !== shareRoom || joinSeq !== startGen) return;
+        if (isStale()) return;
 
         const savedQuality = loadScreenShareQuality();
         const captureResolution =
@@ -4298,10 +4639,10 @@ function createMediaStore() {
           e2eeKeyIndex,
         });
 
-        // Room changed or user left voice while Rust was spinning up the publisher.
-        if (room !== shareRoom || joinSeq !== startGen) {
+        // Room changed, user left voice, or stopScreenShare was clicked while starting (Y4).
+        if (isStale()) {
           await nativeMediaApi.stopShare().catch(() => {});
-          nativeShareActive = false;
+          if (screenShareGen === myShareGen) nativeShareActive = false;
           return;
         }
 
@@ -4315,9 +4656,11 @@ function createMediaStore() {
         syncLocalState();
         playSfx('streamStart');
       } catch (err) {
-        nativeShareActive = false;
+        if (screenShareGen === myShareGen) {
+          nativeShareActive = false;
+        }
         await nativeMediaApi.stopShare().catch(() => {});
-        if (room === shareRoom && joinSeq === startGen) {
+        if (!isStale()) {
           update((s) => ({
             ...s,
             isScreenSharing: Boolean(room?.localParticipant?.isScreenShareEnabled),
@@ -4330,40 +4673,66 @@ function createMediaStore() {
       }
     },
 
-    /** Live-apply a new quality preset while sharing (native Rust engine or WebRTC). */
+    /** Live-apply a new quality preset while sharing (coalesced for rapid popover clicks — Y8). */
     async applyScreenShareQuality(quality: ScreenSharePreset) {
       saveScreenShareQuality(quality);
       screenCounters = createAdaptationCounters(Date.now());
       update((s) => ({ ...s, activeScreenShareTier: 'high' }));
       if (!room) return;
       if (nativeShareActive) {
-        const res = resolutionToCapture(quality.resolution);
-        const fps = quality.fps === 60 ? 60 : 30;
-        try {
-          const ns = await nativeMediaApi.updateShareSettings({
-            width: res?.width ?? null,
-            height: res?.height ?? null,
-            fps,
-            audioEnabled: quality.audio,
-          });
-          if (nativeShareActive) {
-            update((s) => ({
-              ...s,
-              nativeShareStatus: ns,
-              selectedNativeSource: s.selectedNativeSource
-                ? {
-                    ...s.selectedNativeSource,
-                    audioMode: quality.audio
-                      ? s.selectedNativeSource.kind === 'window'
-                        ? 'app'
-                        : 'system'
-                      : 'none',
-                  }
-                : null,
-            }));
+        const mySeq = ++screenQualityUpdateSeq;
+        pendingScreenQuality = quality;
+        if (screenQualityDrainPromise) {
+          await screenQualityDrainPromise;
+          return;
+        }
+        const drain = (async () => {
+          nativeShareUpdating = true;
+          try {
+            while (pendingScreenQuality && nativeShareActive) {
+              const target = pendingScreenQuality;
+              const reqSeq = screenQualityUpdateSeq;
+              pendingScreenQuality = null;
+              const res = resolutionToCapture(target.resolution);
+              const fps = target.fps === 60 ? 60 : 30;
+              try {
+                const ns = await nativeMediaApi.updateShareSettings({
+                  width: res?.width ?? null,
+                  height: res?.height ?? null,
+                  fps,
+                  audioEnabled: target.audio,
+                });
+                if (nativeShareActive && reqSeq === screenQualityUpdateSeq) {
+                  update((s) => ({
+                    ...s,
+                    nativeShareStatus: ns,
+                    selectedNativeSource: s.selectedNativeSource
+                      ? {
+                          ...s.selectedNativeSource,
+                          audioMode: target.audio
+                            ? s.selectedNativeSource.kind === 'window'
+                              ? 'app'
+                              : 'system'
+                            : 'none',
+                        }
+                      : null,
+                  }));
+                }
+              } catch (err) {
+                if (reqSeq === mySeq || reqSeq === screenQualityUpdateSeq) {
+                  toastStore.error(humanizeError(err, 'Yayın ayarları güncellenemedi.'));
+                }
+              }
+            }
+          } finally {
+            nativeShareUpdating = false;
           }
-        } catch (err) {
-          toastStore.error(humanizeError(err, 'Yayın ayarları güncellenemedi.'));
+        })();
+        screenQualityDrainPromise = drain;
+        try {
+          await drain;
+        } finally {
+          if (screenQualityDrainPromise === drain) screenQualityDrainPromise = null;
         }
         return;
       }
@@ -4392,7 +4761,10 @@ function createMediaStore() {
 
     async stopScreenShare() {
       const hadNative = nativeShareActive;
+      screenShareGen++;
       nativeShareActive = false;
+      nativeShareUpdating = false;
+      pendingScreenQuality = null;
       try {
         await nativeMediaApi.stopShare().catch(() => {});
         if (room?.localParticipant?.isScreenShareEnabled) {
@@ -4509,6 +4881,7 @@ function createMediaStore() {
       activeE2eeWorker = null;
       activeKeyProvider = null;
       resetState();
+      void nativeMediaApi.stopShare().catch(() => {});
       await disposeRoomSession(active, worker);
       await invoke('leave_voice_channel').catch(() => {});
     },

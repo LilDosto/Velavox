@@ -77,13 +77,14 @@
   // never re-trigger the sync effect and cause attach/detach churn).
   let attachedTrack: TrackType | null = null;
   let attachedNode: HTMLVideoElement | null = null;
-  let attachedSid: string | null = null;
+  let attachedKey: string | null = null;
   let loggedPubSid: string | null = null;
   let subscribeRequestedSid: string | null = null;
   let subscribeRetry: { sid: string; timer: ReturnType<typeof setTimeout> } | null = null;
   let camHysteresisState = createSubscriberHysteresisState();
   let camUpgradeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastCamAppliedQuality: number | null = null;
+  let qualityPubSid: string | null = null;
 
   function clearCamUpgradeTimer() {
     if (camUpgradeTimer) {
@@ -116,11 +117,18 @@
   });
 
   onMount(() => {
-    settingsApi.get().then((s) => {
-      if (s.mirrorCamera !== undefined) {
-        isMirrored = s.mirrorCamera;
-      }
-    }).catch(() => {});
+    const refreshMirror = () => {
+      settingsApi.get().then((s) => {
+        if (s.mirrorCamera !== undefined) {
+          isMirrored = s.mirrorCamera;
+        }
+      }).catch(() => {});
+    };
+    refreshMirror();
+    window.addEventListener('veilanon:settings-updated', refreshMirror);
+    return () => {
+      window.removeEventListener('veilanon:settings-updated', refreshMirror);
+    };
   });
 
   onDestroy(() => {
@@ -324,7 +332,7 @@
     }
     attachedTrack = null;
     attachedNode = null;
-    attachedSid = null;
+    attachedKey = null;
   }
 
   function syncVideoAttachment(node: HTMLVideoElement | null, currentRoom: Room | null, p: Participant) {
@@ -340,6 +348,10 @@
     if (!pub) {
       remoteVideoActive = false;
       subscribeRequestedSid = null;
+      qualityPubSid = null;
+      lastCamAppliedQuality = null;
+      camHysteresisState = createSubscriberHysteresisState();
+      clearCamUpgradeTimer();
       clearSubscribeRetry();
       if (attachedTrack) detachCurrent(node);
       return;
@@ -390,11 +402,16 @@
       );
     }
 
-    // Enabled publication ⇒ show the video box even before frames arrive: a
-    // display:none element also keeps adaptiveStream from resuming the stream.
-    remoteVideoActive = !pub.isMuted;
+    const msTrack = track?.mediaStreamTrack;
+    const isTrackLive = Boolean(
+      track && track.kind === Track.Kind.Video && (!msTrack || msTrack.readyState !== 'ended'),
+    );
 
-    if (!track || track.kind !== Track.Kind.Video || pub.isMuted) {
+    // Show the video layer only when the publication is unmuted AND backed by a live track.
+    // The <video> element uses opacity (not display:none) so adaptiveStream keeps measuring it.
+    remoteVideoActive = Boolean(!pub.isMuted && isTrackLive);
+
+    if (!isTrackLive || !track || pub.isMuted) {
       if (pub.isMuted) {
         subscribeRequestedSid = null;
         clearSubscribeRetry();
@@ -403,21 +420,23 @@
       return;
     }
 
-    // Attach only when the track SID changes, so participant updates never
-    // detach → re-attach (black frame).
-    const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
-    if (attachedTrack !== track || attachedNode !== node || attachedSid !== sid) {
+    // Key attachment on BOTH publication track SID and underlying mediaStreamTrack.id
+    // so LocalTrack.restart() / device switches always re-attach and call play().
+    const sid = track.sid ?? msTrack?.id ?? null;
+    const mediaTrackId = msTrack?.id ?? '';
+    const trackKey = `${track.sid ?? ''}:${mediaTrackId}`;
+    if (attachedTrack !== track || attachedNode !== node || attachedKey !== trackKey) {
       if (attachedTrack && attachedNode) {
         try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
       }
       attachedTrack = track;
       attachedNode = node;
-      attachedSid = sid;
+      attachedKey = trackKey;
       try {
         track.attach(node);
       } catch {
-        if (track.mediaStreamTrack) {
-          node.srcObject = new MediaStream([track.mediaStreamTrack]);
+        if (msTrack) {
+          node.srcObject = new MediaStream([msTrack]);
         }
       }
       if (!isLocal) {
@@ -426,24 +445,32 @@
       console.debug('[camera] attach', sid, isLocal ? 'local' : p.identity);
     }
 
-    // Only the local preview is muted (feedback). A remote camera carries no
-    // audio — remote audio plays through the store's own <audio> elements — and
-    // muting the remote <video> is what can keep frames from being rendered.
-    node.muted = isLocal;
+    // Camera <video> carries no audio (remote audio plays via dedicated <audio> elements).
+    // Always keep it muted so WebView2 autoplay never rejects or stalls the first frame.
+    node.muted = true;
     node.autoplay = true;
     node.playsInline = true;
     if (node.paused) {
-      void node.play().catch(() => {
-        // Strict autoplay policy fallback: a camera stream carries no audio, so
-        // muting the element cannot lose sound.
-        node.muted = true;
-        void node.play().catch(() => {});
-      });
+      void node.play().catch(() => {});
     }
   }
 
   function syncSubscriberQuality(pub: TrackPublication | undefined) {
-    if (!pub || isLocal || !pub.isSubscribed || pub.isMuted) return;
+    if (!pub) {
+      qualityPubSid = null;
+      lastCamAppliedQuality = null;
+      camHysteresisState = createSubscriberHysteresisState();
+      clearCamUpgradeTimer();
+      return;
+    }
+    if (isLocal) return;
+    if (pub.trackSid !== qualityPubSid) {
+      qualityPubSid = pub.trackSid;
+      lastCamAppliedQuality = null;
+      camHysteresisState = createSubscriberHysteresisState();
+      clearCamUpgradeTimer();
+    }
+    if (!pub.isSubscribed || pub.isMuted) return;
     const remotePub = pub as RemoteTrackPublication;
     const desired = resolveSubscriberVideoQuality({
       focused,
@@ -747,10 +774,16 @@
     class:mirrored={isLocal && isMirrored}
     class:contain={focused}
     bind:this={videoEl}
-    muted={isLocal}
+    muted
     autoplay
     playsinline
     aria-hidden="true"
+    onloadedmetadata={() => {
+      if (videoEl?.paused && isVideoOn) void videoEl.play().catch(() => {});
+    }}
+    oncanplay={() => {
+      if (videoEl?.paused && isVideoOn) void videoEl.play().catch(() => {});
+    }}
   ></video>
 
   <div class="veil-tile-fallback" aria-hidden="true">
@@ -881,8 +914,10 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    display: none;
+    opacity: 0;
+    pointer-events: none;
     background: #000;
+    z-index: 0;
   }
 
   .veil-tile-video.contain {
@@ -893,10 +928,15 @@
     transform: scaleX(-1);
   }
 
-  .veil-participant-tile.video-on .veil-tile-video { display: block; }
+  .veil-participant-tile.video-on .veil-tile-video {
+    opacity: 1;
+    pointer-events: auto;
+  }
   .veil-participant-tile.video-on .veil-tile-fallback { display: none; }
 
   .veil-tile-fallback {
+    position: relative;
+    z-index: 1;
     display: flex;
     align-items: center;
     justify-content: center;

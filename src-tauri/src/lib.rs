@@ -404,7 +404,8 @@ pub fn run() {
                             if let Some(state) = window_for_close.app_handle().try_state::<AppState>() {
                                 let voice_active = state.voice_session_active.load(std::sync::atomic::Ordering::Acquire);
                                 let wt_active = state.watch_together_active.load(std::sync::atomic::Ordering::Acquire);
-                                if crate::commands::media::should_enter_tray_low_memory(voice_active, wt_active, false) {
+                                let share_active = crate::native_media::publisher::is_native_share_active_fast();
+                                if crate::commands::media::should_enter_tray_low_memory(voice_active, wt_active, share_active) {
                                     crate::set_webview_memory_level(&window_for_close, true);
                                 }
                                 let db = state.db.clone();
@@ -474,6 +475,9 @@ pub fn run() {
                         }
                         "leave_voice" => {
                             let _ = app.emit("tray:leave-voice", ());
+                            tauri::async_runtime::spawn(async {
+                                crate::native_media::publisher::stop_native_share().await;
+                            });
                         }
                         "settings" => {
                             if let Some(window) = app.get_webview_window("main") {

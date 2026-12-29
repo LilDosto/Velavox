@@ -63,6 +63,19 @@ describe('bppEngine — hardware AV1 priority, BPP scaling, weak-link protection
     // Weak link switches HW AV1 to lightweight temporal SVC L1T3.
     const camAv1Low = await detectHardwareWebcamCodec({ lowBandwidth: true });
     expect(camAv1Low).toMatchObject({ codec: 'av1', mode: 'svc', scalabilityMode: 'L1T3', powerEfficient: true });
+
+    // K1: E2EE active MUST NEVER select AV1 (FrameCryptor throws on AV1 frames).
+    const camE2ee = await detectHardwareWebcamCodec({ lowBandwidth: false, e2eeActive: true });
+    expect(camE2ee.codec).toBe('vp9');
+    expect(camE2ee.codec).not.toBe('av1');
+
+    // O4: hardwareAcceleration === false skips HW AV1/VP9 SVC and falls back to H.264/VP8 simulcast.
+    const camNoHw = await detectHardwareWebcamCodec({
+      lowBandwidth: false,
+      e2eeActive: true,
+      hardwareAcceleration: false,
+    });
+    expect(camNoHw).toMatchObject({ codec: 'h264', mode: 'simulcast', powerEfficient: false });
   });
 
   it('keeps 1080p sharp at 12-15 FPS in detail mode and steps down motion mode cleanly on poor links', () => {

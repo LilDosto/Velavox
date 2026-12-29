@@ -324,6 +324,8 @@
               type="button"
               class="veil-dock-action"
               class:on={media.isCameraOn}
+              disabled={media.isCameraBusy}
+              aria-busy={media.isCameraBusy}
               title={media.isCameraOn ? 'Kamerayı kapat (cihaz için sağ tık)' : 'Kamerayı aç (cihaz için sağ tık)'}
               aria-label="Kamera"
               aria-pressed={media.isCameraOn}
@@ -738,6 +740,10 @@
   .veil-dock-action.on {
     background: rgba(35, 165, 90, 0.2);
     color: #23a55a;
+  }
+  .veil-dock-action:disabled {
+    opacity: 0.55;
+    cursor: wait;
   }
 
   .veil-dock-line {

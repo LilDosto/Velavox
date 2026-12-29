@@ -246,14 +246,17 @@
   }
 
   async function setVideo(deviceId: string) {
-    const nextId = deviceId || null;
+    const nextId = deviceId && deviceId !== 'default' ? deviceId : null;
     const ok = await save({ videoDeviceId: nextId });
     if (ok) {
       try {
         await voiceApi.setVideoDevice({ deviceId: nextId });
-        if (nextId) void mediaStore.switchActiveDevice('videoinput', nextId);
+        void mediaStore.switchActiveDevice('videoinput', nextId);
       } catch {
         // Best-effort.
+      }
+      if (testingVideo) {
+        await restartVideoTest();
       }
       toastStore.success('Kamera seçildi.');
     }
@@ -405,23 +408,66 @@
   let videoTestStream: MediaStream | null = null;
   let videoPreviewEl = $state<HTMLVideoElement | null>(null);
   let testingVideo = $state(false);
+  let startingVideoTest = $state(false);
+  let videoTestGen = 0;
+  let videoTestDestroyed = false;
+
+  async function restartVideoTest() {
+    stopVideoTest();
+    await startVideoTest();
+  }
 
   async function startVideoTest() {
-    if (testingVideo) return;
+    if (testingVideo || startingVideoTest || videoTestDestroyed) return;
+    const gen = ++videoTestGen;
+    startingVideoTest = true;
+    const preferredId =
+      settings?.videoDeviceId && settings.videoDeviceId !== 'default'
+        ? settings.videoDeviceId
+        : null;
     try {
-      videoTestStream = await navigator.mediaDevices.getUserMedia(
-        settings?.videoDeviceId
-          ? { video: { deviceId: { exact: settings.videoDeviceId } } }
-          : { video: true }
-      );
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(
+          preferredId
+            ? { video: { deviceId: { exact: preferredId } } }
+            : { video: true },
+        );
+      } catch (err) {
+        const name = (err as { name?: string } | null)?.name;
+        if (!preferredId || (name !== 'OverconstrainedError' && name !== 'NotFoundError')) {
+          throw err;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      }
+      if (videoTestDestroyed || gen !== videoTestGen) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      videoTestStream?.getTracks().forEach((t) => t.stop());
+      videoTestStream = stream;
       testingVideo = true;
       if (videoPreviewEl && videoTestStream) {
         videoPreviewEl.srcObject = videoTestStream;
         await videoPreviewEl.play().catch(() => {});
       }
-    } catch {
+    } catch (err) {
+      if (videoTestDestroyed || gen !== videoTestGen) return;
       testingVideo = false;
-      toastStore.error('Kamera açılamadı.');
+      const name = (err as { name?: string } | null)?.name;
+      if (name === 'NotReadableError') {
+        if (get(mediaStore).isCameraOn) {
+          toastStore.info('Kamera şu an aktif görüşmede kullanılıyor. Önizleme için önce görüşmedeki kamerayı kapatabilirsin.');
+        } else {
+          toastStore.error('Kamera başka bir uygulama tarafından kullanılıyor.');
+        }
+      } else {
+        toastStore.error('Kamera açılamadı.');
+      }
+    } finally {
+      if (gen === videoTestGen) {
+        startingVideoTest = false;
+      }
     }
   }
 
@@ -433,6 +479,8 @@
   });
 
   function stopVideoTest() {
+    videoTestGen++;
+    startingVideoTest = false;
     testingVideo = false;
     videoTestStream?.getTracks().forEach((t) => t.stop());
     videoTestStream = null;
@@ -565,6 +613,7 @@
   }
 
   onDestroy(() => {
+    videoTestDestroyed = true;
     void stopMicTest(true);
     stopVideoTest();
   });
@@ -907,9 +956,9 @@
               Önizlemeyi Kapat
             </button>
           {:else}
-            <button class="btn btn-secondary btn-sm" onclick={startVideoTest}>
+            <button class="btn btn-secondary btn-sm" disabled={startingVideoTest} aria-busy={startingVideoTest} onclick={startVideoTest}>
               <Icon name="video" size={14} />
-              Kamerayı Test Et
+              {startingVideoTest ? 'Açılıyor…' : 'Kamerayı Test Et'}
             </button>
           {/if}
         </div>

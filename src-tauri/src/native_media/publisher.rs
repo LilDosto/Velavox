@@ -35,8 +35,8 @@ use crate::native_media::encoder::{
     MfHardwareEncoder,
 };
 use crate::native_media::video_capture::{
-    align_even_dimensions, CapturedNv12Frame, FrameRecv, GpuNv12Downscaler, VideoCaptureConfig,
-    WgcVideoCaptureSession,
+    align_even_dimensions, parse_source_id, CapturedNv12Frame, FrameRecv, GpuNv12Downscaler,
+    LatestFrameSlot, VideoCaptureConfig, WgcVideoCaptureSession,
 };
 
 pub const PRIMARY_SCREEN_TRACK_NAME: &str = "screen";
@@ -174,14 +174,47 @@ struct ShareTelemetry {
 
 struct ActiveAudioHandle {
     stop_flag: Arc<AtomicBool>,
+    audio_source: NativeAudioSource,
     task: tauri::async_runtime::JoinHandle<()>,
+    bridge_thread: Option<std::thread::JoinHandle<()>>,
     track_sid: TrackSid,
     backend_name: String,
 }
 
+#[derive(Clone)]
+struct ShareRuntimeHooks {
+    emit_event: Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>,
+    is_voice_active: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ShareRuntimeHooks {
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        (self.emit_event)(event, payload);
+    }
+    fn voice_active(&self) -> bool {
+        (self.is_voice_active)()
+    }
+    fn from_app_handle(app: tauri::AppHandle) -> Self {
+        let app_emit = app.clone();
+        let app_voice = app;
+        Self {
+            emit_event: Arc::new(move |ev, payload| {
+                let _ = app_emit.emit(ev, payload);
+            }),
+            is_voice_active: Arc::new(move || {
+                tauri::Manager::try_state::<crate::state::AppState>(&app_voice)
+                    .map(|s| s.voice_session_active.load(Ordering::Acquire))
+                    .unwrap_or(true)
+            }),
+        }
+    }
+}
+
 struct ActiveNativeShare {
     gen: u64,
-    app_handle: Option<tauri::AppHandle>,
+    video_gen: Arc<AtomicU64>,
+    reconfiguring: AtomicBool,
+    runtime_hooks: Option<ShareRuntimeHooks>,
     channel_id: String,
     source_id: String,
     source_kind: String,
@@ -209,14 +242,25 @@ struct ActiveNativeShare {
     primary_video_source: NativeVideoSource,
     secondary_slot: Arc<std::sync::Mutex<Option<SecondaryTrackSlot>>>,
     secondary_track_sid: Option<TrackSid>,
+    slot_closer: Arc<LatestFrameSlot<CapturedNv12Frame>>,
+    watchdog_task: Option<tauri::async_runtime::JoinHandle<()>>,
     video_thread: Option<std::thread::JoinHandle<()>>,
     audio_handle: Option<ActiveAudioHandle>,
 }
 
+#[derive(Default)]
+struct ActiveStopHooks {
+    session_stop: Option<Arc<AtomicBool>>,
+    video_stop: Option<Arc<AtomicBool>>,
+    audio_stop: Option<Arc<AtomicBool>>,
+    slot: Option<Arc<LatestFrameSlot<CapturedNv12Frame>>>,
+}
+
 static MANAGER: OnceLock<AsyncMutex<Option<ActiveNativeShare>>> = OnceLock::new();
 static LIFECYCLE_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
-static ACTIVE_STOP_FLAG: OnceLock<std::sync::Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+static ACTIVE_STOP_HOOKS: OnceLock<std::sync::Mutex<ActiveStopHooks>> = OnceLock::new();
 static SHARE_GEN: AtomicU64 = AtomicU64::new(0);
+static NATIVE_SHARE_ACTIVE_FAST: AtomicBool = AtomicBool::new(false);
 
 fn manager() -> &'static AsyncMutex<Option<ActiveNativeShare>> {
     MANAGER.get_or_init(|| AsyncMutex::new(None))
@@ -226,16 +270,198 @@ fn lifecycle_lock() -> &'static AsyncMutex<()> {
     LIFECYCLE_LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
-fn active_stop_flag() -> &'static std::sync::Mutex<Option<Arc<AtomicBool>>> {
-    ACTIVE_STOP_FLAG.get_or_init(|| std::sync::Mutex::new(None))
+fn active_stop_hooks() -> &'static std::sync::Mutex<ActiveStopHooks> {
+    ACTIVE_STOP_HOOKS.get_or_init(|| std::sync::Mutex::new(ActiveStopHooks::default()))
 }
 
 fn signal_active_stop_immediately() {
-    if let Ok(guard) = active_stop_flag().lock() {
-        if let Some(ref flag) = *guard {
+    NATIVE_SHARE_ACTIVE_FAST.store(false, Ordering::Release);
+    if let Ok(guard) = active_stop_hooks().lock() {
+        if let Some(ref flag) = guard.session_stop {
             flag.store(true, Ordering::Release);
         }
+        if let Some(ref flag) = guard.video_stop {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(ref flag) = guard.audio_stop {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(ref slot) = guard.slot {
+            slot.close();
+        }
     }
+}
+
+/// Lock-free check used by window close / tray hide handlers.
+pub fn is_native_share_active_fast() -> bool {
+    NATIVE_SHARE_ACTIVE_FAST.load(Ordering::Acquire)
+}
+
+/// Reserve a generation BEFORE awaiting token/E2EE HTTP calls so a stop or
+/// leave arriving during HTTP reliably cancels the in-flight start.
+pub fn reserve_share_generation() -> u64 {
+    let g = SHARE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    signal_active_stop_immediately();
+    g
+}
+
+pub fn is_share_generation_current(expected_gen: u64) -> bool {
+    SHARE_GEN.load(Ordering::Acquire) == expected_gen
+}
+
+const OWNER_DISCONNECT_GRACE: Duration = Duration::from_millis(2500);
+const VOICE_INACTIVE_GRACE: Duration = Duration::from_secs(2);
+
+/// Pure watchdog state machine so owner-disconnect safety complies strictly with
+/// `canSubscribe: false` (never fires unless `owner_id` was observed at least once).
+#[derive(Debug, Default)]
+pub(crate) struct OwnerWatchdogState {
+    owner_seen: bool,
+    owner_left_at: Option<Instant>,
+    voice_inactive_since: Option<Instant>,
+}
+
+impl OwnerWatchdogState {
+    pub(crate) fn new(owner_initially_present: bool) -> Self {
+        Self {
+            owner_seen: owner_initially_present,
+            owner_left_at: None,
+            voice_inactive_since: None,
+        }
+    }
+
+    pub(crate) fn on_owner_connected(&mut self) {
+        self.owner_seen = true;
+        self.owner_left_at = None;
+    }
+
+    pub(crate) fn on_owner_disconnected(&mut self, now: Instant) {
+        if self.owner_seen && self.owner_left_at.is_none() {
+            self.owner_left_at = Some(now);
+        }
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        now: Instant,
+        owner_still_present: bool,
+        voice_active: bool,
+    ) -> Option<&'static str> {
+        if owner_still_present {
+            self.owner_seen = true;
+            self.owner_left_at = None;
+        } else if self.owner_seen {
+            if let Some(left_at) = self.owner_left_at {
+                if now.duration_since(left_at) >= OWNER_DISCONNECT_GRACE {
+                    return Some("owner_disconnected");
+                }
+            }
+        }
+
+        if voice_active {
+            self.voice_inactive_since = None;
+        } else {
+            let since = *self.voice_inactive_since.get_or_insert(now);
+            if now.duration_since(since) >= VOICE_INACTIVE_GRACE {
+                return Some("voice_ended");
+            }
+        }
+
+        None
+    }
+}
+
+fn spawn_room_watchdog(
+    my_gen: u64,
+    room: Arc<Room>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
+    session_stop: Arc<AtomicBool>,
+    runtime_hooks: Option<ShareRuntimeHooks>,
+) -> tauri::async_runtime::JoinHandle<()> {
+    let owner_id = room
+        .local_participant()
+        .identity()
+        .as_str()
+        .strip_prefix("screen:")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let owner_initially_present = owner_id
+        .as_deref()
+        .map(|oid| {
+            room.remote_participants()
+                .values()
+                .any(|p| p.identity().as_str() == oid)
+        })
+        .unwrap_or(false);
+
+    tauri::async_runtime::spawn(async move {
+        let mut wd = OwnerWatchdogState::new(owner_initially_present);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let trigger_stop = |reason: &'static str| {
+            if !session_stop.swap(true, Ordering::AcqRel) {
+                if let Some(ref hooks) = runtime_hooks {
+                    hooks.emit(
+                        "native-media:stopped",
+                        serde_json::json!({ "reason": reason }),
+                    );
+                }
+                tauri::async_runtime::spawn(async move {
+                    stop_native_share_if_gen(my_gen).await;
+                });
+            }
+        };
+
+        loop {
+            if session_stop.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                ev = events.recv() => {
+                    match ev {
+                        None | Some(RoomEvent::Disconnected { .. }) => {
+                            trigger_stop("room_disconnected");
+                            break;
+                        }
+                        Some(RoomEvent::ParticipantConnected(p)) => {
+                            if owner_id.as_deref() == Some(p.identity().as_str()) {
+                                wd.on_owner_connected();
+                            }
+                        }
+                        Some(RoomEvent::ParticipantDisconnected(p)) => {
+                            if owner_id.as_deref() == Some(p.identity().as_str()) {
+                                wd.on_owner_disconnected(Instant::now());
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                _ = tick.tick() => {
+                    if session_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let owner_present = owner_id
+                        .as_deref()
+                        .map(|oid| {
+                            room.remote_participants()
+                                .values()
+                                .any(|p| p.identity().as_str() == oid)
+                        })
+                        .unwrap_or(false);
+                    let voice_active = runtime_hooks
+                        .as_ref()
+                        .map(|h| h.voice_active())
+                        .unwrap_or(true);
+                    if let Some(reason) = wd.evaluate(Instant::now(), owner_present, voice_active) {
+                        trigger_stop(reason);
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Match WebView2 `ParticipantKeyHandler.ts:171` (`keyIndex % keyringSize`).
@@ -304,6 +530,7 @@ async fn start_audio_capture_and_publish(
     source_pid: Option<u32>,
     audio_mode: &str,
     key_idx: i32,
+    session_stop: Arc<AtomicBool>,
 ) -> Option<ActiveAudioHandle> {
     if audio_mode == "none" {
         return None;
@@ -317,6 +544,8 @@ async fn start_audio_capture_and_publish(
     }?;
     let mut wasapi = WasapiLoopbackSession::start(mode).ok()?;
     let backend_name = audio_backend_label(wasapi.stats().backend).to_string();
+    // Use queue_size_ms = 0 (verified synchronous fast-path in webrtc-sys audio_track.cpp)
+    // so capture_frame() never blocks forever on an uncompleted oneshot callback during teardown.
     let audio_source = NativeAudioSource::new(
         AudioSourceOptions {
             echo_cancellation: false,
@@ -325,7 +554,7 @@ async fn start_audio_capture_and_publish(
         },
         AUDIO_SAMPLE_RATE,
         AUDIO_CHANNELS as u32,
-        100,
+        0,
     );
     let audio_track = LocalAudioTrack::create_audio_track(
         "screen-audio",
@@ -356,21 +585,27 @@ async fn start_audio_capture_and_publish(
     let a_stop = Arc::new(AtomicBool::new(false));
     let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel(16);
     let a_stop_thread = Arc::clone(&a_stop);
-    let _audio_bridge = std::thread::Builder::new()
+    let s_stop_thread = Arc::clone(&session_stop);
+    let bridge_thread = std::thread::Builder::new()
         .name("velavox-native-audio-bridge".to_string())
         .spawn(move || {
-            while !a_stop_thread.load(Ordering::Acquire) {
+            while !a_stop_thread.load(Ordering::Acquire) && !s_stop_thread.load(Ordering::Acquire) {
                 if let Some(f) = wasapi.recv_frame_timeout(Duration::from_millis(20)) {
-                    if pcm_tx.blocking_send(f).is_err() {
-                        break;
+                    // Non-blocking send: drop frame if consumer lags rather than deadlocking teardown.
+                    match pcm_tx.try_send(f) {
+                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
             }
             wasapi.stop();
-        });
+        })
+        .ok();
     let a_stop_task = Arc::clone(&a_stop);
+    let s_stop_task = Arc::clone(&session_stop);
+    let task_source = audio_source.clone();
     let task = tauri::async_runtime::spawn(async move {
-        while !a_stop_task.load(Ordering::Acquire) {
+        while !a_stop_task.load(Ordering::Acquire) && !s_stop_task.load(Ordering::Acquire) {
             match tokio::time::timeout(Duration::from_millis(40), pcm_rx.recv()).await {
                 Ok(Some(f)) => {
                     let af = AudioFrame {
@@ -379,7 +614,11 @@ async fn start_audio_capture_and_publish(
                         num_channels: AUDIO_CHANNELS as u32,
                         samples_per_channel: AUDIO_FRAME_SAMPLES_PER_CH as u32,
                     };
-                    let _ = audio_source.capture_frame(&af).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        task_source.capture_frame(&af),
+                    )
+                    .await;
                 }
                 Ok(None) => break,
                 Err(_) => continue,
@@ -389,41 +628,123 @@ async fn start_audio_capture_and_publish(
 
     Some(ActiveAudioHandle {
         stop_flag: a_stop,
+        audio_source,
         task,
+        bridge_thread,
         track_sid: pub_res.sid(),
         backend_name,
     })
 }
 
-async fn stop_audio_handle(room: &Room, handle: ActiveAudioHandle) {
+async fn stop_audio_handle(room: Option<&Room>, mut handle: ActiveAudioHandle) {
     handle.stop_flag.store(true, Ordering::Release);
-    let _ = handle.task.await;
-    let _ = room.local_participant().unpublish_track(&handle.track_sid).await;
+    handle.audio_source.clear_buffer();
+    handle.task.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(500), handle.task).await;
+    if let Some(bt) = handle.bridge_thread.take() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1000),
+            tokio::task::spawn_blocking(move || {
+                let _ = bt.join();
+            }),
+        )
+        .await;
+    }
+    if let Some(r) = room {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1000),
+            r.local_participant().unpublish_track(&handle.track_sid),
+        )
+        .await;
+    }
 }
 
+struct VideoThreadInitMeta {
+    codec: HardwareCodec,
+    encoder_name: String,
+    zero_copy_d3d11: bool,
+}
+
+enum VideoSourceBinding {
+    Direct(NativeVideoSource),
+    Deferred(std::sync::mpsc::Receiver<NativeVideoSource>),
+}
+
+/// Spawn the dedicated OS thread that owns `MfHardwareEncoder` (COM + MF init,
+/// resize rebuild, and shutdown ALL happen on this single thread — K4).
+#[allow(clippy::too_many_arguments)]
 fn spawn_video_publisher_thread(
     my_gen: u64,
-    app_handle: Option<tauri::AppHandle>,
+    my_video_gen: u64,
+    video_gen_arc: Arc<AtomicU64>,
+    runtime_hooks: Option<ShareRuntimeHooks>,
     mut video_cap: WgcVideoCaptureSession,
-    mut encoder: MfHardwareEncoder,
+    encoder_config: EncoderConfig,
+    content_mode: ContentMode,
     first_frame: CapturedNv12Frame,
+    session_stop: Arc<AtomicBool>,
     v_stop: Arc<AtomicBool>,
     manual_kf: Arc<AtomicBool>,
     v_tel: Arc<ShareTelemetry>,
-    v_source: NativeVideoSource,
+    source_binding: VideoSourceBinding,
     v_sec_slot: Arc<std::sync::Mutex<Option<SecondaryTrackSlot>>>,
-    v_min_bps: u32,
-    v_max_bps: u32,
+    init_min_bps: u32,
+    init_max_bps: u32,
     v_fps: u32,
     v_bitrate_bps: u32,
     v_temporal_layers: u32,
+    init_tx: std::sync::mpsc::SyncSender<Result<VideoThreadInitMeta, String>>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     let mut cur_w = first_frame.width;
     let mut cur_h = first_frame.height;
+    let mut cur_min_bps = init_min_bps;
+    let mut cur_max_bps = init_max_bps;
 
     std::thread::Builder::new()
         .name("velavox-native-video-pub".to_string())
         .spawn(move || {
+            // 1. Open hardware MFT strictly on THIS thread (same thread that will flush & shut it down).
+            let mut encoder = match MfHardwareEncoder::new(encoder_config, Some(&first_frame)) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    video_cap.stop();
+                    drop(video_cap);
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+            let locked_codec = encoder.codec();
+            let _ = init_tx.send(Ok(VideoThreadInitMeta {
+                codec: locked_codec,
+                encoder_name: encoder.encoder_name().to_string(),
+                zero_copy_d3d11: encoder.is_zero_copy_d3d11(),
+            }));
+
+            // 2. Resolve LiveKit NativeVideoSource (deferred during start_share until Room::connect completes).
+            let v_source = match source_binding {
+                VideoSourceBinding::Direct(s) => s,
+                VideoSourceBinding::Deferred(rx) => loop {
+                    if session_stop.load(Ordering::Acquire) || v_stop.load(Ordering::Acquire) {
+                        encoder.shutdown();
+                        drop(encoder);
+                        video_cap.stop();
+                        drop(video_cap);
+                        return;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(s) => break s,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            encoder.shutdown();
+                            drop(encoder);
+                            video_cap.stop();
+                            drop(video_cap);
+                            return;
+                        }
+                    }
+                },
+            };
+
             fn encode_and_push(
                 encoder: &mut MfHardwareEncoder,
                 v_source: &NativeVideoSource,
@@ -520,8 +841,8 @@ fn spawn_video_publisher_thread(
                 &mut encoder,
                 &v_source,
                 Some(&v_tel),
-                v_min_bps,
-                v_max_bps,
+                cur_min_bps,
+                cur_max_bps,
                 &first_frame,
             ) {
                 Ok(sent_kf) => {
@@ -535,22 +856,35 @@ fn spawn_video_publisher_thread(
             }
             let mut last_frame = first_frame;
 
-            while fatal_err.is_none() && !v_stop.load(Ordering::Acquire) {
+            while fatal_err.is_none()
+                && !session_stop.load(Ordering::Acquire)
+                && !v_stop.load(Ordering::Acquire)
+            {
                 match video_cap.recv_frame_timeout(Duration::from_millis(25)) {
                     FrameRecv::Frame(mut frame) => {
                         if frame.width != cur_w || frame.height != cur_h {
-                            // Rebuild MFT cleanly on live window resize so stream never freezes.
+                            // Rebuild MFT cleanly on live window resize keeping the published codec
+                            // locked and updating bitrate ceilings for the new resolution (Y7).
                             encoder.shutdown();
+                            let resized_plan = compute_native_encode_plan(
+                                frame.width,
+                                frame.height,
+                                v_fps,
+                                content_mode,
+                                None,
+                                v_temporal_layers > 1,
+                            );
+                            let next_bitrate = resized_plan.start_bitrate_bps.max(
+                                (v_tel.bitrate_bps.load(Ordering::Relaxed) as u32)
+                                    .min(resized_plan.max_bitrate_bps),
+                            );
                             match MfHardwareEncoder::new(
                                 EncoderConfig {
-                                    codec_preference: None,
+                                    codec_preference: Some(locked_codec),
                                     width: frame.width,
                                     height: frame.height,
                                     fps: v_fps,
-                                    bitrate_bps: v_tel
-                                        .bitrate_bps
-                                        .load(Ordering::Relaxed)
-                                        .max(v_bitrate_bps as u64) as u32,
+                                    bitrate_bps: next_bitrate.max(v_bitrate_bps.min(resized_plan.max_bitrate_bps)),
                                     temporal_layers: v_temporal_layers,
                                     e2ee_mode: true,
                                 },
@@ -561,8 +895,13 @@ fn spawn_video_publisher_thread(
                                     encoder.request_keyframe();
                                     cur_w = frame.width;
                                     cur_h = frame.height;
+                                    cur_min_bps = resized_plan.min_bitrate_bps;
+                                    cur_max_bps = resized_plan.max_bitrate_bps;
                                     v_tel.width.store(cur_w as u64, Ordering::Relaxed);
                                     v_tel.height.store(cur_h as u64, Ordering::Relaxed);
+                                    v_tel
+                                        .bitrate_bps
+                                        .store(next_bitrate as u64, Ordering::Relaxed);
                                 }
                                 Err(e) => {
                                     fatal_err = Some(format!(
@@ -583,8 +922,8 @@ fn spawn_video_publisher_thread(
                             &mut encoder,
                             &v_source,
                             Some(&v_tel),
-                            v_min_bps,
-                            v_max_bps,
+                            cur_min_bps,
+                            cur_max_bps,
                             &frame,
                         ) {
                             Ok(sent_kf) => {
@@ -670,7 +1009,8 @@ fn spawn_video_publisher_thread(
                         last_frame = frame;
                     }
                     FrameRecv::Closed => {
-                        closed_organically = !v_stop.load(Ordering::Acquire);
+                        closed_organically = !session_stop.load(Ordering::Acquire)
+                            && !v_stop.load(Ordering::Acquire);
                         break;
                     }
                     FrameRecv::Timeout => {
@@ -684,8 +1024,8 @@ fn spawn_video_publisher_thread(
                                 &mut encoder,
                                 &v_source,
                                 Some(&v_tel),
-                                v_min_bps,
-                                v_max_bps,
+                                cur_min_bps,
+                                cur_max_bps,
                                 &last_frame,
                             ) {
                                 Ok(sent_kf) => {
@@ -714,13 +1054,20 @@ fn spawn_video_publisher_thread(
                 se.shutdown();
             }
             encoder.shutdown();
+            drop(encoder);
             video_cap.stop();
+            drop(video_cap);
 
-            if !v_stop.load(Ordering::Acquire) {
+            // Guard against stale thread from a previous reconfigure killing a newer video_gen (O5).
+            if !session_stop.load(Ordering::Acquire)
+                && !v_stop.load(Ordering::Acquire)
+                && video_gen_arc.load(Ordering::Acquire) == my_video_gen
+            {
                 if let Some(err) = fatal_err {
+                    session_stop.store(true, Ordering::Release);
                     v_stop.store(true, Ordering::Release);
-                    if let Some(ref app) = app_handle {
-                        let _ = app.emit(
+                    if let Some(ref hooks) = runtime_hooks {
+                        hooks.emit(
                             "native-media:error",
                             serde_json::json!({ "message": err }),
                         );
@@ -729,9 +1076,10 @@ fn spawn_video_publisher_thread(
                         stop_native_share_if_gen(my_gen).await;
                     });
                 } else if closed_organically {
+                    session_stop.store(true, Ordering::Release);
                     v_stop.store(true, Ordering::Release);
-                    if let Some(ref app) = app_handle {
-                        let _ = app.emit(
+                    if let Some(ref hooks) = runtime_hooks {
+                        hooks.emit(
                             "native-media:stopped",
                             serde_json::json!({ "reason": "source_closed" }),
                         );
@@ -760,6 +1108,19 @@ async fn open_capture_and_plan(
     ),
     String,
 > {
+    #[cfg(windows)]
+    if let Some((false, raw_hwnd)) = parse_source_id(source_id) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+        let minimized = unsafe { IsIconic(HWND(raw_hwnd as *mut _)).as_bool() };
+        if minimized {
+            return Err(
+                "Paylaşmak istediğiniz pencere simge durumuna küçültülmüş. Lütfen pencereyi açıp tekrar deneyin."
+                    .to_string(),
+            );
+        }
+    }
+
     let source_native = req_width.is_none() && req_height.is_none();
     let max_w = if source_native {
         None
@@ -806,26 +1167,42 @@ async fn open_capture_and_plan(
 }
 
 async fn stop_active_share_inner(mut s: ActiveNativeShare) {
+    NATIVE_SHARE_ACTIVE_FAST.store(false, Ordering::Release);
     s.session_stop_flag.store(true, Ordering::Release);
     s.video_stop_flag.store(true, Ordering::Release);
+    if let Some(ref audio) = s.audio_handle {
+        audio.stop_flag.store(true, Ordering::Release);
+        audio.audio_source.clear_buffer();
+    }
+    s.slot_closer.close();
     if let Ok(mut g) = s.secondary_slot.lock() {
         g.take();
     }
     s.telemetry.secondary_active.store(false, Ordering::Release);
+    if let Some(wd) = s.watchdog_task.take() {
+        wd.abort();
+    }
+
+    // K1: Close the LiveKit room FIRST (bounded timeout) so `screen:<userId>`
+    // drops from the SFU immediately even if a capture/encode thread stalls.
+    let _ = tokio::time::timeout(Duration::from_millis(1500), s.room.close()).await;
+
+    if let Some(audio) = s.audio_handle.take() {
+        stop_audio_handle(None, audio).await;
+    }
     if let Some(handle) = s.video_thread.take() {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = handle.join();
-        })
+        let _ = tokio::time::timeout(
+            Duration::from_millis(2000),
+            tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            }),
+        )
         .await;
     }
-    if let Some(audio) = s.audio_handle.take() {
-        audio.stop_flag.store(true, Ordering::Release);
-        let _ = audio.task.await;
-    }
-    let _ = s.room.close().await;
 }
 
-/// Start companion `screen:<userId>` publishing session.
+/// Start companion `screen:<userId>` publishing session using a generation
+/// pre-reserved before token/E2EE HTTP calls (K5).
 pub async fn start_native_share(
     livekit_url: String,
     token: String,
@@ -833,9 +1210,29 @@ pub async fn start_native_share(
     mls_epoch: u64,
     req: NativeShareRequest,
     app_handle: Option<tauri::AppHandle>,
+    my_gen: u64,
 ) -> Result<NativeShareStatus, String> {
-    let my_gen = SHARE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    signal_active_stop_immediately();
+    start_native_share_with_hooks(
+        livekit_url,
+        token,
+        e2ee_key_b64,
+        mls_epoch,
+        req,
+        app_handle.map(ShareRuntimeHooks::from_app_handle),
+        my_gen,
+    )
+    .await
+}
+
+async fn start_native_share_with_hooks(
+    livekit_url: String,
+    token: String,
+    e2ee_key_b64: String,
+    mls_epoch: u64,
+    req: NativeShareRequest,
+    runtime_hooks: Option<ShareRuntimeHooks>,
+    my_gen: u64,
+) -> Result<NativeShareStatus, String> {
     let _lifecycle = lifecycle_lock().lock().await;
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
         return Err("Ekran paylaşımı iptal edildi.".to_string());
@@ -846,8 +1243,8 @@ pub async fn start_native_share(
         let mut guard = manager().lock().await;
         guard.take()
     };
-    if let Ok(mut g) = active_stop_flag().lock() {
-        g.take();
+    if let Ok(mut g) = active_stop_hooks().lock() {
+        *g = ActiveStopHooks::default();
     }
     if let Some(old) = prev {
         stop_active_share_inner(old).await;
@@ -878,9 +1275,45 @@ pub async fn start_native_share(
 
     let actual_w = first_frame.width;
     let actual_h = first_frame.height;
-    let encoder = match MfHardwareEncoder::new(
+    let slot_closer = video_cap.slot_close_handle();
+    let session_stop_flag = Arc::new(AtomicBool::new(false));
+    let video_stop_flag = Arc::new(AtomicBool::new(false));
+    let manual_keyframe_flag = Arc::new(AtomicBool::new(false));
+    let video_gen_arc = Arc::new(AtomicU64::new(1));
+
+    if let Ok(mut g) = active_stop_hooks().lock() {
+        g.session_stop = Some(Arc::clone(&session_stop_flag));
+        g.video_stop = Some(Arc::clone(&video_stop_flag));
+        g.audio_stop = None;
+        g.slot = Some(Arc::clone(&slot_closer));
+    }
+
+    let secondary_slot: Arc<std::sync::Mutex<Option<SecondaryTrackSlot>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let telemetry = Arc::new(ShareTelemetry {
+        frames_encoded: AtomicU64::new(0),
+        keyframes_sent: AtomicU64::new(0),
+        bitrate_bps: AtomicU64::new(plan.start_bitrate_bps as u64),
+        width: AtomicU64::new(actual_w as u64),
+        height: AtomicU64::new(actual_h as u64),
+        e2ee_epoch: AtomicU64::new(effective_epoch),
+        secondary_active: AtomicBool::new(false),
+        secondary_width: AtomicU64::new(0),
+        secondary_height: AtomicU64::new(0),
+        secondary_fps: AtomicU64::new(0),
+    });
+
+    // 2. Spawn video publisher thread FIRST so MfHardwareEncoder init, resize, and
+    // shutdown run 100% on the exact same OS thread (K4).
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoThreadInitMeta, String>>(1);
+    let (source_tx, source_rx) = std::sync::mpsc::channel::<NativeVideoSource>();
+    let video_thread = match spawn_video_publisher_thread(
+        my_gen,
+        1,
+        Arc::clone(&video_gen_arc),
+        runtime_hooks.clone(),
+        video_cap,
         EncoderConfig {
-            // Auto E2EE-safe hardware selection (`H.264 HW -> VP9 HW`).
             codec_preference: HardwareCodec::from_pref(req.codec_pref.as_deref()),
             width: actual_w,
             height: actual_h,
@@ -889,19 +1322,98 @@ pub async fn start_native_share(
             temporal_layers: plan.temporal_layers,
             e2ee_mode: true,
         },
-        Some(&first_frame),
+        content_mode,
+        first_frame,
+        Arc::clone(&session_stop_flag),
+        Arc::clone(&video_stop_flag),
+        Arc::clone(&manual_keyframe_flag),
+        Arc::clone(&telemetry),
+        VideoSourceBinding::Deferred(source_rx),
+        Arc::clone(&secondary_slot),
+        plan.min_bitrate_bps,
+        plan.max_bitrate_bps,
+        plan.fps,
+        plan.start_bitrate_bps,
+        plan.temporal_layers,
+        init_tx,
     ) {
-        Ok(e) => e,
-        Err(err) => {
-            video_cap.stop();
-            return Err(err);
+        Ok(h) => h,
+        Err(e) => {
+            if let Ok(mut g) = active_stop_hooks().lock() {
+                *g = ActiveStopHooks::default();
+            }
+            return Err(e);
         }
     };
-    let chosen_codec = encoder.codec();
-    let encoder_name = encoder.encoder_name().to_string();
-    let zero_copy_d3d11 = encoder.is_zero_copy_d3d11();
 
-    // 2. Connect companion LiveKit room (publish-only, dynacast, HKDF SFrame E2EE).
+    let init_meta = match tokio::task::spawn_blocking(move || {
+        init_rx.recv_timeout(Duration::from_secs(5))
+    })
+    .await
+    {
+        Ok(Ok(Ok(meta))) => meta,
+        Ok(Ok(Err(e))) => {
+            session_stop_flag.store(true, Ordering::Release);
+            video_stop_flag.store(true, Ordering::Release);
+            slot_closer.close();
+            drop(source_tx);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tokio::task::spawn_blocking(move || {
+                    let _ = video_thread.join();
+                }),
+            )
+            .await;
+            if let Ok(mut g) = active_stop_hooks().lock() {
+                *g = ActiveStopHooks::default();
+            }
+            return Err(e);
+        }
+        _ => {
+            session_stop_flag.store(true, Ordering::Release);
+            video_stop_flag.store(true, Ordering::Release);
+            slot_closer.close();
+            drop(source_tx);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tokio::task::spawn_blocking(move || {
+                    let _ = video_thread.join();
+                }),
+            )
+            .await;
+            if let Ok(mut g) = active_stop_hooks().lock() {
+                *g = ActiveStopHooks::default();
+            }
+            return Err("Donanım video kodlayıcı başlatılamadı (zaman aşımı).".to_string());
+        }
+    };
+    let chosen_codec = init_meta.codec;
+    let encoder_name = init_meta.encoder_name;
+    let zero_copy_d3d11 = init_meta.zero_copy_d3d11;
+
+    let abort_before_room = |video_thread: std::thread::JoinHandle<()>| async {
+        session_stop_flag.store(true, Ordering::Release);
+        video_stop_flag.store(true, Ordering::Release);
+        slot_closer.close();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            tokio::task::spawn_blocking(move || {
+                let _ = video_thread.join();
+            }),
+        )
+        .await;
+        if let Ok(mut g) = active_stop_hooks().lock() {
+            *g = ActiveStopHooks::default();
+        }
+    };
+
+    if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+        drop(source_tx);
+        abort_before_room(video_thread).await;
+        return Err("Ekran paylaşımı iptal edildi.".to_string());
+    }
+
+    // 3. Connect companion LiveKit room (publish-only, dynacast, HKDF SFrame E2EE).
     let mut room_opts = RoomOptions::default();
     room_opts.auto_subscribe = false;
     room_opts.adaptive_stream = false;
@@ -911,12 +1423,11 @@ pub async fn start_native_share(
         key_provider: key_provider.clone(),
     });
 
-    let (room, _events) = match Room::connect(&livekit_url, &token, room_opts).await {
+    let (room, events) = match Room::connect(&livekit_url, &token, room_opts).await {
         Ok(pair) => pair,
         Err(e) => {
-            let mut enc = encoder;
-            enc.shutdown();
-            video_cap.stop();
+            drop(source_tx);
+            abort_before_room(video_thread).await;
             return Err(format!("Native LiveKit bağlantısı kurulamadı: {e}"));
         }
     };
@@ -924,14 +1435,13 @@ pub async fn start_native_share(
     let room = Arc::new(room);
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
-        let mut enc = encoder;
-        enc.shutdown();
-        video_cap.stop();
-        let _ = room.close().await;
+        drop(source_tx);
+        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        abort_before_room(video_thread).await;
         return Err("Ekran paylaşımı iptal edildi.".to_string());
     }
 
-    // 3. Publish PreEncoded video track (`TrackSource::Screenshare`).
+    // 4. Publish PreEncoded video track (`TrackSource::Screenshare`).
     let video_source = NativeVideoSource::new_encoded(VideoResolution {
         width: actual_w,
         height: actual_h,
@@ -957,99 +1467,65 @@ pub async fn start_native_share(
         .publish_track(LocalTrack::Video(video_track), video_pub_opts)
         .await
     {
-        let mut enc = encoder;
-        enc.shutdown();
-        video_cap.stop();
-        let _ = room.close().await;
+        drop(source_tx);
+        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        abort_before_room(video_thread).await;
         return Err(format!("Ekran video track yayınlanamadı: {e}"));
     }
     apply_e2ee_key_index(&room, key_idx);
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
-        let mut enc = encoder;
-        enc.shutdown();
-        video_cap.stop();
-        let _ = room.close().await;
+        drop(source_tx);
+        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        abort_before_room(video_thread).await;
         return Err("Ekran paylaşımı iptal edildi.".to_string());
     }
 
-    let session_stop_flag = Arc::new(AtomicBool::new(false));
-    let video_stop_flag = Arc::new(AtomicBool::new(false));
-    let manual_keyframe_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut g) = active_stop_flag().lock() {
-        *g = Some(Arc::clone(&session_stop_flag));
-    }
-
-    let secondary_slot: Arc<std::sync::Mutex<Option<SecondaryTrackSlot>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let telemetry = Arc::new(ShareTelemetry {
-        frames_encoded: AtomicU64::new(0),
-        keyframes_sent: AtomicU64::new(0),
-        bitrate_bps: AtomicU64::new(plan.start_bitrate_bps as u64),
-        width: AtomicU64::new(actual_w as u64),
-        height: AtomicU64::new(actual_h as u64),
-        e2ee_epoch: AtomicU64::new(effective_epoch),
-        secondary_active: AtomicBool::new(false),
-        secondary_width: AtomicU64::new(0),
-        secondary_height: AtomicU64::new(0),
-        secondary_fps: AtomicU64::new(0),
-    });
-
-    // 4. Optional WASAPI Process Loopback audio track (`TrackSource::ScreenshareAudio`).
+    // 5. Optional WASAPI Process Loopback audio track (`TrackSource::ScreenshareAudio`).
     let audio_handle = start_audio_capture_and_publish(
         &room,
         &req.source_kind,
         req.source_pid,
         &req.audio_mode,
         key_idx,
+        Arc::clone(&session_stop_flag),
     )
     .await;
+    if let Some(ref ah) = audio_handle {
+        if let Ok(mut g) = active_stop_hooks().lock() {
+            g.audio_stop = Some(Arc::clone(&ah.stop_flag));
+        }
+    }
     let audio_backend_name = audio_handle.as_ref().map(|h| h.backend_name.clone());
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+        drop(source_tx);
+        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
         if let Some(ah) = audio_handle {
-            stop_audio_handle(&room, ah).await;
+            stop_audio_handle(None, ah).await;
         }
-        let mut enc = encoder;
-        enc.shutdown();
-        video_cap.stop();
-        if let Ok(mut g) = active_stop_flag().lock() {
-            g.take();
-        }
-        let _ = room.close().await;
+        abort_before_room(video_thread).await;
         return Err("Ekran paylaşımı iptal edildi.".to_string());
     }
 
-    // 5. Spawn dedicated video encode & pump thread.
-    let video_thread = match spawn_video_publisher_thread(
-        my_gen,
-        app_handle.clone(),
-        video_cap,
-        encoder,
-        first_frame,
-        Arc::clone(&video_stop_flag),
-        Arc::clone(&manual_keyframe_flag),
-        Arc::clone(&telemetry),
-        video_source.clone(),
-        Arc::clone(&secondary_slot),
-        plan.min_bitrate_bps,
-        plan.max_bitrate_bps,
-        plan.fps,
-        plan.start_bitrate_bps,
-        plan.temporal_layers,
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            if let Some(ah) = audio_handle {
-                stop_audio_handle(&room, ah).await;
-            }
-            if let Ok(mut g) = active_stop_flag().lock() {
-                g.take();
-            }
-            let _ = room.close().await;
-            return Err(e);
+    // 6. Release the video thread to pump encoded frames into the live track.
+    if source_tx.send(video_source.clone()).is_err() {
+        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        if let Some(ah) = audio_handle {
+            stop_audio_handle(None, ah).await;
         }
-    };
+        abort_before_room(video_thread).await;
+        return Err("Video yayın iş parçacığı beklenmedik şekilde kapandı.".to_string());
+    }
+
+    // 7. Spawn fail-safe room & owner watchdog (K6 + Rules 1 & 2).
+    let watchdog_task = spawn_room_watchdog(
+        my_gen,
+        Arc::clone(&room),
+        events,
+        Arc::clone(&session_stop_flag),
+        runtime_hooks.clone(),
+    );
 
     let status = NativeShareStatus {
         active: true,
@@ -1072,10 +1548,13 @@ pub async fn start_native_share(
         secondary_fps: 0,
     };
 
+    NATIVE_SHARE_ACTIVE_FAST.store(true, Ordering::Release);
     let mut guard = manager().lock().await;
     *guard = Some(ActiveNativeShare {
         gen: my_gen,
-        app_handle,
+        video_gen: video_gen_arc,
+        reconfiguring: AtomicBool::new(false),
+        runtime_hooks,
         channel_id: req.channel_id,
         source_id: req.source_id,
         source_kind: req.source_kind,
@@ -1103,6 +1582,8 @@ pub async fn start_native_share(
         primary_video_source: video_source,
         secondary_slot,
         secondary_track_sid: None,
+        slot_closer,
+        watchdog_task: Some(watchdog_task),
         video_thread: Some(video_thread),
         audio_handle,
     });
@@ -1112,17 +1593,20 @@ pub async fn start_native_share(
 
 /// Live-update resolution, FPS, or audio toggle on the active native share.
 /// Audio-only changes start/stop WASAPI without dropping video frames;
-/// video changes cleanly rebuild WGC + MFT on the existing room & track.
+/// video changes cleanly rebuild WGC + MFT on the existing room & track with
+/// `reconfiguring = true` (Y1), locked codec (Y2), and full teardown on error.
 pub async fn update_native_share_settings(
     update: NativeShareSettingsUpdate,
 ) -> Result<NativeShareStatus, String> {
     let _lifecycle = lifecycle_lock().lock().await;
     let new_fps = update.fps.clamp(12, 60);
 
-    // Inspect current state and detach handles only if we need to update them.
     let (
         my_gen,
-        app_handle,
+        new_video_gen,
+        video_gen_arc,
+        existing_codec,
+        runtime_hooks,
         room,
         source_id,
         source_kind,
@@ -1133,6 +1617,7 @@ pub async fn update_native_share_settings(
         secondary_slot,
         telemetry,
         manual_kf,
+        session_stop_flag,
         key_idx,
         video_changed,
         audio_changed,
@@ -1143,24 +1628,42 @@ pub async fn update_native_share_settings(
         let Some(ref mut active) = *guard else {
             return Ok(NativeShareStatus::default());
         };
+        if active.session_stop_flag.load(Ordering::Acquire) {
+            return Ok(NativeShareStatus::default());
+        }
         let v_changed = update.width != active.requested_width
             || update.height != active.requested_height
             || new_fps != active.fps;
         let a_changed = update.audio_enabled != active.audio_handle.is_some();
-        let old_v = if v_changed {
+        let next_vgen = if v_changed {
+            // Set reconfiguring BEFORE video_stop_flag so status poll stays `active: true` (Y1).
+            active.reconfiguring.store(true, Ordering::Release);
+            let vg = active.video_gen.fetch_add(1, Ordering::AcqRel) + 1;
             active.video_stop_flag.store(true, Ordering::Release);
+            active.slot_closer.close();
+            vg
+        } else {
+            active.video_gen.load(Ordering::Acquire)
+        };
+        let old_v = if v_changed {
             active.video_thread.take()
         } else {
             None
         };
         let old_a = if a_changed && !update.audio_enabled {
+            if let Ok(mut hk) = active_stop_hooks().lock() {
+                hk.audio_stop = None;
+            }
             active.audio_handle.take()
         } else {
             None
         };
         (
             active.gen,
-            active.app_handle.clone(),
+            next_vgen,
+            Arc::clone(&active.video_gen),
+            active.codec,
+            active.runtime_hooks.clone(),
             Arc::clone(&active.room),
             active.source_id.clone(),
             active.source_kind.clone(),
@@ -1171,6 +1674,7 @@ pub async fn update_native_share_settings(
             Arc::clone(&active.secondary_slot),
             Arc::clone(&active.telemetry),
             Arc::clone(&active.manual_keyframe_flag),
+            Arc::clone(&active.session_stop_flag),
             active.e2ee_key_index.load(Ordering::Acquire),
             v_changed,
             a_changed,
@@ -1181,38 +1685,86 @@ pub async fn update_native_share_settings(
 
     if audio_changed {
         if let Some(ah) = old_audio {
-            stop_audio_handle(&room, ah).await;
+            stop_audio_handle(Some(&room), ah).await;
         } else if update.audio_enabled {
             let mode = if source_kind == "window" {
                 "app"
             } else {
                 "system"
             };
-            let new_ah =
-                start_audio_capture_and_publish(&room, &source_kind, source_pid, mode, key_idx)
-                    .await;
+            let new_ah = start_audio_capture_and_publish(
+                &room,
+                &source_kind,
+                source_pid,
+                mode,
+                key_idx,
+                Arc::clone(&session_stop_flag),
+            )
+            .await;
+            if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+                if let Some(ah) = new_ah {
+                    stop_audio_handle(Some(&room), ah).await;
+                }
+                return Ok(NativeShareStatus::default());
+            }
             let mut guard = manager().lock().await;
             if let Some(ref mut active) = *guard {
                 if active.gen == my_gen {
+                    if let Some(ref ah) = new_ah {
+                        if let Ok(mut hk) = active_stop_hooks().lock() {
+                            hk.audio_stop = Some(Arc::clone(&ah.stop_flag));
+                        }
+                    }
                     active.audio_handle = new_ah;
                 } else if let Some(ah) = new_ah {
-                    stop_audio_handle(&room, ah).await;
+                    stop_audio_handle(Some(&room), ah).await;
                 }
             } else if let Some(ah) = new_ah {
-                stop_audio_handle(&room, ah).await;
+                stop_audio_handle(Some(&room), ah).await;
             }
         }
     }
 
     if video_changed {
         if let Some(handle) = old_video {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2000),
+                tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                }),
+            )
             .await;
         }
 
-        let (video_cap, first_frame, plan) = open_capture_and_plan(
+        if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+            return Ok(NativeShareStatus::default());
+        }
+
+        let fail_and_teardown = |err_msg: String| async {
+            let stale = {
+                let mut guard = manager().lock().await;
+                if guard.as_ref().map(|a| a.gen) == Some(my_gen) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = stale {
+                if let Ok(mut hk) = active_stop_hooks().lock() {
+                    *hk = ActiveStopHooks::default();
+                }
+                stop_active_share_inner(s).await;
+            }
+            if let Some(ref hooks) = runtime_hooks {
+                hooks.emit(
+                    "native-media:error",
+                    serde_json::json!({ "message": err_msg }),
+                );
+            }
+            Err(err_msg)
+        };
+
+        let (video_cap, first_frame, plan) = match open_capture_and_plan(
             &source_id,
             update.width,
             update.height,
@@ -1220,12 +1772,34 @@ pub async fn update_native_share_settings(
             content_mode,
             estimated_uplink_kbps,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return fail_and_teardown(e).await,
+        };
+
+        if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+            let mut vc = video_cap;
+            vc.stop();
+            return Ok(NativeShareStatus::default());
+        }
+
         let actual_w = first_frame.width;
         let actual_h = first_frame.height;
-        let encoder = MfHardwareEncoder::new(
+        let new_slot_closer = video_cap.slot_close_handle();
+        let new_v_stop = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) =
+            std::sync::mpsc::sync_channel::<Result<VideoThreadInitMeta, String>>(1);
+
+        let new_thread = match spawn_video_publisher_thread(
+            my_gen,
+            new_video_gen,
+            video_gen_arc,
+            runtime_hooks.clone(),
+            video_cap,
             EncoderConfig {
-                codec_preference: None,
+                // Lock codec to the already-published LiveKit track (Y2).
+                codec_preference: Some(existing_codec),
                 width: actual_w,
                 height: actual_h,
                 fps: plan.fps,
@@ -1233,29 +1807,60 @@ pub async fn update_native_share_settings(
                 temporal_layers: plan.temporal_layers,
                 e2ee_mode: true,
             },
-            Some(&first_frame),
-        )?;
-        let chosen_codec = encoder.codec();
-        let encoder_name = encoder.encoder_name().to_string();
-        let zero_copy_d3d11 = encoder.is_zero_copy_d3d11();
-        let new_v_stop = Arc::new(AtomicBool::new(false));
-        let new_thread = spawn_video_publisher_thread(
-            my_gen,
-            app_handle,
-            video_cap,
-            encoder,
+            content_mode,
             first_frame,
+            Arc::clone(&session_stop_flag),
             Arc::clone(&new_v_stop),
             manual_kf,
             Arc::clone(&telemetry),
-            primary_video_source,
+            VideoSourceBinding::Direct(primary_video_source),
             secondary_slot,
             plan.min_bitrate_bps,
             plan.max_bitrate_bps,
             plan.fps,
             plan.start_bitrate_bps,
             plan.temporal_layers,
-        )?;
+            init_tx,
+        ) {
+            Ok(h) => h,
+            Err(e) => return fail_and_teardown(e).await,
+        };
+
+        let init_meta = match tokio::task::spawn_blocking(move || {
+            init_rx.recv_timeout(Duration::from_secs(5))
+        })
+        .await
+        {
+            Ok(Ok(Ok(m))) => m,
+            Ok(Ok(Err(e))) => {
+                new_v_stop.store(true, Ordering::Release);
+                new_slot_closer.close();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = new_thread.join();
+                    }),
+                )
+                .await;
+                return fail_and_teardown(e).await;
+            }
+            _ => {
+                new_v_stop.store(true, Ordering::Release);
+                new_slot_closer.close();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = new_thread.join();
+                    }),
+                )
+                .await;
+                return fail_and_teardown(
+                    "Yayın ayarları güncellenirken kodlayıcı yeniden başlatılamadı.".to_string(),
+                )
+                .await;
+            }
+        };
+
         telemetry.width.store(actual_w as u64, Ordering::Relaxed);
         telemetry.height.store(actual_h as u64, Ordering::Relaxed);
         telemetry
@@ -1264,25 +1869,33 @@ pub async fn update_native_share_settings(
 
         let mut guard = manager().lock().await;
         if let Some(ref mut active) = *guard {
-            if active.gen == my_gen {
+            if active.gen == my_gen && SHARE_GEN.load(Ordering::Acquire) == my_gen {
                 active.requested_width = update.width;
                 active.requested_height = update.height;
-                active.codec = chosen_codec;
-                active.encoder_name = encoder_name;
-                active.zero_copy_d3d11 = zero_copy_d3d11;
+                active.codec = init_meta.codec;
+                active.encoder_name = init_meta.encoder_name;
+                active.zero_copy_d3d11 = init_meta.zero_copy_d3d11;
                 active.primary_strategy = plan.layer_strategy;
                 active.primary_width = actual_w;
                 active.primary_height = actual_h;
                 active.min_bitrate_bps = plan.min_bitrate_bps;
                 active.max_bitrate_bps = plan.max_bitrate_bps;
                 active.fps = plan.fps;
-                active.video_stop_flag = new_v_stop;
+                active.video_stop_flag = Arc::clone(&new_v_stop);
+                active.slot_closer = Arc::clone(&new_slot_closer);
                 active.video_thread = Some(new_thread);
+                active.reconfiguring.store(false, Ordering::Release);
+                if let Ok(mut hk) = active_stop_hooks().lock() {
+                    hk.video_stop = Some(new_v_stop);
+                    hk.slot = Some(new_slot_closer);
+                }
             } else {
                 new_v_stop.store(true, Ordering::Release);
+                new_slot_closer.close();
             }
         } else {
             new_v_stop.store(true, Ordering::Release);
+            new_slot_closer.close();
         }
     }
 
@@ -1430,12 +2043,24 @@ pub async fn update_native_share_e2ee_key(
     Ok(())
 }
 
+pub(crate) fn compute_share_active(
+    session_stopped: bool,
+    video_stopped: bool,
+    reconfiguring: bool,
+) -> bool {
+    !session_stopped && (!video_stopped || reconfiguring)
+}
+
 pub async fn get_native_share_status() -> NativeShareStatus {
     let guard = manager().lock().await;
     if let Some(ref active) = *guard {
+        let is_active = compute_share_active(
+            active.session_stop_flag.load(Ordering::Acquire),
+            active.video_stop_flag.load(Ordering::Acquire),
+            active.reconfiguring.load(Ordering::Acquire),
+        );
         return NativeShareStatus {
-            active: !active.session_stop_flag.load(Ordering::Acquire)
-                && !active.video_stop_flag.load(Ordering::Acquire),
+            active: is_active,
             channel_id: Some(active.channel_id.clone()),
             source_id: Some(active.source_id.clone()),
             codec: Some(active.codec.as_str().to_string()),
@@ -1466,8 +2091,8 @@ pub async fn stop_native_share() {
         let mut guard = manager().lock().await;
         guard.take()
     };
-    if let Ok(mut g) = active_stop_flag().lock() {
-        g.take();
+    if let Ok(mut g) = active_stop_hooks().lock() {
+        *g = ActiveStopHooks::default();
     }
     if let Some(s) = active {
         stop_active_share_inner(s).await;
@@ -1491,8 +2116,8 @@ async fn stop_native_share_if_gen(expected_gen: u64) {
         }
     };
     if let Some(s) = active {
-        if let Ok(mut g) = active_stop_flag().lock() {
-            g.take();
+        if let Ok(mut g) = active_stop_hooks().lock() {
+            *g = ActiveStopHooks::default();
         }
         stop_active_share_inner(s).await;
     }
@@ -1656,5 +2281,134 @@ mod tests {
             .open_in_place(nonce, Aad::empty(), &mut buf)
             .expect("libwebrtc HKDF ciphertext must decrypt with JS utils.ts key derivation");
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[tokio::test]
+    async fn k5_pre_reserved_generation_cancelled_before_start_rejects_immediately() {
+        let reserved = reserve_share_generation();
+        assert!(is_share_generation_current(reserved));
+
+        // Simulate stop/leave arriving while token HTTP was in flight.
+        stop_native_share().await;
+        assert!(!is_share_generation_current(reserved));
+
+        let res = start_native_share_with_hooks(
+            "wss://invalid.example".to_string(),
+            "fake-token".to_string(),
+            STANDARD.encode([7u8; 32]),
+            0,
+            NativeShareRequest {
+                channel_id: "ch-cancel".to_string(),
+                source_id: "monitor:0x1".to_string(),
+                source_kind: "monitor".to_string(),
+                source_pid: None,
+                width: None,
+                height: None,
+                fps: 60,
+                content_mode: "motion".to_string(),
+                codec_pref: Some("auto".to_string()),
+                audio_mode: "none".to_string(),
+                estimated_uplink_kbps: None,
+                e2ee_key_index: Some(0),
+            },
+            None,
+            reserved,
+        )
+        .await;
+        assert!(res.is_err(), "cancelled pre-reserved start_native_share must reject");
+    }
+
+    #[test]
+    fn k3_signal_active_stop_immediately_sets_all_flags_and_wakes_slot() {
+        let s_flag = Arc::new(AtomicBool::new(false));
+        let v_flag = Arc::new(AtomicBool::new(false));
+        let a_flag = Arc::new(AtomicBool::new(false));
+        let slot: Arc<LatestFrameSlot<CapturedNv12Frame>> = Arc::new(LatestFrameSlot::new());
+
+        NATIVE_SHARE_ACTIVE_FAST.store(true, Ordering::Release);
+        {
+            let mut hk = active_stop_hooks().lock().expect("hooks lock");
+            hk.session_stop = Some(Arc::clone(&s_flag));
+            hk.video_stop = Some(Arc::clone(&v_flag));
+            hk.audio_stop = Some(Arc::clone(&a_flag));
+            hk.slot = Some(Arc::clone(&slot));
+        }
+
+        let slot_waiter = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || slot_waiter.recv_timeout(Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(20));
+
+        signal_active_stop_immediately();
+
+        assert!(s_flag.load(Ordering::Acquire));
+        assert!(v_flag.load(Ordering::Acquire));
+        assert!(a_flag.load(Ordering::Acquire));
+        assert!(slot.is_closed());
+        assert!(!is_native_share_active_fast());
+        assert!(matches!(waiter.join().expect("waiter"), FrameRecv::Closed));
+
+        if let Ok(mut hk) = active_stop_hooks().lock() {
+            *hk = ActiveStopHooks::default();
+        }
+    }
+
+    #[tokio::test]
+    async fn k2_native_audio_source_fast_path_zero_queue_does_not_block() {
+        let src = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
+            AUDIO_SAMPLE_RATE,
+            AUDIO_CHANNELS as u32,
+            0,
+        );
+        let silence = vec![0i16; AUDIO_FRAME_SAMPLES_PER_CH * (AUDIO_CHANNELS as usize)];
+        let af = AudioFrame {
+            data: Cow::Borrowed(&silence),
+            sample_rate: AUDIO_SAMPLE_RATE,
+            num_channels: AUDIO_CHANNELS as u32,
+            samples_per_channel: AUDIO_FRAME_SAMPLES_PER_CH as u32,
+        };
+        let res = tokio::time::timeout(Duration::from_millis(200), src.capture_frame(&af)).await;
+        assert!(
+            matches!(res, Ok(Ok(()))),
+            "queue_size_ms=0 fast path must succeed synchronously without blocking, got {res:?}"
+        );
+        src.clear_buffer();
+    }
+
+    #[test]
+    fn y1_compute_share_active_keeps_true_while_reconfiguring() {
+        assert!(compute_share_active(false, false, false));
+        assert!(!compute_share_active(false, true, false));
+        assert!(compute_share_active(false, true, true));
+        assert!(!compute_share_active(true, false, true));
+        assert!(!compute_share_active(true, true, true));
+    }
+
+    #[test]
+    fn watchdog_respects_owner_seen_rule1_and_voice_inactive_grace() {
+        let t0 = Instant::now();
+        // Rule 1: when canSubscribe=false never showed owner, NEVER fire owner_disconnected.
+        let mut wd_unseen = OwnerWatchdogState::new(false);
+        wd_unseen.on_owner_disconnected(t0);
+        assert_eq!(wd_unseen.evaluate(t0 + Duration::from_secs(10), false, true), None);
+
+        // When owner WAS seen, disconnecting starts 2.5s grace and cancels if owner returns.
+        let mut wd_seen = OwnerWatchdogState::new(true);
+        wd_seen.on_owner_disconnected(t0);
+        assert_eq!(wd_seen.evaluate(t0 + Duration::from_millis(1000), false, true), None);
+        // Owner reconnects within grace window.
+        assert_eq!(wd_seen.evaluate(t0 + Duration::from_millis(1500), true, true), None);
+        // Owner disconnects again and stays gone >= 2.5s.
+        wd_seen.on_owner_disconnected(t0 + Duration::from_secs(2));
+        assert_eq!(wd_seen.evaluate(t0 + Duration::from_secs(5), false, true), Some("owner_disconnected"));
+
+        // Voice session turning inactive triggers after 2s grace.
+        let mut wd_voice = OwnerWatchdogState::new(false);
+        assert_eq!(wd_voice.evaluate(t0, false, false), None);
+        assert_eq!(wd_voice.evaluate(t0 + Duration::from_millis(2100), false, false), Some("voice_ended"));
     }
 }

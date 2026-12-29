@@ -362,6 +362,11 @@ pub async fn set_voice_session_active(
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
     state.voice_session_active.store(active, std::sync::atomic::Ordering::Release);
+    if !active {
+        tauri::async_runtime::spawn(async {
+            crate::native_media::publisher::stop_native_share().await;
+        });
+    }
     if let Some(window) = tauri::Manager::get_webview_window(&state.app, "main") {
         let wt_active = state.watch_together_active.load(std::sync::atomic::Ordering::Acquire);
         let visible = window.is_visible().unwrap_or(true);
@@ -398,6 +403,7 @@ pub async fn set_watch_together_active(
 #[tauri::command]
 pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), VeilError> {
     info!("Leaving voice channel");
+    crate::native_media::publisher::stop_native_share().await;
     broadcast_voice_leave(&state).await;
     Ok(())
 }

@@ -4,6 +4,12 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.3] - 2026-12-29
+
+### Fixed
+- **Screen Share Reliability & Shutdown Overhaul (K1–K7, Y1–Y8, O1–O5):** Prioritized timeout-bounded `room.close()` on share shutdown, eliminated the `NativeAudioSource(..., 0)` audio lock/deadlock, moved COM/MFT initialization and teardown onto a single thread, guarded `start_share` with pre-HTTP `SHARE_GEN`, added a 3-layer Fail-Safe Watchdog (`voice_session_active` + `owner_seen`), synchronized live popover settings (`reconfiguring` + coalescing), preserved true `Kaynak` resolution/FPS, and restored PiP `screen-low` layer support.
+- **Camera Pipeline Reliability & Black Screen Fixes (K1–K6, Y1–Y5, O1–O4):** Disabled AV1 in E2EE rooms in favor of `VP9 HW → H.264 HW → VP8` (matching `livekit-client` `FrameCryptor` support), added `isCameraBusy` + `cameraGen` serialization and true `unpublishTrack` shutdown (removing the zombie muted publication trap), removed the invalid `'default'` `videoinput` constraint, fixed Settings camera preview hardware lock (`NotReadableError`), upgraded `ParticipantTile` with `mediaStreamTrack.id`-keyed re-attach, muted autoplay, and `opacity`-based `adaptiveStream` layout preservation, added single-attempt unexpected `onended` recovery, and added a 20 s cooldown to `EncryptionError` key refresh.
+
 ## [1.5.2] - 2026-12-29
 
 ### Fixed

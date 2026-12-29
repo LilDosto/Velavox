@@ -27,6 +27,8 @@
     label: string;
     kind: 'screen' | 'camera';
     isLocal: boolean;
+    isCompanionScreen: boolean;
+    ownerId: string | null;
     isSpeaking: boolean;
     priority: number;
     track: TrackType;
@@ -177,6 +179,8 @@
           label: name,
           kind: 'screen',
           isLocal,
+          isCompanionScreen: isCompanion,
+          ownerId: isCompanion ? ownerId : null,
           isSpeaking: speaking,
           // Ekran paylaşımı en yüksek öncelik (uzak > yerel)
           priority: isLocal ? 2 : 1,
@@ -195,6 +199,8 @@
           label: name,
           kind: 'camera',
           isLocal,
+          isCompanionScreen: false,
+          ownerId: null,
           isSpeaking: speaking,
           // Konuşan kamera > diğer uzak kameralar > yerel kamera
           priority: speaking && !isLocal ? 3 : !isLocal ? 4 : 5,
@@ -481,7 +487,43 @@
     }
   }
 
+  // Request on-demand `480p30` screen-low layer when PiP renders a remote native share (O4).
+  let pipLowOwnerId: string | null = null;
+  let pipLowKeepalive: ReturnType<typeof setInterval> | null = null;
+
+  function releasePipLowLayer() {
+    if (pipLowKeepalive) {
+      clearInterval(pipLowKeepalive);
+      pipLowKeepalive = null;
+    }
+    if (pipLowOwnerId) {
+      const id = pipLowOwnerId;
+      pipLowOwnerId = null;
+      void mediaStore.releaseScreenLowLayer(id);
+    }
+  }
+
+  $effect(() => {
+    const stream = visible ? activeStream : null;
+    const wantedOwner =
+      stream && stream.kind === 'screen' && !stream.isLocal && stream.isCompanionScreen && stream.ownerId
+        ? stream.ownerId
+        : null;
+    if (wantedOwner === pipLowOwnerId) return;
+    releasePipLowLayer();
+    if (wantedOwner) {
+      pipLowOwnerId = wantedOwner;
+      void mediaStore.requestScreenLowLayer(wantedOwner, '480p30');
+      pipLowKeepalive = setInterval(() => {
+        if (pipLowOwnerId === wantedOwner) {
+          void mediaStore.requestScreenLowLayer(wantedOwner, '480p30');
+        }
+      }, 20_000);
+    }
+  });
+
   onDestroy(() => {
+    releasePipLowLayer();
     cleanupDrag();
     detachVideo();
   });

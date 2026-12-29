@@ -287,6 +287,10 @@ impl WgcVideoCaptureSession {
         self.slot.recv_timeout(timeout)
     }
 
+    pub fn slot_close_handle(&self) -> Arc<LatestFrameSlot<CapturedNv12Frame>> {
+        Arc::clone(&self.slot)
+    }
+
     pub fn stats(&self) -> VideoCaptureStats {
         #[cfg(windows)]
         {
@@ -383,7 +387,7 @@ mod win_impl {
     // bits 4..=5: Nominal_Range (1 = 16..235 studio/video, 2 = 0..255 full)
     const CS_RGB_FULL_BT709: u32 = (1 << 2) | (2 << 4);
     const CS_NV12_VIDEO_BT709: u32 = (1 << 2) | (1 << 4);
-    const NV12_POOL_SIZE: usize = 3;
+    const NV12_POOL_SIZE: usize = 8;
 
     struct SharedStats {
         captured_frames: AtomicU64,
@@ -760,6 +764,7 @@ mod win_impl {
         context: ID3D11DeviceContext,
         winrt_device: IDirect3DDevice,
         processor: Arc<Mutex<Option<BgraToNv12Processor>>>,
+        callback_closed: Arc<Mutex<bool>>,
         stats: Arc<SharedStats>,
         is_stopped: bool,
     }
@@ -832,6 +837,7 @@ mod win_impl {
                 .ok();
 
             let processor: Arc<Mutex<Option<BgraToNv12Processor>>> = Arc::new(Mutex::new(None));
+            let callback_closed: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
             let start_instant = Instant::now();
             let min_interval = Duration::from_secs_f64(1.0 / (config.max_fps.clamp(1, 120) as f64));
             let last_size = Arc::new(Mutex::new(safe_size));
@@ -845,6 +851,7 @@ mod win_impl {
             let cb_context = SendCom(context.clone());
             let cb_winrt = SendCom(winrt_device.clone());
             let cb_processor = Arc::clone(&processor);
+            let cb_closed = Arc::clone(&callback_closed);
             let cb_slot = Arc::clone(&slot);
             let cb_stats = Arc::clone(&stats);
             let max_w = config.max_width;
@@ -856,12 +863,16 @@ mod win_impl {
                     Direct3D11CaptureFramePool,
                     windows::core::IInspectable,
                 >::new(move |sender, _| {
+                    // Serialize against shutdown() so WinRT callbacks never touch torn-down D3D11 objects.
+                    let Ok(closed_guard) = cb_closed.lock() else {
+                        return Ok(());
+                    };
+                    if *closed_guard || cb_slot.is_closed() {
+                        return Ok(());
+                    }
                     let cb_device_ref = &cb_device;
                     let cb_context_ref = &cb_context;
                     let cb_winrt_ref = &cb_winrt;
-                    if cb_slot.is_closed() {
-                        return Ok(());
-                    }
                     let Some(pool_ref) = sender.as_ref() else {
                         return Ok(());
                     };
@@ -877,21 +888,27 @@ mod win_impl {
                     }
 
                     // Recreate pool seamlessly when window/monitor size changes.
-                    let mut resized = false;
-                    if let Ok(mut prev) = last_size.lock() {
-                        if prev.Width != content_size.Width || prev.Height != content_size.Height {
-                            *prev = content_size;
-                            resized = true;
+                    // Must drop the active frame BEFORE Recreate, and only commit `last_size` on Ok.
+                    let size_changed = last_size
+                        .lock()
+                        .map(|prev| prev.Width != content_size.Width || prev.Height != content_size.Height)
+                        .unwrap_or(false);
+                    if size_changed {
+                        drop(frame);
+                        if pool_ref
+                            .Recreate(
+                                &cb_winrt_ref.0,
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                2,
+                                content_size,
+                            )
+                            .is_ok()
+                        {
+                            if let Ok(mut prev) = last_size.lock() {
+                                *prev = content_size;
+                            }
+                            cb_stats.resize_count.fetch_add(1, Ordering::Relaxed);
                         }
-                    }
-                    if resized {
-                        let _ = pool_ref.Recreate(
-                            &cb_winrt_ref.0,
-                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                            2,
-                            content_size,
-                        );
-                        cb_stats.resize_count.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
                     }
 
@@ -980,6 +997,7 @@ mod win_impl {
                 context,
                 winrt_device,
                 processor,
+                callback_closed,
                 stats,
                 is_stopped: false,
             })
@@ -1001,6 +1019,10 @@ mod win_impl {
                 return;
             }
             self.is_stopped = true;
+            // Wait for any in-flight FrameArrived callback to exit before tearing down D3D11/WinRT.
+            if let Ok(mut closed) = self.callback_closed.lock() {
+                *closed = true;
+            }
             if let Some(tok) = self.frame_token.take() {
                 let _ = self.pool.RemoveFrameArrived(tok);
             }
