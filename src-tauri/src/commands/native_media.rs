@@ -4,8 +4,9 @@ use tauri::State;
 
 use crate::commands::media::fetch_screen_publisher_token_and_key;
 use crate::native_media::publisher::{
-    get_native_share_status, set_native_share_secondary_layer, start_native_share,
-    stop_native_share, update_native_share_e2ee_key, NativeShareRequest, NativeShareStatus,
+    get_native_share_status, request_native_share_keyframe, set_native_share_secondary_layer,
+    start_native_share, stop_native_share, update_native_share_e2ee_key,
+    update_native_share_settings, NativeShareRequest, NativeShareSettingsUpdate, NativeShareStatus,
     SecondaryLayerRequest,
 };
 use crate::native_media::sources::{
@@ -40,11 +41,25 @@ pub async fn native_media_release_preview_resources() -> Result<(), String> {
 #[tauri::command]
 pub async fn native_media_start_share(
     input: NativeShareRequest,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<NativeShareStatus, String> {
     let (livekit_url, token, e2ee_key, mls_epoch) =
         fetch_screen_publisher_token_and_key(&state, &input.channel_id).await?;
-    start_native_share(livekit_url, token, e2ee_key, mls_epoch, input).await
+    start_native_share(livekit_url, token, e2ee_key, mls_epoch, input, Some(app)).await
+}
+
+#[tauri::command]
+pub async fn native_media_update_share_settings(
+    input: NativeShareSettingsUpdate,
+) -> Result<NativeShareStatus, String> {
+    update_native_share_settings(input).await
+}
+
+#[tauri::command]
+pub async fn native_media_request_keyframe() -> Result<(), String> {
+    request_native_share_keyframe().await;
+    Ok(())
 }
 
 #[tauri::command]

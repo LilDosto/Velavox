@@ -16,7 +16,11 @@
   import ScreenShareQualityPopover from '$lib/components/media/ScreenShareQualityPopover.svelte';
   import SoundboardPopover from '$lib/components/media/SoundboardPopover.svelte';
   import ConnectionStatsPopover from '$lib/components/media/ConnectionStatsPopover.svelte';
-  import { loadScreenShareQuality, type ScreenShareQuality } from '$lib/utils/screenShareQuality';
+  import {
+    loadScreenShareQuality,
+    SCREEN_SHARE_QUALITY_EVENT,
+    type ScreenShareQuality,
+  } from '$lib/utils/screenShareQuality';
 
   type MenuKind = 'mic' | 'output' | 'camera' | 'noise' | 'screen' | 'soundboard' | 'stats' | null;
 
@@ -124,12 +128,15 @@
       openMenu = null;
     };
     const onSettingsUpdated = () => { void loadDevices(); };
+    const onScreenQualityChanged = () => { screenQuality = loadScreenShareQuality(); };
     window.addEventListener('keydown', onKey);
     window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
+    window.addEventListener(SCREEN_SHARE_QUALITY_EVENT, onScreenQualityChanged);
     document.addEventListener('mousedown', onPointerDown, true);
     return () => {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
+      window.removeEventListener(SCREEN_SHARE_QUALITY_EVENT, onScreenQualityChanged);
       document.removeEventListener('mousedown', onPointerDown, true);
     };
   });
@@ -354,6 +361,8 @@
               open={openMenu === 'screen'}
               quality={screenQuality}
               anchor={screenAnchor}
+              sourceKind={media.selectedNativeSource?.kind ?? null}
+              sourceResolutionHint={media.selectedNativeSource && media.selectedNativeSource.width > 0 && media.selectedNativeSource.height > 0 ? `${media.selectedNativeSource.width}×${media.selectedNativeSource.height}` : null}
               onchange={(q) => void updateScreenQuality(q)}
             />
           </div>

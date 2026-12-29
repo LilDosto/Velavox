@@ -454,6 +454,12 @@
           }
           if (!isLocal) {
             applyVideoPlayoutDelayHint(track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
+            if (isScreenPublisherIdentity(p.identity)) {
+              const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
+              if (ownerId) {
+                void mediaStore.requestScreenKeyframe(ownerId);
+              }
+            }
           }
         }
         // Video-only element: keep muted unconditionally so autoplay never blocks;

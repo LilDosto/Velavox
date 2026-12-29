@@ -3,19 +3,29 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { portal } from '$lib/actions/portal';
   import {
+    UI_SCREEN_SHARE_FPS,
+    type CaptureSourceKind,
     type ScreenShareQuality,
     type ScreenShareResolution,
-    type ScreenShareFps,
   } from '$lib/utils/screenShareQuality';
 
   interface Props {
     open: boolean;
     quality: ScreenShareQuality;
     anchor?: HTMLElement | null;
+    sourceKind?: CaptureSourceKind | null;
+    sourceResolutionHint?: string | null;
     onchange: (quality: ScreenShareQuality) => void;
   }
 
-  let { open, quality, anchor = null, onchange }: Props = $props();
+  let {
+    open,
+    quality,
+    anchor = null,
+    sourceKind = null,
+    sourceResolutionHint = null,
+    onchange,
+  }: Props = $props();
 
   const RESOLUTIONS: Array<{ value: ScreenShareResolution; label: string }> = [
     { value: '480p', label: '480p' },
@@ -23,7 +33,12 @@
     { value: '1080p', label: '1080p' },
     { value: 'source', label: 'Kaynak' },
   ];
-  const FPS: ScreenShareFps[] = [15, 30, 60];
+
+  const audioHint = $derived(
+    sourceKind === 'window'
+      ? 'Yalnızca uygulama sesi'
+      : 'Sistem sesi • 48 kHz'
+  );
 
   let popEl = $state<HTMLDivElement | null>(null);
   let popStyle = $state('');
@@ -67,7 +82,12 @@
       <span>Yayın Kalitesi</span>
     </div>
 
-    <div class="ssq-label">Çözünürlük</div>
+    <div class="ssq-label">
+      Çözünürlük
+      {#if quality.resolution === 'source' && sourceResolutionHint}
+        <span class="ssq-res-hint">· {sourceResolutionHint}</span>
+      {/if}
+    </div>
     <div class="ssq-seg">
       {#each RESOLUTIONS as opt (opt.value)}
         <button
@@ -83,8 +103,8 @@
     </div>
 
     <div class="ssq-label">Kare Hızı</div>
-    <div class="ssq-seg three">
-      {#each FPS as fps (fps)}
+    <div class="ssq-seg two">
+      {#each UI_SCREEN_SHARE_FPS as fps (fps)}
         <button
           type="button"
           class="ssq-seg-btn"
@@ -97,42 +117,6 @@
       {/each}
     </div>
 
-    <div class="ssq-label">İçerik Modu</div>
-    <div class="ssq-seg two">
-      <button
-        type="button"
-        class="ssq-seg-btn"
-        class:active={(quality.contentHint ?? 'motion') === 'motion'}
-        aria-pressed={(quality.contentHint ?? 'motion') === 'motion'}
-        onclick={() => patch({ contentHint: 'motion' })}
-      >
-        Oyun / Akıcı
-      </button>
-      <button
-        type="button"
-        class="ssq-seg-btn"
-        class:active={quality.contentHint === 'detail'}
-        aria-pressed={quality.contentHint === 'detail'}
-        onclick={() => patch({ contentHint: 'detail' })}
-      >
-        Masaüstü / Net Yazı
-      </button>
-    </div>
-
-    <button
-      type="button"
-      class="ssq-audio"
-      role="switch"
-      aria-checked={quality.adaptive !== false}
-      onclick={() => patch({ adaptive: !(quality.adaptive !== false) })}
-    >
-      <span class="ssq-audio-text">
-        <span class="ssq-audio-label">Hatta Uyumlu (Otomatik)</span>
-        <span class="ssq-audio-hint">Düşük hızda donmayı önler</span>
-      </span>
-      <span class="ssq-switch" class:on={quality.adaptive !== false}><span class="ssq-knob"></span></span>
-    </button>
-
     <button
       type="button"
       class="ssq-audio"
@@ -141,8 +125,8 @@
       onclick={() => patch({ audio: !quality.audio })}
     >
       <span class="ssq-audio-text">
-        <span class="ssq-audio-label">Sistem Sesi</span>
-        <span class="ssq-audio-hint">Stereo • 48 kHz</span>
+        <span class="ssq-audio-label">Sesi Paylaş</span>
+        <span class="ssq-audio-hint">{audioHint}</span>
       </span>
       <span class="ssq-switch" class:on={quality.audio}><span class="ssq-knob"></span></span>
     </button>
@@ -182,6 +166,13 @@
     color: #9ca3af;
     padding: 0 2px;
     margin-top: 4px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .ssq-res-hint {
+    font-weight: 500;
+    color: #6ee7b7;
   }
   .ssq-seg {
     display: grid;
@@ -193,9 +184,6 @@
     border-radius: 8px;
     box-sizing: border-box;
     overflow: hidden;
-  }
-  .ssq-seg.three {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .ssq-seg.two {
     grid-template-columns: repeat(2, minmax(0, 1fr));

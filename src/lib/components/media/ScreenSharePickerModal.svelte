@@ -9,13 +9,10 @@
     saveScreenShareQuality,
     resolveAudioModeForSource,
     resolutionToCapture,
+    UI_SCREEN_SHARE_FPS,
     type CaptureSourceKind,
     type NativeCaptureSelection,
     type NativeCaptureSource,
-    type NativeMediaCapabilities,
-    type ScreenShareAudioMode,
-    type ScreenShareCodecPref,
-    type ScreenShareFps,
     type ScreenShareQuality,
     type ScreenShareResolution,
   } from '$lib/utils/screenShareQuality';
@@ -26,13 +23,6 @@
     { value: '1080p', label: '1080p' },
     { value: 'source', label: 'Kaynak' },
   ];
-  const FPS_OPTIONS: ScreenShareFps[] = [15, 30, 60];
-  const CODEC_OPTIONS: Array<{ value: ScreenShareCodecPref; label: string }> = [
-    { value: 'auto', label: 'Otomatik' },
-    { value: 'av1', label: 'AV1' },
-    { value: 'vp9', label: 'VP9' },
-    { value: 'h264', label: 'H.264' },
-  ];
 
   let overlayEl = $state<HTMLDivElement | null>(null);
   let overlayMouseDown = false;
@@ -41,8 +31,6 @@
   let loadError = $state<string | null>(null);
   let monitors = $state<NativeCaptureSource[]>([]);
   let windows = $state<NativeCaptureSource[]>([]);
-  let caps = $state<NativeMediaCapabilities | null>(null);
-  let wgcSupported = $state(false);
   let processLoopbackSupported = $state(true);
   let selectedId = $state<string | null>(null);
   let quality = $state<ScreenShareQuality>(loadScreenShareQuality());
@@ -54,25 +42,19 @@
   const selectedSource = $derived(
     [...windows, ...monitors].find((s) => s.id === selectedId) ?? null
   );
-  const effectiveAudioMode = $derived<ScreenShareAudioMode>(
-    resolveAudioModeForSource(selectedSource?.kind ?? activeTab, quality)
+  const activeSourceKind = $derived<CaptureSourceKind>(selectedSource?.kind ?? activeTab);
+  const sourceDimsHint = $derived(
+    selectedSource && selectedSource.width > 0 && selectedSource.height > 0
+      ? `${selectedSource.width}×${selectedSource.height}`
+      : null
   );
-  const hwCapBadge = $derived.by(() => {
-    const parts: string[] = [];
-    if (caps?.hw_encoders?.av1?.length) parts.push('AV1 HW');
-    else if (caps?.hw_encoders?.vp9?.length) parts.push('VP9 HW');
-    else if (caps?.hw_encoders?.h264?.length) parts.push('H.264 HW');
-    if (wgcSupported || caps?.wgc_supported) parts.push('WGC');
-    return parts.join(' · ');
-  });
-
-  function hasHwCodec(codec: ScreenShareCodecPref): boolean {
-    if (!caps?.hw_encoders) return false;
-    if (codec === 'av1') return caps.hw_encoders.av1.length > 0;
-    if (codec === 'vp9') return caps.hw_encoders.vp9.length > 0;
-    if (codec === 'h264') return caps.hw_encoders.h264.length > 0;
-    return false;
-  }
+  const audioHint = $derived(
+    activeSourceKind === 'window'
+      ? processLoopbackSupported
+        ? 'Yalnızca bu uygulamanın sesi'
+        : 'Sistem sesi (izolasyon desteklenmiyor)'
+      : 'Sistem sesi (Velavox hariç)'
+  );
 
   function releasePreviews() {
     if (cleanedUp) return;
@@ -94,16 +76,6 @@
     saveScreenShareQuality(next);
   }
 
-  function selectAudioMode(mode: ScreenShareAudioMode) {
-    const targetKind = selectedSource?.kind ?? activeTab;
-    if (targetKind === 'window') {
-      patchQuality({ windowAudioMode: mode, audio: mode !== 'none' });
-    } else {
-      const m = mode === 'none' ? 'none' : 'system';
-      patchQuality({ monitorAudioMode: m, audio: m !== 'none' });
-    }
-  }
-
   function selectTab(tab: CaptureSourceKind) {
     activeTab = tab;
     const list = tab === 'window' ? windows : monitors;
@@ -122,17 +94,12 @@
     loading = true;
     loadError = null;
     try {
-      const [sourceList, probedCaps] = await Promise.all([
-        nativeMediaApi.listSources(true),
-        caps ? Promise.resolve(caps) : nativeMediaApi.probeCapabilities().catch(() => null),
-      ]);
+      const sourceList = await nativeMediaApi.listSources(true);
       if (cleanedUp || myGen !== fetchGen) return;
 
       monitors = sourceList.monitors;
       windows = sourceList.windows;
-      wgcSupported = sourceList.wgc_supported;
       processLoopbackSupported = sourceList.process_loopback_supported;
-      if (probedCaps) caps = probedCaps;
 
       if (autoPickTab) {
         activeTab = windows.length > 0 ? 'window' : 'monitor';
@@ -242,9 +209,6 @@
           <h2 class="ssp-title">Ekran Paylaşımı</h2>
           <p class="ssp-subtitle">Paylaşacağın pencereyi veya ekranı seç</p>
         </div>
-        {#if hwCapBadge}
-          <span class="ssp-hw-badge">{hwCapBadge}</span>
-        {/if}
       </div>
       <div class="ssp-header-actions">
         <button
@@ -384,9 +348,14 @@
     </div>
 
     <section class="ssp-settings" aria-label="Yayın ayarları">
-      <div class="ssp-setting-row">
-        <div class="ssp-setting-group">
-          <span class="ssp-label">Çözünürlük</span>
+      <div class="ssp-compact-bar">
+        <div class="ssp-setting-group ssp-grow-res">
+          <span class="ssp-label">
+            Çözünürlük
+            {#if quality.resolution === 'source' && sourceDimsHint}
+              <span class="ssp-source-hint">· {sourceDimsHint}</span>
+            {/if}
+          </span>
           <div class="ssp-seg four">
             {#each RESOLUTIONS as opt (opt.value)}
               <button
@@ -402,10 +371,10 @@
           </div>
         </div>
 
-        <div class="ssp-setting-group">
+        <div class="ssp-setting-group ssp-fps-group">
           <span class="ssp-label">Kare Hızı</span>
-          <div class="ssp-seg three">
-            {#each FPS_OPTIONS as fps (fps)}
+          <div class="ssp-seg two">
+            {#each UI_SCREEN_SHARE_FPS as fps (fps)}
               <button
                 type="button"
                 class="ssp-seg-btn"
@@ -418,113 +387,22 @@
             {/each}
           </div>
         </div>
-      </div>
 
-      <div class="ssp-setting-row">
-        <div class="ssp-setting-group">
-          <span class="ssp-label">İçerik Modu</span>
-          <div class="ssp-seg two">
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={(quality.contentHint ?? 'motion') === 'motion'}
-              aria-pressed={(quality.contentHint ?? 'motion') === 'motion'}
-              onclick={() => patchQuality({ contentHint: 'motion' })}
-            >
-              Oyun / Akıcı
-            </button>
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={quality.contentHint === 'detail'}
-              aria-pressed={quality.contentHint === 'detail'}
-              onclick={() => patchQuality({ contentHint: 'detail' })}
-            >
-              Masaüstü / Net Yazı
-            </button>
-          </div>
-        </div>
-
-        <div class="ssp-setting-group">
-          <span class="ssp-label">Codec</span>
-          <div class="ssp-seg four">
-            {#each CODEC_OPTIONS as opt (opt.value)}
-              <button
-                type="button"
-                class="ssp-seg-btn"
-                class:active={(quality.codec ?? 'auto') === opt.value}
-                aria-pressed={(quality.codec ?? 'auto') === opt.value}
-                onclick={() => patchQuality({ codec: opt.value })}
-              >
-                <span>{opt.label}</span>
-                {#if opt.value !== 'auto' && hasHwCodec(opt.value)}
-                  <span class="ssp-hw-dot" title="Donanım hızlandırmalı">HW</span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        </div>
-      </div>
-
-      <div class="ssp-setting-group">
-        <span class="ssp-label">
-          Ses Kaynağı
-          {#if (selectedSource?.kind ?? activeTab) === 'window' && !processLoopbackSupported}
-            <span class="ssp-label-note">(Bu Windows sürümünde uygulama izolasyonu yok)</span>
-          {/if}
-        </span>
-        {#if (selectedSource?.kind ?? activeTab) === 'window'}
-          <div class="ssp-seg three">
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={effectiveAudioMode === 'app'}
-              aria-pressed={effectiveAudioMode === 'app'}
-              onclick={() => selectAudioMode('app')}
-            >
-              Yalnızca bu uygulamanın sesi
-            </button>
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={effectiveAudioMode === 'system'}
-              aria-pressed={effectiveAudioMode === 'system'}
-              onclick={() => selectAudioMode('system')}
-            >
-              Sistem sesi
-            </button>
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={effectiveAudioMode === 'none'}
-              aria-pressed={effectiveAudioMode === 'none'}
-              onclick={() => selectAudioMode('none')}
-            >
-              Sessiz
-            </button>
-          </div>
-        {:else}
-          <div class="ssp-seg two">
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={effectiveAudioMode === 'system'}
-              aria-pressed={effectiveAudioMode === 'system'}
-              onclick={() => selectAudioMode('system')}
-            >
-              Sistem sesi
-            </button>
-            <button
-              type="button"
-              class="ssp-seg-btn"
-              class:active={effectiveAudioMode === 'none'}
-              aria-pressed={effectiveAudioMode === 'none'}
-              onclick={() => selectAudioMode('none')}
-            >
-              Sessiz
-            </button>
-          </div>
-        {/if}
+        <button
+          type="button"
+          class="ssp-audio-toggle"
+          role="switch"
+          aria-checked={quality.audio}
+          onclick={() => patchQuality({ audio: !quality.audio })}
+        >
+          <span class="ssp-audio-text">
+            <span class="ssp-audio-title">Sesi Paylaş</span>
+            <span class="ssp-audio-sub">{audioHint}</span>
+          </span>
+          <span class="ssp-switch" class:on={quality.audio}>
+            <span class="ssp-knob"></span>
+          </span>
+        </button>
       </div>
     </section>
 
@@ -533,7 +411,11 @@
         {#if selectedSource}
           <span class="ssp-summary-title" title={selectedSource.title}>{selectedSource.title}</span>
           <span class="ssp-summary-meta">
-            {quality.resolution === 'source' ? 'Kaynak' : quality.resolution} · {quality.fps} FPS · {quality.contentHint === 'detail' ? 'Net Yazı' : 'Akıcı'}
+            {quality.resolution === 'source'
+              ? sourceDimsHint
+                ? `Kaynak (${sourceDimsHint})`
+                : 'Kaynak'
+              : quality.resolution} · {quality.fps === 60 ? 60 : 30} FPS · {quality.audio ? 'Sesli' : 'Sessiz'}
           </span>
         {:else}
           <span class="ssp-summary-meta">Bir pencere veya ekran seç</span>
@@ -626,18 +508,6 @@
     color: #9ca3af;
   }
 
-  .ssp-hw-badge {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    padding: 4px 8px;
-    border-radius: 999px;
-    background: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.35);
-    color: #6ee7b7;
-    white-space: nowrap;
-  }
-
   .ssp-header-actions {
     display: flex;
     align-items: center;
@@ -719,8 +589,8 @@
 
   .ssp-grid-area {
     flex: 1 1 auto;
-    min-height: 190px;
-    max-height: 340px;
+    min-height: 220px;
+    max-height: 440px;
     overflow-y: auto;
     padding: 14px 20px;
   }
@@ -880,16 +750,22 @@
   .ssp-settings {
     border-top: 1px solid #1f2633;
     background: #0f131b;
-    padding: 14px 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    padding: 12px 20px;
   }
 
-  .ssp-setting-row {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
+  .ssp-compact-bar {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .ssp-grow-res {
+    flex: 1.35 1 230px;
+  }
+
+  .ssp-fps-group {
+    flex: 0.8 1 140px;
   }
 
   .ssp-setting-group {
@@ -905,12 +781,85 @@
     color: #9ca3af;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
   }
 
-  .ssp-label-note {
+  .ssp-source-hint {
     font-weight: 500;
-    color: #f59e0b;
+    color: #6ee7b7;
+  }
+
+  .ssp-audio-toggle {
+    flex: 1 1 200px;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 9px;
+    border: 1px solid #1e2532;
+    background: #0a0d13;
+    color: #e5e7eb;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+  }
+
+  .ssp-audio-toggle:hover {
+    border-color: #334155;
+    background: #131823;
+  }
+
+  .ssp-audio-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.2;
+  }
+
+  .ssp-audio-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #f3f4f6;
+    white-space: nowrap;
+  }
+
+  .ssp-audio-sub {
+    font-size: 10px;
+    color: #9ca3af;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ssp-switch {
+    width: 32px;
+    height: 18px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    background: #272e3b;
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    box-sizing: border-box;
+    transition: background-color 0.15s ease;
+  }
+
+  .ssp-switch.on {
+    background: #10b981;
+  }
+
+  .ssp-knob {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #ffffff;
+    transition: transform 0.15s ease;
+  }
+
+  .ssp-switch.on .ssp-knob {
+    transform: translateX(14px);
   }
 
   .ssp-seg {
@@ -923,7 +872,6 @@
   }
 
   .ssp-seg.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ssp-seg.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ssp-seg.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
   .ssp-seg-btn {
@@ -955,15 +903,6 @@
     background: rgba(16, 185, 129, 0.16);
     border-color: rgba(16, 185, 129, 0.55);
     color: #ffffff;
-  }
-
-  .ssp-hw-dot {
-    font-size: 9px;
-    font-weight: 700;
-    padding: 1px 4px;
-    border-radius: 4px;
-    background: rgba(16, 185, 129, 0.22);
-    color: #6ee7b7;
   }
 
   .ssp-footer {
@@ -1038,11 +977,5 @@
   .ssp-btn-primary:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-
-  @media (max-width: 640px) {
-    .ssp-setting-row {
-      grid-template-columns: 1fr;
-    }
   }
 </style>

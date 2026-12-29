@@ -270,6 +270,9 @@ vi.mock('livekit-client', () => ({
 }));
 
 vi.mock('$lib/api/tauri', () => ({
+  nativeMediaApi: {
+    stopShare: vi.fn(async () => undefined),
+  },
   settingsApi: {
     get: vi.fn(async () => ({
       inputDeviceId: testState.savedInputDeviceId,

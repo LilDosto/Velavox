@@ -2,6 +2,8 @@ import type { HardwareVideoCodecCaps, VideoCodecId } from './bppEngine';
 
 export type ScreenShareResolution = '480p' | '720p' | '1080p' | 'source';
 export type ScreenShareFps = 15 | 30 | 60;
+export const UI_SCREEN_SHARE_FPS: Array<30 | 60> = [30, 60];
+export const SCREEN_SHARE_QUALITY_EVENT = 'velavox:screen-quality-changed';
 export type ScreenShareContentHint = 'motion' | 'detail';
 export type ScreenShareCodecPref = 'auto' | 'av1' | 'vp9' | 'h264' | 'vp8';
 export type ScreenShareAudioMode = 'app' | 'system' | 'none';
@@ -127,16 +129,15 @@ function normalizeMonitorAudioMode(raw: unknown, legacyAudio?: boolean): 'system
 
 /**
  * Resolve the effective audio mode for the chosen source kind:
- * windows default to app-only process loopback ('app'), monitors default to 'system'.
+ * single `audio` toggle maps windows -> app-only process loopback ('app'),
+ * monitors -> 'system' (excluding Velavox itself), off -> 'none'.
  */
 export function resolveAudioModeForSource(
   kind: CaptureSourceKind,
   quality?: Partial<Pick<ScreenShareQuality, 'windowAudioMode' | 'monitorAudioMode' | 'audio'>>,
 ): ScreenShareAudioMode {
-  if (kind === 'window') {
-    return normalizeWindowAudioMode(quality?.windowAudioMode, quality?.audio);
-  }
-  return normalizeMonitorAudioMode(quality?.monitorAudioMode, quality?.audio);
+  if (quality?.audio === false) return 'none';
+  return kind === 'window' ? 'app' : 'system';
 }
 
 function normalizeCodec(raw: unknown): ScreenShareCodecPref {
@@ -197,10 +198,8 @@ function normalizeResolution(raw: unknown): ScreenShareResolution {
 }
 
 function normalizeFps(raw: unknown): ScreenShareFps {
-  if (raw === 15 || raw === 30 || raw === 60) {
-    return raw;
-  }
-  return DEFAULT_SCREEN_SHARE_QUALITY.fps;
+  if (raw === 60) return 60;
+  return 30;
 }
 
 export function loadScreenShareQuality(): ScreenShareQuality {
@@ -231,20 +230,22 @@ export function loadScreenShareQuality(): ScreenShareQuality {
 export function saveScreenShareQuality(quality: ScreenShareQuality): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    const windowAudioMode = normalizeWindowAudioMode(quality.windowAudioMode, quality.audio);
-    const monitorAudioMode = normalizeMonitorAudioMode(quality.monitorAudioMode, quality.audio);
+    const audioEnabled = quality.audio !== false;
     const normalized: ScreenShareQuality = {
       resolution: normalizeResolution(quality.resolution),
       fps: normalizeFps(quality.fps),
       contentHint: effectiveContentHint(quality),
-      audio: quality.audio !== false,
+      audio: audioEnabled,
       adaptive: quality.adaptive !== false,
       codec: normalizeCodec(quality.codec),
       simulcast: quality.simulcast === true,
-      windowAudioMode,
-      monitorAudioMode,
+      windowAudioMode: audioEnabled ? 'app' : 'none',
+      monitorAudioMode: audioEnabled ? 'system' : 'none',
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SCREEN_SHARE_QUALITY_EVENT, { detail: normalized }));
+    }
   } catch { /* storage may be unavailable */ }
 }
 
@@ -264,7 +265,7 @@ export function screenShareMaxBitrate(
   fps: ScreenShareFps
 ): number {
   if (resolution === 'source') {
-    return fps >= 60 ? 12_000_000 : fps >= 30 ? 6_500_000 : 2_800_000;
+    return fps >= 60 ? 14_000_000 : fps >= 30 ? 8_500_000 : 3_500_000;
   }
   if (resolution === '1080p') {
     return fps >= 60 ? 8_000_000 : fps >= 30 ? 5_000_000 : 2_200_000;

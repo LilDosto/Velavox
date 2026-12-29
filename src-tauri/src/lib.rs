@@ -492,6 +492,7 @@ pub fn run() {
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_secs(3),
                                         async {
+                                            crate::native_media::publisher::stop_native_share().await;
                                             crate::commands::media::broadcast_voice_leave(&state).await;
                                             crate::commands::activity::flush_and_shutdown(&state).await;
                                             let _ = crate::commands::social::broadcast_presence_inner(
@@ -614,6 +615,8 @@ pub fn run() {
             native_media_cmd::native_media_release_preview_resources,
             native_media_cmd::native_media_start_share,
             native_media_cmd::native_media_stop_share,
+            native_media_cmd::native_media_update_share_settings,
+            native_media_cmd::native_media_request_keyframe,
             native_media_cmd::native_media_update_e2ee_key,
             native_media_cmd::native_media_get_share_status,
             native_media_cmd::native_media_set_secondary_layer,
@@ -741,8 +744,22 @@ pub fn run() {
             translate::translate_text,
             media_cards::fetch_media_card,
         ])
-        .run(tauri::generate_context!())
-        .expect("Velavox: fatal error while running application");
+        .build(tauri::generate_context!())
+        .expect("Velavox: fatal error while building application")
+        .run(|_app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        crate::native_media::publisher::stop_native_share(),
+                    )
+                    .await;
+                });
+            }
+        });
 }
 
 /// Hint WebView2 to release V8/Blink/GPU caches while hidden in the tray

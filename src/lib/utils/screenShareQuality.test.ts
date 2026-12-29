@@ -133,7 +133,8 @@ describe('screenShareQuality', () => {
     expect(screenShareMaxBitrate('720p', 60)).toBe(4_200_000);
     expect(screenShareMaxBitrate('1080p', 30)).toBe(5_000_000);
     expect(screenShareMaxBitrate('1080p', 60)).toBe(8_000_000);
-    expect(screenShareMaxBitrate('source', 60)).toBe(12_000_000);
+    expect(screenShareMaxBitrate('source', 30)).toBe(8_500_000);
+    expect(screenShareMaxBitrate('source', 60)).toBe(14_000_000);
     expect(qualityLabel({ ...DEFAULT_SCREEN_SHARE_QUALITY, resolution: 'source', fps: 15 })).toBe('Kaynak • 15 FPS');
   });
 
@@ -211,7 +212,21 @@ describe('screenShareQuality', () => {
       expect(resolveAudioModeForSource('window', {})).toBe('app');
       expect(resolveAudioModeForSource('monitor', {})).toBe('system');
       expect(resolveAudioModeForSource('window', { audio: false })).toBe('none');
-      expect(resolveAudioModeForSource('monitor', { windowAudioMode: 'app' })).toBe('system');
+      expect(resolveAudioModeForSource('monitor', { audio: false })).toBe('none');
+      expect(resolveAudioModeForSource('monitor', { audio: true })).toBe('system');
+
+      // Legacy 15 FPS migrates cleanly to 30 FPS for the simplified picker/popover UI.
+      saveScreenShareQuality({
+        ...DEFAULT_SCREEN_SHARE_QUALITY,
+        resolution: 'source',
+        fps: 15,
+        audio: false,
+      });
+      const migrated = loadScreenShareQuality();
+      expect(migrated.fps).toBe(30);
+      expect(migrated.audio).toBe(false);
+      expect(migrated.windowAudioMode).toBe('none');
+      expect(migrated.monitorAudioMode).toBe('none');
 
       saveScreenShareQuality({
         ...DEFAULT_SCREEN_SHARE_QUALITY,
@@ -219,16 +234,16 @@ describe('screenShareQuality', () => {
         fps: 60,
         contentHint: 'detail',
         codec: 'av1',
-        windowAudioMode: 'app',
-        monitorAudioMode: 'none',
+        audio: true,
       });
       const loaded = loadScreenShareQuality();
       expect(loaded.resolution).toBe('source');
       expect(loaded.fps).toBe(60);
       expect(loaded.contentHint).toBe('detail');
       expect(loaded.codec).toBe('av1');
+      expect(loaded.audio).toBe(true);
       expect(loaded.windowAudioMode).toBe('app');
-      expect(loaded.monitorAudioMode).toBe('none');
+      expect(loaded.monitorAudioMode).toBe('system');
     } finally {
       Object.defineProperty(globalThis, 'localStorage', {
         configurable: true,

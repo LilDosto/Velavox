@@ -225,6 +225,9 @@ vi.mock('$lib/stores/auth', () => ({
 }));
 
 vi.mock('$lib/api/tauri', () => ({
+  nativeMediaApi: {
+    stopShare: vi.fn(async () => undefined),
+  },
   settingsApi: {
     get: vi.fn(async () => ({
       soundCalls: true,

@@ -37,6 +37,23 @@ const mocks = vi.hoisted(() => {
         }),
     ),
     stopShare: vi.fn(async () => undefined),
+    updateShareSettings: vi.fn(async () => ({
+      active: true,
+      channelId: 'ch-live-upd',
+      sourceId: 'monitor:1',
+      codec: 'h264',
+      encoderName: 'Intel HW H264',
+      zeroCopyD3d11: true,
+      audioBackend: 'process_loopback_system_no_self',
+      width: 2560,
+      height: 1440,
+      fps: 60,
+      bitrateKbps: 10000,
+      framesEncoded: 10,
+      keyframesSent: 2,
+      e2eeEpoch: 1,
+    })),
+    requestKeyframe: vi.fn(async () => undefined),
     updateE2eeKey: vi.fn(async () => undefined),
     setSecondaryLayer: vi.fn(async () => ({
       active: true,
@@ -352,7 +369,7 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
         audioMode: 'app',
       },
     });
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     expect(mocks.getLastRoom()?.localParticipant.createScreenTracks).not.toHaveBeenCalled();
 
     await mediaStore.leaveVoice();
@@ -524,7 +541,7 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
         audioMode: 'none',
       },
     });
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     mocks.resolveNativeStartShare({
       active: true,
       channelId: 'ch-e2ee-rot',
@@ -648,7 +665,7 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
         audioMode: 'none',
       },
     });
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     mocks.resolveNativeStartShare({
       active: true,
       channelId: 'ch-sec-sig',
@@ -751,5 +768,125 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     await expect(joinPromise).rejects.toThrow('livekit handshake failed');
     expect(mocks.invoke).toHaveBeenCalledWith('leave_voice_channel');
     expect(get(mediaStore).isInCall).toBe(false);
+  });
+
+  it('calls nativeMediaApi.stopShare unconditionally on leaveVoice, switchVoiceChannel, Disconnected, and startScreenShare', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-uncond-1');
+    mocks.resolveJoinVoice({
+      token: 'tok-u1',
+      url: 'wss://lk.test',
+      roomName: 'ch-uncond-1',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 2,
+    });
+    expect(await joinPromise).toBe(true);
+
+    // 1. startScreenShare stops any lingering native session first even when nativeShareActive is false.
+    mocks.nativeMediaApi.stopShare.mockClear();
+    const sharePromise = mediaStore.startScreenShare({
+      audio: true,
+      nativeSource: {
+        id: 'monitor:1',
+        kind: 'monitor',
+        title: 'Primary',
+        processName: null,
+        pid: null,
+        width: 2560,
+        height: 1440,
+        audioMode: 'system',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalledTimes(1);
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-uncond-1',
+      sourceId: 'monitor:1',
+      codec: 'h264',
+      encoderName: 'Intel HW H264',
+      zeroCopyD3d11: true,
+      audioBackend: 'process_loopback_system_no_self',
+      width: 2560,
+      height: 1440,
+      fps: 60,
+      bitrateKbps: 10000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 2,
+    });
+    await sharePromise;
+
+    // 2. Live popover update calls nativeMediaApi.updateShareSettings and preserves source native null dims.
+    mocks.nativeMediaApi.updateShareSettings.mockClear();
+    await mediaStore.applyScreenShareQuality({
+      resolution: 'source',
+      fps: 60,
+      contentHint: 'motion',
+      audio: false,
+      adaptive: true,
+    });
+    expect(mocks.nativeMediaApi.updateShareSettings).toHaveBeenCalledWith({
+      width: null,
+      height: null,
+      fps: 60,
+      audioEnabled: false,
+    });
+
+    // 3. Viewer keyframe request triggers nativeMediaApi.requestKeyframe.
+    mocks.nativeMediaApi.requestKeyframe.mockClear();
+    const viewer = {
+      sid: 'sid-vkf',
+      identity: 'viewer-kf',
+      metadata: '{}',
+      audioTrackPublications: new Map(),
+      videoTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    mocks.emitRoom(
+      'dataReceived',
+      new TextEncoder().encode(JSON.stringify({ type: 'screen_keyframe_req', targetOwnerId: 'me-1' })),
+      viewer,
+    );
+    expect(mocks.nativeMediaApi.requestKeyframe).toHaveBeenCalledTimes(1);
+
+    // 4. Disconnected calls stopShare unconditionally.
+    await mediaStore.stopScreenShare();
+    mocks.nativeMediaApi.stopShare.mockClear();
+    mocks.emitRoom('disconnected');
+    expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalledTimes(1);
+
+    // 5. leaveVoice & switchVoiceChannel call stopShare unconditionally even when nativeShareActive is false.
+    const j2 = mediaStore.joinVoice('ch-uncond-2');
+    mocks.resolveJoinVoice({
+      token: 'tok-u2',
+      url: 'wss://lk.test',
+      roomName: 'ch-uncond-2',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await j2).toBe(true);
+    mocks.nativeMediaApi.stopShare.mockClear();
+    const sw = mediaStore.switchVoiceChannel('ch-uncond-3');
+    await new Promise((r) => setTimeout(r, 0));
+    mocks.resolveJoinVoice({
+      token: 'tok-u3',
+      url: 'wss://lk.test',
+      roomName: 'ch-uncond-3',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await sw).toBe(true);
+    expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalledTimes(1);
+
+    mocks.nativeMediaApi.stopShare.mockClear();
+    await mediaStore.leaveVoice();
+    expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalledTimes(1);
   });
 });

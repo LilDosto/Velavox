@@ -4,6 +4,17 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-29
+
+### Fixed
+- **Screen Share Black Screen & E2EE Sync:** Switched E2EE-room hardware encoder selection to `H.264 HW → VP9 HW` (avoiding `livekit-client` JS E2EE worker's AV1 rejection), synchronized Rust `FrameCryptor` `key_index` using `mls_epoch % 16` across all published tracks and live epoch rotations (verified byte-for-byte against `livekit-client` WebCrypto HKDF via automated unit test), removed pipelined async MFT wait stalls, added startup (`0.5s` / `1.5s` / `3.0s`), periodic (`2s`), and viewer-requested forced IDR keyframes (including static desktops), and added live MFT rebuild on window resize.
+- **Ghost `screen:<userId>` Session Cleanup:** Added serialized lifecycle locking (`LIFECYCLE_LOCK`, `SHARE_GEN`, lock-free `ACTIVE_STOP_FLAG`) with guaranteed `room.close().await` on every error/cancel/close path, unconditional `nativeMediaApi.stopShare()` on voice leave/switch/disconnect/restart, `native-media:stopped` / `native-media:error` UI sync events, and tray quit / `RunEvent::Exit` teardown.
+- **True `"source"` Native Resolution:** Removed the silent `1920×1080` clamp for `Kaynak` captures so native `1440p` / `4K` monitors and windows keep their real resolution (with up to `14–18 Mbps` bitrate headroom on healthy uplinks).
+
+### Improved
+- **Simplified Picker Modal & Live Quality Popover:** Streamlined `ScreenSharePickerModal` and `ScreenShareQualityPopover` to `Çözünürlük`, `30 / 60 FPS`, and a single `Sesi Paylaş` toggle (window → app-only WASAPI Process Loopback, monitor → system audio excluding Velavox), showing native pixel hints on `Kaynak`.
+- **Live Native Settings Update:** Added `native_media_update_share_settings` so changing resolution, FPS, or toggling audio from the popover updates the active Rust stream live (audio toggles without dropping video).
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

@@ -7,6 +7,7 @@
  */
 import { writable, get } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { humanizeError } from '$lib/utils/humanizeError';
 import type {
   Room,
@@ -545,8 +546,43 @@ function createMediaStore() {
   /** True while the native Rust companion publisher (`screen:<userId>`) is active. */
   let nativeShareActive = false;
   let nativeShareStatusPollInFlight = false;
+  let nativeMediaEventsWired = false;
   const secondaryLayerRequesters = new SecondaryLayerRequesterRegistry();
   let lastSecondaryTargetKey = 'off';
+
+  function clearNativeShareLocalState(emitStopSfx = false) {
+    const hadNative = nativeShareActive;
+    nativeShareActive = false;
+    nativeShareStatusPollInFlight = false;
+    secondaryLayerRequesters.clear();
+    lastSecondaryTargetKey = 'off';
+    update((s) => ({
+      ...s,
+      isScreenSharing: Boolean(room?.localParticipant?.isScreenShareEnabled),
+      nativeShareStatus: null,
+      selectedNativeSource: null,
+    }));
+    if (hadNative && emitStopSfx) {
+      playSfx('streamStop');
+    }
+  }
+
+  function ensureNativeMediaEventListeners() {
+    if (nativeMediaEventsWired || typeof window === 'undefined') return;
+    nativeMediaEventsWired = true;
+    void Promise.resolve(
+      listen<{ reason?: string }>('native-media:stopped', () => {
+        clearNativeShareLocalState(true);
+      }),
+    ).catch(() => {});
+    void Promise.resolve(
+      listen<{ message?: string }>('native-media:error', (event) => {
+        const msg = event?.payload?.message || 'Ekran paylaşımı beklenmedik şekilde durduruldu.';
+        clearNativeShareLocalState(true);
+        toastStore.error(msg);
+      }),
+    ).catch(() => {});
+  }
 
   function syncSecondaryLayerTarget(forceOff = false) {
     const target: SecondaryLayerTarget =
@@ -686,6 +722,14 @@ function createMediaStore() {
             syncSecondaryLayerTarget();
           }
         }
+      }
+      return;
+    }
+    if (msg.type === 'screen_keyframe_req' && nativeShareActive && room) {
+      const localId = room.localParticipant?.identity;
+      const senderId = participant?.identity;
+      if (localId && senderId && msg.targetOwnerId === localId && !isScreenPublisherIdentity(senderId)) {
+        void nativeMediaApi.requestKeyframe().catch(() => {});
       }
       return;
     }
@@ -3178,7 +3222,6 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
-            const wasNativeSharing = nativeShareActive;
             const worker = activeE2eeWorker;
             room = null;
             activeE2eeWorker = null;
@@ -3187,9 +3230,7 @@ function createMediaStore() {
             resetState();
             stopRingSfx();
             playSfx('leave');
-            if (wasNativeSharing) {
-              void nativeMediaApi.stopShare().catch(() => {});
-            }
+            void nativeMediaApi.stopShare().catch(() => {});
             void disposeRoomSession(r, worker);
             void invoke('leave_voice_channel').catch(() => {});
           }
@@ -3571,7 +3612,6 @@ function createMediaStore() {
       joinSeq++;
       isJoining = false;
       clearDirectCallTimers();
-      const wasNativeSharing = nativeShareActive;
       const r = room;
       const worker = activeE2eeWorker;
       room = null;
@@ -3582,9 +3622,7 @@ function createMediaStore() {
       playSfx('leave');
       void invoke('set_voice_session_active', { active: false }).catch(() => {});
       const cleanup = (async () => {
-        if (wasNativeSharing) {
-          await nativeMediaApi.stopShare().catch(() => {});
-        }
+        await nativeMediaApi.stopShare().catch(() => {});
         await disposeRoomSession(r, worker);
         try {
           await invoke('leave_voice_channel');
@@ -3609,7 +3647,6 @@ function createMediaStore() {
       isJoining = false;
       clearDirectCallTimers();
       stopRingSfx();
-      const wasNativeSharing = nativeShareActive;
       const oldRoom = room;
       const oldWorker = activeE2eeWorker;
       room = null;
@@ -3643,9 +3680,7 @@ function createMediaStore() {
       const prevCleanup = pendingLeaveCleanup;
       const cleanup = (async () => {
         if (prevCleanup) await prevCleanup.catch(() => {});
-        if (wasNativeSharing) {
-          await nativeMediaApi.stopShare().catch(() => {});
-        }
+        await nativeMediaApi.stopShare().catch(() => {});
         await disposeRoomSession(oldRoom, oldWorker);
         if (shouldBroadcastLeave) {
           try {
@@ -4215,24 +4250,21 @@ function createMediaStore() {
         toastStore.warning('Lütfen paylaşılacak pencere veya ekranı seçin.');
         return;
       }
+      ensureNativeMediaEventListeners();
       try {
-        // Stop any existing share first so two companion publishers never race.
-        if (nativeShareActive || shareRoom.localParticipant?.isScreenShareEnabled) {
-          await this.stopScreenShare();
+        // Always stop any lingering native companion session unconditionally before starting.
+        await nativeMediaApi.stopShare().catch(() => {});
+        if (shareRoom.localParticipant?.isScreenShareEnabled) {
+          await shareRoom.localParticipant.setScreenShareEnabled(false).catch(() => {});
         }
+        nativeShareActive = false;
         if (room !== shareRoom || joinSeq !== startGen) return;
 
         const savedQuality = loadScreenShareQuality();
         const captureResolution =
           options?.resolution ?? resolutionToCapture(savedQuality.resolution);
         const rawFps = options?.frameRate ?? savedQuality.fps;
-        const frameRate = (
-          rawFps === 15 || rawFps === 30 || rawFps === 60 ? rawFps : savedQuality.fps
-        ) as ScreenSharePreset['fps'];
-        const contentMode = effectiveContentHint({
-          fps: frameRate,
-          contentHint: savedQuality.contentHint,
-        });
+        const frameRate = (rawFps === 60 ? 60 : 30) as ScreenSharePreset['fps'];
         const includeAudio = options?.audio ?? savedQuality.audio;
         const audioMode: 'app' | 'system' | 'none' =
           nativeSource.audioMode ??
@@ -4246,7 +4278,7 @@ function createMediaStore() {
         update((s) => ({
           ...s,
           activeScreenShareTier: 'high',
-          selectedNativeSource: nativeSource,
+          selectedNativeSource: { ...nativeSource, audioMode },
         }));
 
         const status = await nativeMediaApi.startShare({
@@ -4257,10 +4289,11 @@ function createMediaStore() {
           width: captureResolution?.width ?? null,
           height: captureResolution?.height ?? null,
           fps: frameRate,
-          contentMode,
-          codecPref: savedQuality.codec ?? 'auto',
+          contentMode: 'motion',
+          codecPref: 'auto',
           audioMode,
           estimatedUplinkKbps,
+          e2eeKeyIndex,
         });
 
         // Room changed or user left voice while Rust was spinning up the publisher.
@@ -4275,7 +4308,7 @@ function createMediaStore() {
           ...s,
           isScreenSharing: true,
           nativeShareStatus: status,
-          selectedNativeSource: nativeSource,
+          selectedNativeSource: { ...nativeSource, audioMode },
         }));
         syncLocalState();
         playSfx('streamStart');
@@ -4295,12 +4328,43 @@ function createMediaStore() {
       }
     },
 
-    /** Live-apply a new quality preset while sharing (no reconnect, no publisher rebuild). */
+    /** Live-apply a new quality preset while sharing (native Rust engine or WebRTC). */
     async applyScreenShareQuality(quality: ScreenSharePreset) {
       saveScreenShareQuality(quality);
       screenCounters = createAdaptationCounters(Date.now());
       update((s) => ({ ...s, activeScreenShareTier: 'high' }));
       if (!room) return;
+      if (nativeShareActive) {
+        const res = resolutionToCapture(quality.resolution);
+        const fps = quality.fps === 60 ? 60 : 30;
+        try {
+          const ns = await nativeMediaApi.updateShareSettings({
+            width: res?.width ?? null,
+            height: res?.height ?? null,
+            fps,
+            audioEnabled: quality.audio,
+          });
+          if (nativeShareActive) {
+            update((s) => ({
+              ...s,
+              nativeShareStatus: ns,
+              selectedNativeSource: s.selectedNativeSource
+                ? {
+                    ...s.selectedNativeSource,
+                    audioMode: quality.audio
+                      ? s.selectedNativeSource.kind === 'window'
+                        ? 'app'
+                        : 'system'
+                      : 'none',
+                  }
+                : null,
+            }));
+          }
+        } catch (err) {
+          toastStore.error(humanizeError(err, 'Yayın ayarları güncellenemedi.'));
+        }
+        return;
+      }
       const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
       const ms = pub?.videoTrack?.mediaStreamTrack;
       if (ms) {
@@ -4328,9 +4392,7 @@ function createMediaStore() {
       const hadNative = nativeShareActive;
       nativeShareActive = false;
       try {
-        if (hadNative) {
-          await nativeMediaApi.stopShare().catch(() => {});
-        }
+        await nativeMediaApi.stopShare().catch(() => {});
         if (room?.localParticipant?.isScreenShareEnabled) {
           await room.localParticipant.setScreenShareEnabled(false);
           // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
@@ -4479,6 +4541,15 @@ function createMediaStore() {
       return await this.sendRoomData({
         type: 'screen_low_layer',
         action: 'release',
+        targetOwnerId,
+      });
+    },
+
+    /** Ask a native companion sharer to emit an immediate forced IDR keyframe. */
+    async requestScreenKeyframe(targetOwnerId: string): Promise<boolean> {
+      if (!targetOwnerId) return false;
+      return await this.sendRoomData({
+        type: 'screen_keyframe_req',
         targetOwnerId,
       });
     },

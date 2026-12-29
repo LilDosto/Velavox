@@ -49,6 +49,16 @@ impl HardwareCodec {
             None => vec![Self::Av1, Self::Vp9, Self::H264],
         }
     }
+
+    /// E2EE-compatible hardware codec order: `livekit-client`'s JS E2EE worker
+    /// explicitly throws on AV1 frames (`FrameCryptor.ts:788-790`), so AV1 is
+    /// excluded when publishing into E2EE rooms.
+    pub fn priority_order_e2ee(preferred: Option<Self>) -> Vec<Self> {
+        match preferred {
+            Some(HardwareCodec::Vp9) => vec![Self::Vp9, Self::H264],
+            _ => vec![Self::H264, Self::Vp9],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,9 +116,12 @@ pub fn compute_native_encode_plan(
     let req_fps = requested_fps.clamp(12, 60);
 
     let base_max_bps = match (req_h, req_fps) {
-        (h, f) if h > 1080 && f >= 60 => 12_000_000,
-        (h, f) if h > 1080 && f >= 30 => 6_500_000,
-        (h, _) if h > 1080 => 2_800_000,
+        (h, f) if h >= 2000 && f >= 60 => 18_000_000,
+        (h, f) if h >= 2000 && f >= 30 => 12_000_000,
+        (h, _) if h >= 2000 => 5_000_000,
+        (h, f) if h > 1080 && f >= 60 => 14_000_000,
+        (h, f) if h > 1080 && f >= 30 => 8_500_000,
+        (h, _) if h > 1080 => 3_500_000,
         (h, f) if h >= 1000 && f >= 60 => 8_000_000,
         (h, f) if h >= 1000 && f >= 30 => 5_000_000,
         (h, _) if h >= 1000 => 2_200_000,
@@ -383,6 +396,7 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub bitrate_bps: u32,
     pub temporal_layers: u32,
+    pub e2ee_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -619,6 +633,7 @@ mod win_impl {
         mft_provides_output_samples: bool,
         output_buf_size: u32,
         need_input_budget: u32,
+        has_emitted_output: bool,
         /// Wall-clock `ProcessInput` submission timestamps keyed by `pts_us`.
         submit_times: std::collections::VecDeque<(i64, Instant)>,
         did_com: bool,
@@ -642,7 +657,12 @@ mod win_impl {
                 }
 
                 let mut last_err = String::from("No compatible hardware MFT encoder found");
-                for candidate in HardwareCodec::priority_order(config.codec_preference) {
+                let candidates = if config.e2ee_mode {
+                    HardwareCodec::priority_order_e2ee(config.codec_preference)
+                } else {
+                    HardwareCodec::priority_order(config.codec_preference)
+                };
+                for candidate in candidates {
                     match Self::try_open_codec(candidate, &config, sample_frame, did_com, did_mf) {
                         Ok(enc) => return Ok(enc),
                         Err(e) => {
@@ -899,6 +919,7 @@ mod win_impl {
                 mft_provides_output_samples,
                 output_buf_size,
                 need_input_budget: 0,
+                has_emitted_output: false,
                 submit_times: std::collections::VecDeque::with_capacity(32),
                 did_com,
                 did_mf,
@@ -966,9 +987,47 @@ mod win_impl {
                 let mut packets = Vec::new();
                 if self.is_async {
                     if let Some(eg) = self.event_gen.clone() {
-                        // Non-blocking event pump with bounded wait so async MFTs never hang.
-                        let wait_deadline = Instant::now() + std::time::Duration::from_millis(250);
                         let mut input_fed = false;
+                        // Fast path: feed immediately when pipelined MFT already signaled NeedInput.
+                        if self.need_input_budget > 0 {
+                            let submit_at = Instant::now();
+                            match self.mft.ProcessInput(0, &sample, 0) {
+                                Ok(()) => {
+                                    self.record_submit(frame_pts_us, submit_at);
+                                    self.need_input_budget = self.need_input_budget.saturating_sub(1);
+                                    input_fed = true;
+                                }
+                                Err(e) if self.zero_copy_d3d11 => {
+                                    tracing::debug!("[native-media] DXGI ProcessInput rejected ({e}); switching to staging NV12");
+                                    self.zero_copy_d3d11 = false;
+                                    let mem_sample = MFCreateSample()
+                                        .map_err(|se| format!("MFCreateSample(fallback) failed: {se}"))?;
+                                    let mem_buf = self.build_memory_input_buffer(frame)?;
+                                    mem_sample.AddBuffer(&mem_buf).map_err(|se| se.to_string())?;
+                                    mem_sample.SetSampleTime(frame_pts_us * 10).map_err(|se| se.to_string())?;
+                                    let _ = mem_sample.SetSampleDuration(frame_dur_100ns);
+                                    let fb_submit_at = Instant::now();
+                                    self.mft
+                                        .ProcessInput(0, &mem_sample, 0)
+                                        .map_err(|se| format!("ProcessInput(staging fallback) failed: {se}"))?;
+                                    self.record_submit(frame_pts_us, fb_submit_at);
+                                    self.need_input_budget = self.need_input_budget.saturating_sub(1);
+                                    input_fed = true;
+                                }
+                                Err(_) => {
+                                    // Stale budget count; fall through to event loop.
+                                    self.need_input_budget = 0;
+                                }
+                            }
+                        }
+
+                        // Non-blocking event pump: wait up to 250ms only before first emitted
+                        // packet; once streaming, cap post-input wait at 18ms to avoid stalls.
+                        let mut wait_deadline = if input_fed && self.has_emitted_output {
+                            Instant::now() + std::time::Duration::from_millis(18)
+                        } else {
+                            Instant::now() + std::time::Duration::from_millis(250)
+                        };
                         while Instant::now() < wait_deadline {
                             let ev = match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                                 Ok(e) => e,
@@ -990,6 +1049,9 @@ mod win_impl {
                                             self.record_submit(frame_pts_us, submit_at);
                                             self.need_input_budget = self.need_input_budget.saturating_sub(1);
                                             input_fed = true;
+                                            if self.has_emitted_output {
+                                                wait_deadline = Instant::now() + std::time::Duration::from_millis(18);
+                                            }
                                         }
                                         Err(e) if self.zero_copy_d3d11 => {
                                             // Driver rejected DXGI surface input; fall back cleanly to staging NV12.
@@ -1008,6 +1070,9 @@ mod win_impl {
                                             self.record_submit(frame_pts_us, fb_submit_at);
                                             self.need_input_budget = self.need_input_budget.saturating_sub(1);
                                             input_fed = true;
+                                            if self.has_emitted_output {
+                                                wait_deadline = Instant::now() + std::time::Duration::from_millis(18);
+                                            }
                                         }
                                         Err(e) => {
                                             return Err(format!("ProcessInput(async) failed: {e}"));
@@ -1016,6 +1081,7 @@ mod win_impl {
                                 }
                             } else if ev_type == (METransformHaveOutput.0 as u32) {
                                 if let Some(pkt) = self.pull_one_output(frame_pts_us, t0.elapsed().as_micros() as u64)? {
+                                    self.has_emitted_output = true;
                                     packets.push(pkt);
                                 }
                                 if input_fed {
@@ -1037,6 +1103,7 @@ mod win_impl {
                             .map_err(|e| format!("ProcessInput failed: {e}"))?;
                         self.record_submit(frame_pts_us, submit_at);
                         while let Some(pkt) = self.pull_one_output(frame_pts_us, t0.elapsed().as_micros() as u64)? {
+                            self.has_emitted_output = true;
                             packets.push(pkt);
                         }
                     }
@@ -1047,6 +1114,7 @@ mod win_impl {
                         .map_err(|e| format!("ProcessInput failed: {e}"))?;
                     self.record_submit(frame_pts_us, submit_at);
                     while let Some(pkt) = self.pull_one_output(frame_pts_us, t0.elapsed().as_micros() as u64)? {
+                        self.has_emitted_output = true;
                         packets.push(pkt);
                     }
                 }
@@ -1354,6 +1422,7 @@ mod tests {
                             fps: 30,
                             bitrate_bps: 4_000_000,
                             temporal_layers: 1,
+                            e2ee_mode: false,
                         },
                         Some(&frame),
                     )
@@ -1467,6 +1536,7 @@ mod tests {
                             fps: 60,
                             bitrate_bps: 6_000_000,
                             temporal_layers: 1,
+                            e2ee_mode: false,
                         },
                         Some(&frame),
                     )

@@ -16,6 +16,9 @@ vi.mock('livekit-client/e2ee-worker?worker', () => ({
   },
 }));
 vi.mock('$lib/api/tauri', () => ({
+  nativeMediaApi: {
+    stopShare: vi.fn(async () => undefined),
+  },
   settingsApi: {
     get: vi.fn(async () => ({
       audioInputDeviceId: null,

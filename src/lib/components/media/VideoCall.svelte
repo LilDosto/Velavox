@@ -33,6 +33,7 @@
   import {
     loadScreenShareQuality,
     saveScreenShareQuality,
+    SCREEN_SHARE_QUALITY_EVENT,
     type ScreenShareQuality,
   } from '$lib/utils/screenShareQuality';
   import { callStore } from '$lib/stores/call';
@@ -438,9 +439,11 @@
     };
 
     const onSettingsUpdated = () => { void loadDeviceIds(); };
+    const onScreenQualityChanged = () => { screenQuality = loadScreenShareQuality(); };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
+    window.addEventListener(SCREEN_SHARE_QUALITY_EVENT, onScreenQualityChanged);
     document.addEventListener('mousedown', onPointerDown, true);
 
     return () => {
@@ -448,6 +451,7 @@
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
+      window.removeEventListener(SCREEN_SHARE_QUALITY_EVENT, onScreenQualityChanged);
       document.removeEventListener('mousedown', onPointerDown, true);
     };
   });
@@ -850,6 +854,8 @@
               open={deviceMenu === 'screen'}
               quality={screenQuality}
               anchor={screenAnchor}
+              sourceKind={media.selectedNativeSource?.kind ?? null}
+              sourceResolutionHint={media.selectedNativeSource && media.selectedNativeSource.width > 0 && media.selectedNativeSource.height > 0 ? `${media.selectedNativeSource.width}×${media.selectedNativeSource.height}` : null}
               onchange={(q) => void updateScreenQuality(q)}
             />
           </div>

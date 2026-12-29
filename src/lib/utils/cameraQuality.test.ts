@@ -102,7 +102,8 @@ describe('extended screen share tiers, optional simulcast, and viewer quality ov
     expect(screenShareMaxBitrate('720p', 60)).toBe(4_200_000);
     expect(screenShareMaxBitrate('1080p', 30)).toBe(5_000_000);
     expect(screenShareMaxBitrate('1080p', 60)).toBe(8_000_000);
-    expect(screenShareMaxBitrate('source', 60)).toBe(12_000_000);
+    expect(screenShareMaxBitrate('source', 30)).toBe(8_500_000);
+    expect(screenShareMaxBitrate('source', 60)).toBe(14_000_000);
 
     const single = buildScreenSharePublishOptions({ resolution: '1080p', fps: 60, simulcast: false });
     expect(single.simulcast).toBe(false);

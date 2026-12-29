@@ -534,11 +534,23 @@ export const nativeMediaApi = {
     codecPref?: string | null;
     audioMode: 'app' | 'system' | 'none';
     estimatedUplinkKbps?: number | null;
+    e2eeKeyIndex?: number | null;
   }) {
     return invoke<NativeShareStatus>('native_media_start_share', { input });
   },
   stopShare() {
     return invoke<void>('native_media_stop_share');
+  },
+  updateShareSettings(input: {
+    width?: number | null;
+    height?: number | null;
+    fps: number;
+    audioEnabled: boolean;
+  }) {
+    return invoke<NativeShareStatus>('native_media_update_share_settings', { input });
+  },
+  requestKeyframe() {
+    return invoke<void>('native_media_request_keyframe');
   },
   updateE2eeKey(e2eeKey: string, mlsEpoch: number) {
     return invoke<void>('native_media_update_e2ee_key', { e2eeKey, mlsEpoch });
