@@ -4,8 +4,9 @@ use tauri::State;
 
 use crate::commands::media::fetch_screen_publisher_token_and_key;
 use crate::native_media::publisher::{
-    get_native_share_status, start_native_share, stop_native_share, update_native_share_e2ee_key,
-    NativeShareRequest, NativeShareStatus,
+    get_native_share_status, set_native_share_secondary_layer, start_native_share,
+    stop_native_share, update_native_share_e2ee_key, NativeShareRequest, NativeShareStatus,
+    SecondaryLayerRequest,
 };
 use crate::native_media::sources::{
     list_capture_sources, release_preview_resources, NativeCaptureSourceList,
@@ -63,4 +64,11 @@ pub async fn native_media_update_e2ee_key(
 #[tauri::command]
 pub async fn native_media_get_share_status() -> Result<NativeShareStatus, String> {
     Ok(get_native_share_status().await)
+}
+
+#[tauri::command]
+pub async fn native_media_set_secondary_layer(
+    input: SecondaryLayerRequest,
+) -> Result<NativeShareStatus, String> {
+    set_native_share_secondary_layer(input).await
 }

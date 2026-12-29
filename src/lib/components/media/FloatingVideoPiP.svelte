@@ -11,6 +11,7 @@
     VIDEO_PLAYOUT_DELAY_HINT_SEC,
   } from '$lib/utils/mediaAdaptation';
   import {
+    findScreenSharePublications,
     isOwnScreenPublisher,
     isScreenPublisherIdentity,
     resolveScreenPublisherDisplayName,
@@ -92,6 +93,17 @@
         continue;
       }
       for (const source of [Track.Source.ScreenShare, Track.Source.Camera]) {
+        if (source === Track.Source.ScreenShare) {
+          const { primary, low } = findScreenSharePublications(remote);
+          // Prefer primary; if already subscribed to `screen-low`, keep it active.
+          const pub = (low?.isSubscribed && !low.isMuted ? low : primary) as
+            | (TrackPublication & { setSubscribed?: (v: boolean) => void })
+            | undefined;
+          if (pub && !pub.isMuted && !pub.isSubscribed) {
+            pub.setSubscribed?.(true);
+          }
+          continue;
+        }
         const pub = remote.getTrackPublication?.(source) as
           | (TrackPublication & { setSubscribed?: (v: boolean) => void })
           | undefined;
@@ -146,7 +158,15 @@
         (p as Participant & { getTrackPublication?: (s: Track.Source) => TrackPublication | undefined })
           .getTrackPublication?.(source);
 
-      const screenPub = getPub(Track.Source.ScreenShare);
+      const { primary: screenPrimary, low: screenLow } = findScreenSharePublications(
+        p as Participant & {
+          videoTrackPublications?: { values(): Iterable<TrackPublication> };
+          getTrackPublication?: (s: Track.Source) => TrackPublication | undefined;
+        },
+      );
+      const screenPub =
+        (screenLow?.isSubscribed && resolveLiveTrack(screenLow) ? screenLow : screenPrimary) ??
+        screenLow;
       const screenTrack = resolveLiveTrack(screenPub);
       if (screenTrack) {
         const ownerId = isCompanion

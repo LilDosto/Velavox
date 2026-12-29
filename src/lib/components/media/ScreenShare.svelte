@@ -11,8 +11,12 @@
     VIDEO_PLAYOUT_DELAY_HINT_SEC,
   } from '$lib/utils/mediaAdaptation';
   import {
+    findScreenSharePublications,
     isOwnScreenPublisher,
+    isScreenPublisherIdentity,
     resolveScreenPublisherDisplayName,
+    screenPublisherOwnerId,
+    type LowLayerProfile,
   } from '$lib/utils/nativeScreenShare';
   import {
     loadHideLocalScreenPreview,
@@ -71,6 +75,48 @@
   let hysteresisState = createSubscriberHysteresisState();
   let upgradeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastAppliedQuality: number | null = null;
+  // Make-before-break spatial layer state (`screen` vs on-demand `screen-low`).
+  let activeLayer = $state<'primary' | 'low'>('primary');
+  let requestedLowProfile: LowLayerProfile | null = null;
+  let lowLayerKeepalive: ReturnType<typeof setInterval> | null = null;
+  let pendingSwapTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearLowLayerKeepalive() {
+    if (lowLayerKeepalive) {
+      clearInterval(lowLayerKeepalive);
+      lowLayerKeepalive = null;
+    }
+  }
+
+  function clearPendingSwapTimer() {
+    if (pendingSwapTimer) {
+      clearTimeout(pendingSwapTimer);
+      pendingSwapTimer = null;
+    }
+  }
+
+  function updateLowLayerDemand(profile: LowLayerProfile | null) {
+    if (isLocal || !participant || !isScreenPublisherIdentity(participant.identity)) return;
+    const ownerId = screenPublisherOwnerId(participant.identity, participant.metadata);
+    if (!ownerId) return;
+    if (profile === null) {
+      if (requestedLowProfile !== null) {
+        requestedLowProfile = null;
+        clearLowLayerKeepalive();
+        void mediaStore.releaseScreenLowLayer(ownerId);
+      }
+      return;
+    }
+    if (requestedLowProfile === profile && lowLayerKeepalive) return;
+    requestedLowProfile = profile;
+    void mediaStore.requestScreenLowLayer(ownerId, profile);
+    clearLowLayerKeepalive();
+    lowLayerKeepalive = setInterval(() => {
+      if (requestedLowProfile) {
+        void mediaStore.requestScreenLowLayer(ownerId, requestedLowProfile);
+      }
+    }, 20_000);
+  }
 
   function clearUpgradeTimer() {
     if (upgradeTimer) {
@@ -159,6 +205,17 @@
         remotePub.setVideoQuality(stepped.quality);
       } catch { /* best effort */ }
     }
+    // For native companion `screen:<ownerId>` publishers, signal on-demand
+    // `screen-low` spatial layer when subscriber wants LOW/MEDIUM.
+    if (participant && isScreenPublisherIdentity(participant.identity)) {
+      if (stepped.quality === 0) {
+        updateLowLayerDemand('480p30');
+      } else if (stepped.quality === 1) {
+        updateLowLayerDemand('720p30');
+      } else if (activeLayer === 'primary') {
+        updateLowLayerDemand(null);
+      }
+    }
   }
 
   // Keep optional stage props accepted for caller compatibility when stage-level strip controls handle visibility.
@@ -172,6 +229,9 @@
     clearClickTimer();
     clearSubscribeRetry();
     clearUpgradeTimer();
+    clearPendingSwapTimer();
+    updateLowLayerDemand(null);
+    clearLowLayerKeepalive();
   });
 
   const volumeTargetId = $derived(participant?.identity || participant?.sid || '');
@@ -288,15 +348,26 @@
       return;
     }
     const tryAttach = () => {
-      const pub = p.getTrackPublication(Track.Source.ScreenShare);
-      if (!pub) {
+      const { primary: primaryPub, low: lowPub } = findScreenSharePublications(p);
+      const wantLow =
+        !isLocal &&
+        isScreenPublisherIdentity(p.identity) &&
+        requestedLowProfile !== null &&
+        Boolean(lowPub && !lowPub.isMuted);
+      const targetLayer: 'primary' | 'low' = wantLow ? 'low' : 'primary';
+      const targetPub = (wantLow ? lowPub : primaryPub) ?? primaryPub ?? lowPub;
+      const otherPub = targetPub === lowPub ? primaryPub : lowPub;
+
+      // Make-before-break: subscribe to the TARGET layer first while keeping the
+      // currently attached layer live on screen until the target delivers a track.
+      if (!targetPub) {
         subscribeRequestedSid = null;
         clearSubscribeRetry();
-      } else if (!isLocal && !pub.isSubscribed && !pub.isMuted && pub.trackSid !== subscribeRequestedSid) {
-        subscribeRequestedSid = pub.trackSid;
-        (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+      } else if (!isLocal && !targetPub.isSubscribed && !targetPub.isMuted && targetPub.trackSid !== subscribeRequestedSid) {
+        subscribeRequestedSid = targetPub.trackSid;
+        (targetPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
         clearSubscribeRetry();
-        const retryPub = pub;
+        const retryPub = targetPub;
         const delays = [1500, 3000, 5000];
         const scheduleRetry = (attempt: number) => {
           if (attempt >= delays.length) return;
@@ -314,6 +385,14 @@
         scheduleRetry(0);
       }
 
+      const targetReady = Boolean(
+        targetPub?.track &&
+        (isLocal ? true : (targetPub.isSubscribed && !targetPub.isMuted)) &&
+        targetPub.track.kind === Track.Kind.Video
+      );
+      const pub = targetReady
+        ? targetPub
+        : (otherPub?.track && !otherPub.isMuted && (isLocal || otherPub.isSubscribed) ? otherPub : targetPub);
       const track = pub?.track ?? null;
       const canAttach = Boolean(
         track &&
@@ -323,6 +402,24 @@
       isSharingActive = canAttach;
       streamPaused = Boolean(!isLocal && track && (track as { streamState?: string }).streamState === Track.StreamState.Paused);
       if (canAttach) syncScreenSubscriberQuality(pub);
+
+      // Once the target layer is attached and live, unsubscribe the old layer (no gap).
+      if (!isLocal && targetReady && otherPub && otherPub.isSubscribed && targetPub !== otherPub) {
+        const oldPubToDrop = otherPub;
+        clearPendingSwapTimer();
+        pendingSwapTimer = setTimeout(() => {
+          pendingSwapTimer = null;
+          if (activeLayer === targetLayer && oldPubToDrop.isSubscribed) {
+            try {
+              (oldPubToDrop as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+            } catch { /* best effort */ }
+          }
+          if (targetLayer === 'primary' && requestedLowProfile === null) {
+            updateLowLayerDemand(null);
+          }
+        }, 250);
+        activeLayer = targetLayer;
+      }
 
       // Track whether remote participant is publishing ScreenShareAudio
       // (audio playback is centrally attached in mediaStore — never double-attach here)

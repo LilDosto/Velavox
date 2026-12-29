@@ -10,6 +10,107 @@
  */
 
 export const SCREEN_PUBLISHER_PREFIX = 'screen:';
+export const PRIMARY_SCREEN_TRACK_NAME = 'screen';
+export const LOW_SCREEN_TRACK_NAME = 'screen-low';
+export type LowLayerProfile = '720p30' | '480p30';
+
+export interface SecondaryLayerTarget {
+  enabled: boolean;
+  maxHeight: 480 | 720 | null;
+  fps: 30 | null;
+}
+
+export function isLowScreenTrackPublication(
+  pub: { trackName?: string; name?: string } | null | undefined,
+): boolean {
+  if (!pub) return false;
+  return pub.trackName === LOW_SCREEN_TRACK_NAME || pub.name === LOW_SCREEN_TRACK_NAME;
+}
+
+export function findScreenSharePublications<
+  T extends { source?: string; trackName?: string; name?: string },
+>(participant: {
+  videoTrackPublications?: { values(): Iterable<T> };
+  getTrackPublication?: (source: never) => T | undefined;
+} | null | undefined): { primary: T | undefined; low: T | undefined } {
+  if (!participant) return { primary: undefined, low: undefined };
+  let primary: T | undefined;
+  let low: T | undefined;
+  if (participant.videoTrackPublications) {
+    for (const pub of participant.videoTrackPublications.values()) {
+      if (pub.source !== 'screen_share') continue;
+      if (isLowScreenTrackPublication(pub)) {
+        low = pub;
+      } else {
+        primary ??= pub;
+      }
+    }
+  }
+  if (!primary && typeof participant.getTrackPublication === 'function') {
+    const fallback = participant.getTrackPublication('screen_share' as never);
+    if (fallback && !isLowScreenTrackPublication(fallback)) {
+      primary = fallback;
+    } else if (fallback && !low) {
+      low = fallback;
+    }
+  }
+  return { primary, low };
+}
+
+/**
+ * Sender-side registry tracking which viewers currently request the on-demand
+ * secondary spatial layer (`screen-low`). Always selects the lowest requested
+ * profile (`480p30` beats `720p30`) and expires stale entries after `ttlMs`.
+ */
+export class SecondaryLayerRequesterRegistry {
+  private readonly entries = new Map<string, { profile: LowLayerProfile; updatedAt: number }>();
+
+  upsert(viewerId: string, profile: LowLayerProfile, nowMs: number): void {
+    if (!viewerId) return;
+    this.entries.set(viewerId, { profile, updatedAt: nowMs });
+  }
+
+  remove(viewerId: string): boolean {
+    return this.entries.delete(viewerId);
+  }
+
+  prune(nowMs: number, ttlMs = 45_000): boolean {
+    let changed = false;
+    for (const [id, entry] of this.entries.entries()) {
+      if (nowMs - entry.updatedAt >= ttlMs) {
+        this.entries.delete(id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+
+  resolveTarget(): SecondaryLayerTarget {
+    if (this.entries.size === 0) {
+      return { enabled: false, maxHeight: null, fps: null };
+    }
+    let needs480 = false;
+    for (const entry of this.entries.values()) {
+      if (entry.profile === '480p30') {
+        needs480 = true;
+        break;
+      }
+    }
+    return {
+      enabled: true,
+      maxHeight: needs480 ? 480 : 720,
+      fps: 30,
+    };
+  }
+}
 
 function parseMetaObject(metadata: string | null | undefined): Record<string, unknown> | null {
   if (!metadata || typeof metadata !== 'string') return null;

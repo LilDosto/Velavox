@@ -10,6 +10,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { channelNameFor } from '$lib/utils/channel';
   import {
+    findScreenSharePublications,
     isOwnScreenPublisher,
     isScreenPublisherIdentity,
     screenPublisherOwnerId,
@@ -209,8 +210,14 @@
     for (const p of allRemotes) {
       // Never render our own Rust companion `screen:<ownUserId>` as a remote share.
       if (isOwnScreenPublisher(p.identity, localIdentity, p.metadata)) continue;
-      const pub = p.getTrackPublication(Track.Source.ScreenShare);
-      if (pub && pub.isSubscribed && !pub.isMuted && pub.track) {
+      const { primary, low } = findScreenSharePublications(p);
+      const activePub =
+        (primary && primary.isSubscribed && !primary.isMuted && primary.track)
+          ? primary
+          : (low && low.isSubscribed && !low.isMuted && low.track)
+            ? low
+            : undefined;
+      if (activePub) {
         const ownerId =
           screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid;
         if (seenOwners.has(ownerId)) continue;

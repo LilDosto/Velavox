@@ -619,6 +619,8 @@ mod win_impl {
         mft_provides_output_samples: bool,
         output_buf_size: u32,
         need_input_budget: u32,
+        /// Wall-clock `ProcessInput` submission timestamps keyed by `pts_us`.
+        submit_times: std::collections::VecDeque<(i64, Instant)>,
         did_com: bool,
         did_mf: bool,
         stopped: bool,
@@ -897,6 +899,7 @@ mod win_impl {
                 mft_provides_output_samples,
                 output_buf_size,
                 need_input_budget: 0,
+                submit_times: std::collections::VecDeque::with_capacity(32),
                 did_com,
                 did_mf,
                 stopped: false,
@@ -959,6 +962,7 @@ mod win_impl {
                     self.pending_force_keyframe = false;
                 }
 
+                let frame_pts_us = frame.pts_us;
                 let mut packets = Vec::new();
                 if self.is_async {
                     if let Some(eg) = self.event_gen.clone() {
@@ -980,8 +984,10 @@ mod win_impl {
                             if ev_type == (METransformNeedInput.0 as u32) {
                                 self.need_input_budget = self.need_input_budget.saturating_add(1);
                                 if !input_fed {
+                                    let submit_at = Instant::now();
                                     match self.mft.ProcessInput(0, &sample, 0) {
                                         Ok(()) => {
+                                            self.record_submit(frame_pts_us, submit_at);
                                             self.need_input_budget = self.need_input_budget.saturating_sub(1);
                                             input_fed = true;
                                         }
@@ -993,11 +999,13 @@ mod win_impl {
                                                 .map_err(|se| format!("MFCreateSample(fallback) failed: {se}"))?;
                                             let mem_buf = self.build_memory_input_buffer(frame)?;
                                             mem_sample.AddBuffer(&mem_buf).map_err(|se| se.to_string())?;
-                                            mem_sample.SetSampleTime(frame.pts_us * 10).map_err(|se| se.to_string())?;
+                                            mem_sample.SetSampleTime(frame_pts_us * 10).map_err(|se| se.to_string())?;
                                             let _ = mem_sample.SetSampleDuration(frame_dur_100ns);
+                                            let fb_submit_at = Instant::now();
                                             self.mft
                                                 .ProcessInput(0, &mem_sample, 0)
                                                 .map_err(|se| format!("ProcessInput(staging fallback) failed: {se}"))?;
+                                            self.record_submit(frame_pts_us, fb_submit_at);
                                             self.need_input_budget = self.need_input_budget.saturating_sub(1);
                                             input_fed = true;
                                         }
@@ -1007,7 +1015,7 @@ mod win_impl {
                                     }
                                 }
                             } else if ev_type == (METransformHaveOutput.0 as u32) {
-                                if let Some(pkt) = self.pull_one_output(frame.pts_us, t0.elapsed().as_micros() as u64)? {
+                                if let Some(pkt) = self.pull_one_output(frame_pts_us, t0.elapsed().as_micros() as u64)? {
                                     packets.push(pkt);
                                 }
                                 if input_fed {
@@ -1016,29 +1024,54 @@ mod win_impl {
                             }
                         }
                         if !input_fed && self.need_input_budget > 0 {
+                            let submit_at = Instant::now();
                             if self.mft.ProcessInput(0, &sample, 0).is_ok() {
+                                self.record_submit(frame_pts_us, submit_at);
                                 self.need_input_budget = self.need_input_budget.saturating_sub(1);
                             }
                         }
                     } else {
+                        let submit_at = Instant::now();
                         self.mft
                             .ProcessInput(0, &sample, 0)
                             .map_err(|e| format!("ProcessInput failed: {e}"))?;
-                        while let Some(pkt) = self.pull_one_output(frame.pts_us, t0.elapsed().as_micros() as u64)? {
+                        self.record_submit(frame_pts_us, submit_at);
+                        while let Some(pkt) = self.pull_one_output(frame_pts_us, t0.elapsed().as_micros() as u64)? {
                             packets.push(pkt);
                         }
                     }
                 } else {
+                    let submit_at = Instant::now();
                     self.mft
                         .ProcessInput(0, &sample, 0)
                         .map_err(|e| format!("ProcessInput failed: {e}"))?;
-                    while let Some(pkt) = self.pull_one_output(frame.pts_us, t0.elapsed().as_micros() as u64)? {
+                    self.record_submit(frame_pts_us, submit_at);
+                    while let Some(pkt) = self.pull_one_output(frame_pts_us, t0.elapsed().as_micros() as u64)? {
                         packets.push(pkt);
                     }
                 }
 
                 Ok(packets)
             }
+        }
+
+        fn record_submit(&mut self, pts_us: i64, at: Instant) {
+            if self.submit_times.len() >= 32 {
+                self.submit_times.pop_front();
+            }
+            self.submit_times.push_back((pts_us, at));
+        }
+
+        fn take_e2e_latency_us(&mut self, pts_us: i64, fallback_us: u64) -> u64 {
+            if let Some(pos) = self.submit_times.iter().position(|&(p, _)| p == pts_us) {
+                if let Some((_, t_in)) = self.submit_times.remove(pos) {
+                    return t_in.elapsed().as_micros() as u64;
+                }
+            }
+            if let Some((_, t_in)) = self.submit_times.pop_front() {
+                return t_in.elapsed().as_micros() as u64;
+            }
+            fallback_us
         }
 
         unsafe fn build_memory_input_buffer(&self, frame: &CapturedNv12Frame) -> Result<IMFMediaBuffer, String> {
@@ -1137,6 +1170,7 @@ mod win_impl {
                 .GetSampleTime()
                 .map(|t| t / 10)
                 .unwrap_or(fallback_pts_us);
+            let true_encode_time_us = self.take_e2e_latency_us(pts_us, encode_time_us);
 
             let buf = sample
                 .ConvertToContiguousBuffer()
@@ -1184,7 +1218,7 @@ mod win_impl {
                 pts_us,
                 width: self.width,
                 height: self.height,
-                encode_time_us,
+                encode_time_us: true_encode_time_us,
                 zero_copy_d3d11: self.zero_copy_d3d11,
             }))
         }
@@ -1393,5 +1427,105 @@ mod tests {
     #[test]
     fn live_arc_b580_mft_encodes_av1_zero_copy_d3d11_obu_and_forced_idr() {
         run_live_mft_codec_check(HardwareCodec::Av1);
+    }
+
+    #[cfg(windows)]
+    fn run_e2e_latency_bench(codec: HardwareCodec, target_packets: usize) {
+        use crate::native_media::sources::list_capture_sources;
+        use crate::native_media::video_capture::{FrameRecv, VideoCaptureConfig, WgcVideoCaptureSession};
+        use std::time::Duration;
+
+        let list = list_capture_sources(false);
+        let mon = list.monitors.first().expect("need at least one monitor");
+        let mut cap = WgcVideoCaptureSession::start(VideoCaptureConfig {
+            source_id: mon.id.clone(),
+            max_width: Some(1920),
+            max_height: Some(1080),
+            max_fps: 60,
+            capture_cursor: false,
+        })
+        .expect("WGC capture start failed");
+
+        let mut encoder: Option<MfHardwareEncoder> = None;
+        let mut latencies_ms: Vec<f64> = Vec::with_capacity(target_packets);
+        let mut sizes_kb: Vec<f64> = Vec::with_capacity(target_packets);
+        let mut first_idr_ms = 0.0f64;
+        let mut actual_w = 0u32;
+        let mut actual_h = 0u32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+
+        while std::time::Instant::now() < deadline && latencies_ms.len() < target_packets {
+            if let FrameRecv::Frame(frame) = cap.recv_frame_timeout(Duration::from_millis(250)) {
+                if encoder.is_none() {
+                    actual_w = frame.width;
+                    actual_h = frame.height;
+                    let enc = MfHardwareEncoder::new(
+                        EncoderConfig {
+                            codec_preference: Some(codec),
+                            width: frame.width,
+                            height: frame.height,
+                            fps: 60,
+                            bitrate_bps: 6_000_000,
+                            temporal_layers: 1,
+                        },
+                        Some(&frame),
+                    )
+                    .expect("Hardware MFT init failed");
+                    encoder = Some(enc);
+                }
+                if let Some(ref mut enc) = encoder {
+                    let emitted = enc.encode_d3d11_frame(&frame).expect("encode_d3d11_frame failed");
+                    for p in emitted {
+                        let ms = p.encode_time_us as f64 / 1000.0;
+                        if latencies_ms.is_empty() && p.is_keyframe {
+                            first_idr_ms = ms;
+                        }
+                        latencies_ms.push(ms);
+                        sizes_kb.push(p.data.len() as f64 / 1024.0);
+                    }
+                }
+            }
+        }
+
+        let enc_name = encoder.as_ref().map(|e| e.encoder_name().to_string()).unwrap_or_default();
+        let zero_copy = encoder.as_ref().map(|e| e.is_zero_copy_d3d11()).unwrap_or(false);
+        if let Some(mut enc) = encoder {
+            enc.shutdown();
+        }
+        cap.stop();
+
+        assert!(!latencies_ms.is_empty(), "expected encoded packets for {}", codec.as_str());
+        let mut sorted = latencies_ms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let avg_ms = latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64;
+        let p50_ms = sorted[sorted.len() / 2];
+        let p95_idx = ((sorted.len() as f64) * 0.95).floor() as usize;
+        let p95_ms = sorted[p95_idx.min(sorted.len() - 1)];
+        let max_ms = *sorted.last().unwrap_or(&0.0);
+        let avg_kb = sizes_kb.iter().sum::<f64>() / sizes_kb.len() as f64;
+
+        println!(
+            "PHASE5_E2E_BENCH codec={} res={}x{} encoder=\"{}\" zero_copy_d3d11={} frames={} first_idr_ms={:.2} avg_ms={:.2} p50_ms={:.2} p95_ms={:.2} max_ms={:.2} avg_kb={:.1}",
+            codec.as_str(),
+            actual_w,
+            actual_h,
+            enc_name,
+            zero_copy,
+            latencies_ms.len(),
+            first_idr_ms,
+            avg_ms,
+            p50_ms,
+            p95_ms,
+            max_ms,
+            avg_kb
+        );
+    }
+
+    #[cfg(windows)]
+    #[ignore]
+    #[test]
+    fn bench_real_e2e_encode_latency_av1_and_h264() {
+        run_e2e_latency_bench(HardwareCodec::Av1, 60);
+        run_e2e_latency_bench(HardwareCodec::H264, 60);
     }
 }

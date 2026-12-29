@@ -546,6 +546,13 @@ export const nativeMediaApi = {
   getShareStatus() {
     return invoke<NativeShareStatus>('native_media_get_share_status');
   },
+  setSecondaryLayer(input: {
+    enabled: boolean;
+    maxHeight?: number | null;
+    fps?: number | null;
+  }) {
+    return invoke<NativeShareStatus>('native_media_set_secondary_layer', { input });
+  },
 };
 
 export interface NativeShareStatus {
@@ -563,6 +570,10 @@ export interface NativeShareStatus {
   framesEncoded: number;
   keyframesSent: number;
   e2eeEpoch: number;
+  secondaryActive?: boolean;
+  secondaryWidth?: number;
+  secondaryHeight?: number;
+  secondaryFps?: number;
 }
 
 // ── Files ────────────────────────────────────────────────────────

@@ -616,6 +616,7 @@ pub fn run() {
             native_media_cmd::native_media_stop_share,
             native_media_cmd::native_media_update_e2ee_key,
             native_media_cmd::native_media_get_share_status,
+            native_media_cmd::native_media_set_secondary_layer,
             // Files
             files::upload_file,
             files::upload_bytes,

@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  findScreenSharePublications,
+  isLowScreenTrackPublication,
   isOwnScreenPublisher,
   isScreenPublisherIdentity,
   normalizeVoiceParticipantId,
   resolveScreenPublisherDisplayName,
   screenPublisherOwnerId,
+  SecondaryLayerRequesterRegistry,
 } from './nativeScreenShare';
 
 describe('nativeScreenShare helpers', () => {
@@ -63,5 +66,42 @@ describe('nativeScreenShare helpers', () => {
     ).toBe('Veli');
 
     expect(resolveScreenPublisherDisplayName({ identity: 'screen:u-4' }, [])).toBe('u-4');
+  });
+
+  it('distinguishes primary screen and on-demand screen-low publications', () => {
+    const primary = { source: 'screen_share', trackName: 'screen' };
+    const low = { source: 'screen_share', trackName: 'screen-low' };
+    const cam = { source: 'camera', trackName: 'camera' };
+    expect(isLowScreenTrackPublication(low)).toBe(true);
+    expect(isLowScreenTrackPublication(primary)).toBe(false);
+    expect(isLowScreenTrackPublication(null)).toBe(false);
+
+    const found = findScreenSharePublications({
+      videoTrackPublications: new Map([
+        ['c', cam],
+        ['l', low],
+        ['p', primary],
+      ]),
+    });
+    expect(found.primary).toBe(primary);
+    expect(found.low).toBe(low);
+  });
+
+  it('aggregates secondary layer requests choosing lowest profile and expiring stale viewers', () => {
+    const reg = new SecondaryLayerRequesterRegistry();
+    expect(reg.resolveTarget()).toEqual({ enabled: false, maxHeight: null, fps: null });
+
+    reg.upsert('viewer-a', '720p30', 1_000);
+    expect(reg.resolveTarget()).toEqual({ enabled: true, maxHeight: 720, fps: 30 });
+
+    reg.upsert('viewer-b', '480p30', 2_000);
+    expect(reg.resolveTarget()).toEqual({ enabled: true, maxHeight: 480, fps: 30 });
+
+    expect(reg.remove('viewer-b')).toBe(true);
+    expect(reg.resolveTarget()).toEqual({ enabled: true, maxHeight: 720, fps: 30 });
+
+    // Stale entry expires at 45 s TTL
+    expect(reg.prune(47_000)).toBe(true);
+    expect(reg.resolveTarget()).toEqual({ enabled: false, maxHeight: null, fps: null });
   });
 });

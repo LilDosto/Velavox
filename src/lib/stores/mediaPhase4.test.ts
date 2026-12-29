@@ -38,6 +38,26 @@ const mocks = vi.hoisted(() => {
     ),
     stopShare: vi.fn(async () => undefined),
     updateE2eeKey: vi.fn(async () => undefined),
+    setSecondaryLayer: vi.fn(async () => ({
+      active: true,
+      channelId: null,
+      sourceId: null,
+      codec: 'av1',
+      encoderName: 'Intel HW AV1',
+      zeroCopyD3d11: true,
+      audioBackend: null,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 6000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 0,
+      secondaryActive: false,
+      secondaryWidth: 0,
+      secondaryHeight: 0,
+      secondaryFps: 0,
+    })),
     getShareStatus: vi.fn(async () => ({
       active: false,
       channelId: null,
@@ -569,6 +589,118 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
 
     expect(videoReceiver.playoutDelayHint).toBe(0.1);
     expect(audioReceiver.playoutDelayHint).toBeUndefined();
+  });
+
+  it('never auto-subscribes healthy viewers to on-demand screen-low track', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-low-guard');
+    mocks.resolveJoinVoice({
+      token: 'tok',
+      url: 'wss://lk.test',
+      roomName: 'ch-low-guard',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const lowPub = {
+      kind: 'video',
+      source: 'screen_share',
+      trackName: 'screen-low',
+      isMuted: false,
+      isSubscribed: false,
+      setSubscribed: vi.fn(),
+    };
+    const remoteCompanion = {
+      sid: 'sid-screen-u9',
+      identity: 'screen:user-9',
+      metadata: JSON.stringify({ kind: 'screen_publisher', owner_user_id: 'user-9' }),
+    };
+
+    mocks.emitRoom('trackPublished', lowPub, remoteCompanion);
+    expect(lowPub.setSubscribed).toHaveBeenCalledWith(false);
+  });
+
+  it('activates secondary layer on DataReceived request and disables on release/disconnect', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-sec-sig');
+    mocks.resolveJoinVoice({
+      token: 'tok',
+      url: 'wss://lk.test',
+      roomName: 'ch-sec-sig',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const sharePromise = mediaStore.startScreenShare({
+      audio: false,
+      nativeSource: {
+        id: 'monitor:1',
+        kind: 'monitor',
+        title: 'Primary',
+        processName: null,
+        pid: null,
+        width: 1920,
+        height: 1080,
+        audioMode: 'none',
+      },
+    });
+    await Promise.resolve();
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-sec-sig',
+      sourceId: 'monitor:1',
+      codec: 'av1',
+      encoderName: 'Intel HW AV1',
+      zeroCopyD3d11: true,
+      audioBackend: null,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 6000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 1,
+      secondaryActive: false,
+      secondaryWidth: 0,
+      secondaryHeight: 0,
+      secondaryFps: 0,
+    });
+    await sharePromise;
+    mocks.nativeMediaApi.setSecondaryLayer.mockClear();
+
+    const viewer = {
+      sid: 'sid-v1',
+      identity: 'viewer-1',
+      metadata: '{}',
+      audioTrackPublications: new Map(),
+      videoTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    const enc = (obj: unknown) => new TextEncoder().encode(JSON.stringify(obj));
+
+    mocks.emitRoom(
+      'dataReceived',
+      enc({ type: 'screen_low_layer', action: 'request', targetOwnerId: 'me-1', profile: '480p30' }),
+      viewer,
+    );
+    expect(mocks.nativeMediaApi.setSecondaryLayer).toHaveBeenCalledWith({
+      enabled: true,
+      maxHeight: 480,
+      fps: 30,
+    });
+
+    mocks.nativeMediaApi.setSecondaryLayer.mockClear();
+    mocks.emitRoom('participantDisconnected', viewer);
+    expect(mocks.nativeMediaApi.setSecondaryLayer).toHaveBeenCalledWith({
+      enabled: false,
+      maxHeight: null,
+      fps: null,
+    });
   });
 
   it('M1: switchVoiceChannel (voice_channel -> voice_channel) does not emit global leave_voice_channel', async () => {

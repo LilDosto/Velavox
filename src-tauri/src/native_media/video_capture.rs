@@ -168,6 +168,11 @@ impl CapturedNv12Frame {
         &self.device
     }
 
+    #[cfg(windows)]
+    pub(crate) fn context_ref(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext {
+        &self.context
+    }
+
     /// Read contiguous NV12 bytes (Y plane `w*h` + interleaved UV plane `w*h/2`)
     /// into CPU memory for verification tests or software fallback encoders.
     #[cfg(windows)]
@@ -306,6 +311,33 @@ impl WgcVideoCaptureSession {
 impl Drop for WgcVideoCaptureSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::GpuNv12Downscaler;
+
+#[cfg(not(windows))]
+pub struct GpuNv12Downscaler;
+
+#[cfg(not(windows))]
+impl GpuNv12Downscaler {
+    pub fn new(
+        _src_frame: &CapturedNv12Frame,
+        _max_width: u32,
+        _max_height: u32,
+        _fps: u32,
+    ) -> Result<Self, String> {
+        Err("GPU NV12 downscaler is only supported on Windows".to_string())
+    }
+    pub fn output_dims(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    pub fn input_dims(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    pub fn downscale(&mut self, _src: &CapturedNv12Frame) -> Result<CapturedNv12Frame, String> {
+        Err("GPU NV12 downscaler is only supported on Windows".to_string())
     }
 }
 
@@ -525,6 +557,195 @@ mod win_impl {
                 std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
                 hr.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
                 Ok(out_tex.clone())
+            }
+        }
+    }
+
+    /// Pure GPU `ID3D11VideoProcessor` downscaler (`NV12 -> NV12`, BT.709) reusing
+    /// the primary capture frame's `ID3D11Device` / `ID3D11DeviceContext` so secondary
+    /// spatial layers (`720p30` / `480p30`) never touch CPU RAM.
+    pub struct GpuNv12Downscaler {
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+        ring_idx: usize,
+    }
+
+    // Single-owner on the video publisher thread; D3D11 multithread protection is enabled.
+    unsafe impl Send for GpuNv12Downscaler {}
+
+    impl GpuNv12Downscaler {
+        pub fn new(
+            src_frame: &CapturedNv12Frame,
+            max_width: u32,
+            max_height: u32,
+            fps: u32,
+        ) -> Result<Self, String> {
+            let device = src_frame.device_ref();
+            let context = src_frame.context_ref();
+            let in_w = src_frame.width.max(2) & !1;
+            let in_h = src_frame.height.max(2) & !1;
+            let (out_w, out_h) = align_even_dimensions(in_w, in_h, Some(max_width), Some(max_height));
+
+            let video_device: ID3D11VideoDevice = device
+                .cast()
+                .map_err(|e| format!("ID3D11VideoDevice unavailable: {e}"))?;
+            let video_context: ID3D11VideoContext = context
+                .cast()
+                .map_err(|e| format!("ID3D11VideoContext unavailable: {e}"))?;
+            let fps_num = fps.max(1);
+
+            unsafe {
+                let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: DXGI_RATIONAL {
+                        Numerator: fps_num,
+                        Denominator: 1,
+                    },
+                    InputWidth: in_w,
+                    InputHeight: in_h,
+                    OutputFrameRate: DXGI_RATIONAL {
+                        Numerator: fps_num,
+                        Denominator: 1,
+                    },
+                    OutputWidth: out_w,
+                    OutputHeight: out_h,
+                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                };
+                let enumerator = video_device
+                    .CreateVideoProcessorEnumerator(&desc)
+                    .map_err(|e| format!("Downscaler enumerator failed: {e}"))?;
+                let processor = video_device
+                    .CreateVideoProcessor(&enumerator, 0)
+                    .map_err(|e| format!("Downscaler processor failed: {e}"))?;
+
+                let cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: CS_NV12_VIDEO_BT709,
+                };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &cs);
+                video_context.VideoProcessorSetStreamFrameFormat(
+                    &processor,
+                    0,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                );
+                let src_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: in_w as i32,
+                    bottom: in_h as i32,
+                };
+                let dst_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: out_w as i32,
+                    bottom: out_h as i32,
+                };
+                video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+                video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+                video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+
+                let mut nv12_ring = Vec::with_capacity(NV12_POOL_SIZE);
+                for _ in 0..NV12_POOL_SIZE {
+                    let tex_desc = D3D11_TEXTURE2D_DESC {
+                        Width: out_w,
+                        Height: out_h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut tex: Option<ID3D11Texture2D> = None;
+                    device
+                        .CreateTexture2D(&tex_desc, None, Some(&mut tex))
+                        .map_err(|e| format!("Downscaler CreateTexture2D failed: {e}"))?;
+                    let tex = tex.ok_or("Downscaler NV12 texture missing")?;
+                    let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    };
+                    let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+                    video_device
+                        .CreateVideoProcessorOutputView(&tex, &enumerator, &out_view_desc, Some(&mut out_view))
+                        .map_err(|e| format!("Downscaler output view failed: {e}"))?;
+                    let out_view = out_view.ok_or("Downscaler output view missing")?;
+                    nv12_ring.push((tex, out_view));
+                }
+
+                Ok(Self {
+                    video_device,
+                    video_context,
+                    enumerator,
+                    processor,
+                    in_w,
+                    in_h,
+                    out_w,
+                    out_h,
+                    nv12_ring,
+                    ring_idx: 0,
+                })
+            }
+        }
+
+        pub fn output_dims(&self) -> (u32, u32) {
+            (self.out_w, self.out_h)
+        }
+
+        pub fn input_dims(&self) -> (u32, u32) {
+            (self.in_w, self.in_h)
+        }
+
+        pub fn downscale(&mut self, src: &CapturedNv12Frame) -> Result<CapturedNv12Frame, String> {
+            let (out_tex, out_view) = &self.nv12_ring[self.ring_idx];
+            self.ring_idx = (self.ring_idx + 1) % self.nv12_ring.len();
+
+            unsafe {
+                let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0::default(),
+                };
+                let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        &src.texture,
+                        &self.enumerator,
+                        &in_view_desc,
+                        Some(&mut in_view),
+                    )
+                    .map_err(|e| format!("Downscaler input view failed: {e}"))?;
+                let in_view = in_view.ok_or("Downscaler input view missing")?;
+
+                let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+                    ..Default::default()
+                }];
+                let hr = self.video_context.VideoProcessorBlt(&self.processor, out_view, 0, &streams);
+                std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                hr.map_err(|e| format!("Downscaler VideoProcessorBlt failed: {e}"))?;
+                Ok(CapturedNv12Frame {
+                    width: self.out_w,
+                    height: self.out_h,
+                    pts_us: src.pts_us,
+                    sequence: src.sequence,
+                    texture: out_tex.clone(),
+                    device: src.device.clone(),
+                    context: src.context.clone(),
+                })
             }
         }
     }
@@ -926,5 +1147,49 @@ mod tests {
             frames_seen, sample_dims.0, sample_dims.1, sample_bytes_len, had_nonzero_luma, stats
         );
         assert!(frames_seen >= 1, "expected >= 1 live WGC NV12 frame");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_gpu_nv12_downscaler_scales_1080p_to_720p_and_480p_bt709() {
+        let list = crate::native_media::sources::list_capture_sources(false);
+        let monitor = list
+            .monitors
+            .first()
+            .expect("expected at least one monitor for GPU downscaler test");
+
+        let mut session = WgcVideoCaptureSession::start(VideoCaptureConfig {
+            source_id: monitor.id.clone(),
+            max_width: Some(1920),
+            max_height: Some(1080),
+            max_fps: 30,
+            capture_cursor: false,
+        })
+        .expect("WGC capture session failed");
+
+        let src_frame = match session.recv_frame_timeout(Duration::from_millis(1200)) {
+            FrameRecv::Frame(f) => f,
+            FrameRecv::Timeout => panic!("expected source NV12 frame, got Timeout"),
+            FrameRecv::Closed => panic!("expected source NV12 frame, got Closed"),
+        };
+
+        for (max_w, max_h) in [(1280u32, 720u32), (854u32, 480u32)] {
+            let mut downscaler =
+                win_impl::GpuNv12Downscaler::new(&src_frame, max_w, max_h, 30)
+                    .expect("GpuNv12Downscaler init failed");
+            let scaled = downscaler.downscale(&src_frame).expect("GPU downscale failed");
+            assert_eq!(scaled.width % 2, 0);
+            assert_eq!(scaled.height % 2, 0);
+            assert!(scaled.width <= max_w && scaled.height <= max_h);
+            assert_eq!(scaled.pts_us, src_frame.pts_us);
+            let bytes = scaled.read_nv12_bytes().expect("scaled NV12 readback failed");
+            assert_eq!(
+                bytes.len(),
+                (scaled.width as usize) * (scaled.height as usize) * 3 / 2
+            );
+            let y_plane = &bytes[..(scaled.width as usize) * (scaled.height as usize)];
+            assert!(y_plane.iter().any(|&b| b > 0), "downscaled luma must be non-zero");
+        }
+        session.stop();
     }
 }

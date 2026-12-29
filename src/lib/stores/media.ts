@@ -61,10 +61,14 @@ import { settingsApi, mlsApi, nativeMediaApi, type NativeShareStatus } from '$li
 import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
 import {
+  isLowScreenTrackPublication,
   isOwnScreenPublisher,
   isScreenPublisherIdentity,
   normalizeVoiceParticipantId,
   screenPublisherOwnerId,
+  SecondaryLayerRequesterRegistry,
+  type LowLayerProfile,
+  type SecondaryLayerTarget,
 } from '$lib/utils/nativeScreenShare';
 import {
   effectiveContentHint,
@@ -541,6 +545,28 @@ function createMediaStore() {
   /** True while the native Rust companion publisher (`screen:<userId>`) is active. */
   let nativeShareActive = false;
   let nativeShareStatusPollInFlight = false;
+  const secondaryLayerRequesters = new SecondaryLayerRequesterRegistry();
+  let lastSecondaryTargetKey = 'off';
+
+  function syncSecondaryLayerTarget(forceOff = false) {
+    const target: SecondaryLayerTarget =
+      forceOff || !nativeShareActive
+        ? { enabled: false, maxHeight: null, fps: null }
+        : secondaryLayerRequesters.resolveTarget();
+    const key = target.enabled ? `${target.maxHeight}p${target.fps}` : 'off';
+    if (key === lastSecondaryTargetKey) return;
+    lastSecondaryTargetKey = key;
+    if (!nativeShareActive && !forceOff) return;
+    void nativeMediaApi
+      .setSecondaryLayer({
+        enabled: target.enabled,
+        maxHeight: target.maxHeight,
+        fps: target.fps,
+      })
+      .catch((err) => {
+        console.warn('[native-media] setSecondaryLayer failed:', err);
+      });
+  }
   /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
   let mutedByUser = false;
   let previewStream: MediaStream | null = null;
@@ -643,6 +669,26 @@ function createMediaStore() {
       participantSid: participant?.sid ?? null,
       senderIdentity: participant?.identity ?? null,
     };
+    // Control-plane signaling for the on-demand secondary spatial layer (`screen-low`).
+    // Keyed strictly on the verified LiveKit sender identity (`participant.identity`).
+    const msg = parsed as Record<string, unknown>;
+    if (msg.type === 'screen_low_layer' && nativeShareActive && room) {
+      const localId = room.localParticipant?.identity;
+      const senderId = participant?.identity;
+      if (localId && senderId && msg.targetOwnerId === localId && !isScreenPublisherIdentity(senderId)) {
+        const action = msg.action;
+        if (action === 'request' || action === 'heartbeat') {
+          const profile: LowLayerProfile = msg.profile === '480p30' ? '480p30' : '720p30';
+          secondaryLayerRequesters.upsert(senderId, profile, Date.now());
+          syncSecondaryLayerTarget();
+        } else if (action === 'release') {
+          if (secondaryLayerRequesters.remove(senderId)) {
+            syncSecondaryLayerTarget();
+          }
+        }
+      }
+      return;
+    }
     for (const handler of Array.from(roomDataHandlers)) {
       try {
         handler(parsed, meta);
@@ -1695,6 +1741,9 @@ function createMediaStore() {
 
         // 2. Native companion screen-share health sync (detect closed target window/game)
         if (nativeShareActive && !nativeShareStatusPollInFlight) {
+          if (secondaryLayerRequesters.prune(now)) {
+            syncSecondaryLayerTarget();
+          }
           nativeShareStatusPollInFlight = true;
           void nativeMediaApi
             .getShareStatus()
@@ -2224,6 +2273,8 @@ function createMediaStore() {
     e2eeScopeLabel = '';
     nativeShareActive = false;
     nativeShareStatusPollInFlight = false;
+    secondaryLayerRequesters.clear();
+    lastSecondaryTargetKey = 'off';
     terminateE2eeWorker(activeE2eeWorker);
     activeE2eeWorker = null;
     if (!preserveDirectCall) {
@@ -2875,6 +2926,16 @@ function createMediaStore() {
           }
           if (p.videoTrackPublications) {
             for (const pub of p.videoTrackPublications.values()) {
+              // On-demand secondary spatial layer (`screen-low`) is NEVER auto-subscribed;
+              // healthy viewers must stay strictly on the primary `screen` track.
+              if (isLowScreenTrackPublication(pub)) {
+                if (pub.isSubscribed) {
+                  try {
+                    (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+                  } catch { /* best effort */ }
+                }
+                continue;
+              }
               if (!pub.isSubscribed) {
                 try {
                   (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
@@ -2921,6 +2982,14 @@ function createMediaStore() {
         r.on(RoomEvent.TrackPublished, (pub: RemoteTrackPublication, participant?: RemoteParticipant) => {
           if (room !== r) return;
           if (enforceSelfScreenShareUnsubscribe(participant, pub)) return;
+          // On-demand secondary spatial layer (`screen-low`) is opt-in only.
+          if (isLowScreenTrackPublication(pub)) {
+            try {
+              (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+            } catch { /* best effort */ }
+            refresh();
+            return;
+          }
           if (pub.kind === Track.Kind.Video && !pub.isSubscribed) {
             try {
               (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
@@ -3035,6 +3104,9 @@ function createMediaStore() {
           if (isScreenPublisherIdentity(p.identity)) {
             updateParticipants();
             return;
+          }
+          if (p.identity && secondaryLayerRequesters.remove(p.identity)) {
+            syncSecondaryLayerTarget();
           }
           if (room === r) {
             playSfx('userLeave');
@@ -4388,6 +4460,27 @@ function createMediaStore() {
       if (room && prev !== deafened) {
         updateParticipants();
       }
+    },
+
+    /** Request or keep alive the sharer's on-demand `screen-low` spatial layer. */
+    async requestScreenLowLayer(targetOwnerId: string, profile: LowLayerProfile): Promise<boolean> {
+      if (!targetOwnerId) return false;
+      return await this.sendRoomData({
+        type: 'screen_low_layer',
+        action: 'request',
+        targetOwnerId,
+        profile,
+      });
+    },
+
+    /** Release the viewer's demand for the sharer's `screen-low` spatial layer. */
+    async releaseScreenLowLayer(targetOwnerId: string): Promise<boolean> {
+      if (!targetOwnerId) return false;
+      return await this.sendRoomData({
+        type: 'screen_low_layer',
+        action: 'release',
+        targetOwnerId,
+      });
     },
   };
 

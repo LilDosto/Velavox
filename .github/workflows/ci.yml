@@ -42,6 +42,7 @@ jobs:
         env:
           VEILANON_SUPABASE_URL: https://example.supabase.co
           VEILANON_LIVEKIT_URL: wss://example.livekit.cloud
+          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
 
   security-audit:
