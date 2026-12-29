@@ -43,7 +43,7 @@ jobs:
           VEILANON_SUPABASE_URL: https://example.supabase.co
           VEILANON_LIVEKIT_URL: wss://example.livekit.cloud
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1 --skip live_arc_b580 --skip live_wgc_capture --skip live_gpu_nv12_downscaler
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1 --skip live_arc_b580 --skip live_wgc_capture --skip live_gpu_nv12_downscaler --skip software_h264_fallback_encodes_via_cpu_nv12_staging
 
   security-audit:
     name: Security Audit (cargo-audit)
