@@ -75,14 +75,14 @@
 | :--- | :--- | :--- | :--- |
 | **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **LiveKit SFU · 48 kHz Opus · 60 FPS / 12 Mbps** | **Minisign-Signed OTA · AGPL-3.0** |
 
-### Lightweight Footprint (`v1.4.5`, Windows x64)
+### Lightweight Footprint (`v1.4.6`, Windows x64)
 
 | Metric | Velavox | Discord (`Discord.exe`) |
 | :--- | :--- | :--- |
-| **Installer Size (NSIS)** | **19.1 MB** (`20,047,722` bytes) | ~100 – 150 MB |
+| **Installer Size (NSIS)** | **19.0 MB** (`19,973,053` bytes) | ~100 – 150 MB |
 | **Desktop Runtime** | **Tauri v2 + Rust (WebView2)** | Bundled Chromium (Electron) |
-| **Rust Core Process (`ld-chat.exe`)** | **~58.1 MB** (Working Set) | N/A |
-| **Total RAM (Task Manager Private Working Set)** | **~258–300 MB** (`~258 MB` typical, `~300 MB` peak; `0.6%` idle CPU, `0%` GPU across 8 processes — **~50–56% lower**) | **~591 MB** (6 processes) |
+| **Rust Core Process (`ld-chat.exe`)** | **~17.7 MB** (Private Working Set) | N/A |
+| **Total RAM (Task Manager Private Working Set)** | **~168.5 MB** open/idle · **~124.8 MB** in tray (`LOW` mode; **~71% lower**, **~79% in tray**) | **~591 MB** (6 processes) |
 
 ### Preview
 
@@ -197,7 +197,7 @@ winget install LilDosto.Velavox
 ### Verify Installer Integrity (Windows PowerShell)
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.4.5_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.4.6_x64-setup.exe
 ```
 
 Compare the output against `SHA256SUMS.txt` attached to the release before running setup.

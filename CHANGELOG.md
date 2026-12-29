@@ -4,6 +4,18 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.6] - 2026-12-29
+
+### Performance & Memory Optimization
+- **Dramatic RAM Reduction:** Lowered Windows Task Manager Private Working Set from `233.4 MB` to **`168.5 MB`** (open/idle, `−27.8%`) and **`124.8 MB`** (system tray `LOW` mode, `−46.5%`), shrinking the Rust main process from `58.2 MB` to **`17.7 MB`**.
+- **Lean Runtime & Caching:** Split `livekit-client` into a lazy bundle chunk (`~545 KB`), added a reference-counted `blob:` avatar/banner LRU cache, capped in-memory channel history to an 8-channel LRU, consolidated HTTP clients into a shared proxy-aware `reqwest::Client` pool, switched `sysinfo` polling to lightweight targeted refreshes, and tuned SQLite cache/mmap sizing with `PRAGMA shrink_memory`.
+
+### Fixed & Stabilized
+- **Watch Together (YouTube) Sync Engine:** Added remote echo suppression (`createRemoteSyncGuard`), isolated `BUFFERING (3)` states on both client and bridge (`watch-player.html`), introduced clock-skew-immune expected playback time (`playbackRate`-aware), smart drift thresholds (`< 1.5s` ignore, `>= 2.0s` + `3.5s` cooldown), monotonic sequence numbers with deterministic `(updatedAt, actorId)` tie-breaks, reconnect `wt:request_state`, and WebView2 tray `LOW`-mode protection during active co-viewing.
+
+### Added
+- **Smart AV1 + BPP Screen Share & Camera Engine:** Prioritized hardware `powerEfficient: true` verified `AV1 → VP9 → H.264 → VP8` codecs, added **Game / Smooth (`motion`)** and **Desktop / Crisp Text (`detail`)** content modes (`detail` preserves 1080p sharpness at 12–15 FPS on constrained links; `motion` scales cleanly to 720p30 / 540p24), added a `< 2.5 Mbps` weak-uplink protector (disables simulcast and `backupCodec`, camera `480p @ 20–24 FPS` floor with 20% upload headroom), and applied dynamic `x-google-start-bitrate` SDP (`3500–5000 kbps` fiber vs `800–1200 kbps` weak link).
+
 ## [1.4.5] - 2026-12-25
 
 ### Security
