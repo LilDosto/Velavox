@@ -105,8 +105,7 @@
     padding: 4px;
     border-radius: 12px;
     border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-    background: color-mix(in srgb, currentColor 7%, transparent);
-    backdrop-filter: blur(10px);
+    background: color-mix(in srgb, currentColor 9%, transparent);
   }
   .activity-tab {
     display: inline-flex;
@@ -164,7 +163,6 @@
     color: inherit;
     font-size: 10px;
     font-weight: 700;
-    backdrop-filter: blur(6px);
   }
   .track-list { display: flex; flex-direction: column; gap: 6px; }
   .track-row {

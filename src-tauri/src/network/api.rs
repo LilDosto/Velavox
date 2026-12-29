@@ -75,6 +75,8 @@ impl ApiClient {
             // covers a server that accepted the request but never answers.
             .connect_timeout(API_CONNECT_TIMEOUT)
             .timeout(API_REQUEST_TIMEOUT)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
             .connection_verbose(false); // No verbose logging — prevents token leakage
 
         if let Some(proxy_str) = proxy_url {

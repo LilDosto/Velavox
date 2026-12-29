@@ -782,9 +782,8 @@
 
   .veil-dm-profile-sidebar.has-gradient .veil-dmp-activity-card,
   .veil-dm-profile-sidebar.has-gradient .veil-dmp-showcase-wrap {
-    background: rgba(12, 16, 24, 0.56);
+    background: rgba(12, 16, 24, 0.78);
     border-color: rgba(255, 255, 255, 0.14);
-    backdrop-filter: blur(10px);
     color: #e4e4e7;
   }
 
@@ -841,9 +840,8 @@
     color: rgba(241, 245, 249, 0.82);
   }
   .veil-dm-profile-sidebar.has-gradient .veil-dmp-card {
-    background: rgba(12, 16, 24, 0.56);
+    background: rgba(12, 16, 24, 0.78);
     border-color: rgba(255, 255, 255, 0.14);
-    backdrop-filter: blur(10px);
   }
   .veil-dm-profile-sidebar.has-gradient .veil-dmp-footer {
     background: rgba(10, 13, 20, 0.42);

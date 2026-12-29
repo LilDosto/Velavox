@@ -39,8 +39,8 @@
   const messages = $derived(rawMessages.filter(m => !m.deletedAt));
   const hasMore = $derived(store.hasMore[channelId] ?? false);
 
-  const DEFAULT_RENDER_WINDOW = 120;
-  const RENDER_WINDOW_STEP = 80;
+  const DEFAULT_RENDER_WINDOW = 60;
+  const RENDER_WINDOW_STEP = 60;
   let renderWindow = $state(DEFAULT_RENDER_WINDOW);
   let lastWindowChannelId: string | null = null;
 

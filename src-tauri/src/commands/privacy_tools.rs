@@ -47,19 +47,10 @@ pub struct LinkPreviewResult {
 
 // ── HTTP Client Helper ───────────────────────────────────────────────────────
 
-static SHARED_PRIVACY_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
-    once_cell::sync::Lazy::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 LDChat/1.0")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    });
+const PRIVACY_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 LDChat/1.0";
 
 pub fn build_privacy_client(_timeout_secs: u64) -> VeilResult<reqwest::Client> {
-    Ok(SHARED_PRIVACY_CLIENT.clone())
+    Ok(crate::network::http_pool::client_no_redirect())
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -266,6 +257,8 @@ pub async fn check_password_pwned(password: String) -> VeilResult<PwnedCheckResp
     let url = format!("https://api.pwnedpasswords.com/range/{}", prefix);
     let resp = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .header(reqwest::header::USER_AGENT, PRIVACY_USER_AGENT)
         .header("Add-Padding", "true")
         .header("Accept", "text/plain")
         .send()
@@ -304,6 +297,8 @@ pub async fn scan_urlhaus(url: String) -> VeilResult<UrlScanResult> {
     let params = [("url", url_trimmed)];
     let resp = client
         .post("https://urlhaus-api.abuse.ch/v1/url/")
+        .timeout(std::time::Duration::from_secs(8))
+        .header(reqwest::header::USER_AGENT, PRIVACY_USER_AGENT)
         .form(&params)
         .send()
         .await

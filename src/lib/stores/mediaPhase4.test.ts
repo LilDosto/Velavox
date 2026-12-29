@@ -138,6 +138,9 @@ vi.mock('livekit-client', () => ({
       ScreenShareAudio: 'screen_share_audio',
     },
   },
+  ParticipantEvent: {
+    IsSpeakingChanged: 'isSpeakingChanged',
+  },
   VideoPreset: class {
     constructor(
       public width: number,

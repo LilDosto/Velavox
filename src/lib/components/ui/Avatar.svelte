@@ -1,22 +1,15 @@
 <script lang="ts" module>
-  const avatarMemoryCache = new Map<string, string>();
-  const MAX_AVATAR_CACHE = 256;
+  import { avatarBlobCache } from '$lib/stores/imageBlobCache';
 
-  export function cacheAvatar(hash: string, dataUrl: string) {
+  export function cacheAvatar(hash: string, dataUrl: string): string {
     if (hash && dataUrl) {
-      const key = hash.trim();
-      if (avatarMemoryCache.has(key)) avatarMemoryCache.delete(key);
-      while (avatarMemoryCache.size >= MAX_AVATAR_CACHE) {
-        const oldest = avatarMemoryCache.keys().next().value;
-        if (oldest === undefined) break;
-        avatarMemoryCache.delete(oldest);
-      }
-      avatarMemoryCache.set(key, dataUrl);
+      return avatarBlobCache.put(hash, dataUrl);
     }
+    return dataUrl;
   }
 
   export function clearAvatarCache() {
-    avatarMemoryCache.clear();
+    avatarBlobCache.clear();
   }
 </script>
 
@@ -100,25 +93,39 @@
       return;
     }
 
-    const cached = avatarMemoryCache.get(cleanHash);
+    let leasedUrl: string | null = null;
+    const releaseLease = () => {
+      if (leasedUrl) {
+        avatarBlobCache.release(leasedUrl);
+        leasedUrl = null;
+      }
+    };
+
+    const cached = avatarBlobCache.acquire(cleanHash);
     if (cached) {
+      leasedUrl = cached;
       resolvedSrc = cached;
       resolveFailed = false;
-      return;
+      return releaseLease;
     }
 
     let cancelled = false;
     identityApi.getAvatar(cleanHash).then((dataUrl) => {
       if (!cancelled && dataUrl) {
-        cacheAvatar(cleanHash, dataUrl);
-        resolvedSrc = dataUrl;
+        const resolved = cacheAvatar(cleanHash, dataUrl);
+        avatarBlobCache.acquireUrl(resolved);
+        leasedUrl = resolved;
+        resolvedSrc = resolved;
         resolveFailed = false;
         publicFallbackStage = 0;
       }
     }).catch(() => {
       if (!cancelled) resolveFailed = true;
     });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      releaseLease();
+    };
   });
 
   const presenceLabel = $derived(
@@ -149,10 +156,10 @@
   <div class="veil-avatar-inner">
     {#if imgSrc && !resolveFailed}
       {#if showAnimated}
-        <img class="veil-avatar-img" src={stillSrc} alt={name} onerror={handleImgError} />
-        <img class="veil-avatar-img veil-avatar-anim" src={imgSrc} alt="" aria-hidden="true" />
+        <img class="veil-avatar-img" src={stillSrc} alt={name} loading="lazy" decoding="async" onerror={handleImgError} />
+        <img class="veil-avatar-img veil-avatar-anim" src={imgSrc} alt="" aria-hidden="true" loading="lazy" decoding="async" />
       {:else}
-        <img class="veil-avatar-img" src={stillSrc} alt={name} onerror={handleImgError} />
+        <img class="veil-avatar-img" src={stillSrc} alt={name} loading="lazy" decoding="async" onerror={handleImgError} />
       {/if}
     {:else}
       {initials}

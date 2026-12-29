@@ -6,9 +6,9 @@
  * `localStorage`; all object URLs are revoked on LRU eviction or session sign-out.
  */
 
-export const DEFAULT_MAX_ENTRIES = 150;
-export const DEFAULT_MAX_TOTAL_BYTES = 150 * 1024 * 1024;
-export const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024;
+export const DEFAULT_MAX_ENTRIES = 60;
+export const DEFAULT_MAX_TOTAL_BYTES = 48 * 1024 * 1024;
+export const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MAX_CONCURRENCY = 4;
 
 export interface CachedMediaEntry {

@@ -1028,7 +1028,7 @@
   }
   .veil-image-btn:hover .veil-image-overlay { opacity: 1; }
   .veil-image-overlay-icon {
-    background: hsl(220 20% 8% / 0.7);
+    background: hsl(220 20% 8% / 0.84);
     border-radius: var(--radius-full);
     width: 44px;
     height: 44px;
@@ -1036,7 +1036,6 @@
     align-items: center;
     justify-content: center;
     color: #fff;
-    backdrop-filter: blur(4px);
   }
   .veil-media-dl-btn {
     position: absolute;
@@ -1125,8 +1124,7 @@
     width: 56px;
     height: 56px;
     border-radius: 50%;
-    background: rgba(0, 0, 0, 0.6);
-    backdrop-filter: blur(6px);
+    background: rgba(0, 0, 0, 0.72);
     border: 2px solid rgba(255, 255, 255, 0.4);
     color: #fff;
     display: flex;
@@ -1231,9 +1229,7 @@
     padding: 8px 14px;
     min-width: 155px;
     max-width: 200px;
-    background: rgba(14, 16, 26, 0.94);
-    backdrop-filter: blur(20px) saturate(1.4);
-    -webkit-backdrop-filter: blur(20px) saturate(1.4);
+    background: rgba(14, 16, 26, 0.97);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 12px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 4px 12px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255, 255, 255, 0.1);
@@ -1332,9 +1328,7 @@
     align-items: center;
     gap: var(--space-3);
     padding: 10px 14px;
-    background: color-mix(in srgb, var(--veil-bg-elevated, #171b26) 85%, transparent);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+    background: color-mix(in srgb, var(--veil-bg-elevated, #171b26) 96%, transparent);
     border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.1));
     border-radius: var(--radius-xl, 14px);
     min-width: 290px;

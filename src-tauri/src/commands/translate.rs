@@ -47,6 +47,8 @@ pub async fn translate_text(
 
     let response = client
         .post(translate_url())
+        .timeout(TIMEOUT)
+        .header(reqwest::header::USER_AGENT, "LD-Chat-Translate/1.0")
         .header("X-LD-Translate-Key", translate_key())
         .json(&serde_json::json!({
             "text": payload,
@@ -90,15 +92,7 @@ pub async fn translate_text(
 }
 
 fn http_client() -> Result<reqwest::Client, VeilError> {
-    static SHARED_TRANSLATE_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
-        once_cell::sync::Lazy::new(|| {
-            reqwest::Client::builder()
-                .timeout(TIMEOUT)
-                .user_agent("LD-Chat-Translate/1.0")
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        });
-    Ok(SHARED_TRANSLATE_CLIENT.clone())
+    Ok(crate::network::http_pool::client_default())
 }
 
 /// `target` URL gövdesine giriyor: yalnızca ASCII harf/rakam ve tire kabul et.

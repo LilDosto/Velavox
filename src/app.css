@@ -3337,7 +3337,6 @@ select:-webkit-autofill {
   display: block;
   image-rendering: -webkit-optimize-contrast;
   transform: translateZ(0);
-  will-change: transform;
   backface-visibility: hidden;
   transition: opacity var(--t-base, 200ms ease);
 }
@@ -3453,6 +3452,11 @@ select:-webkit-autofill {
 .veil-app[data-has-custom-bg="true"] .veil-messages,
 [data-has-custom-bg="true"] .veil-messages {
   background: transparent !important;
+}
+
+.veil-message-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
 }
 
 /* No per-message backdrop-filter in scrolling lists — prevents compositor thrash */

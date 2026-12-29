@@ -1,7 +1,9 @@
 import { get, writable } from 'svelte/store';
+import { invoke } from '@tauri-apps/api/core';
 import { authStore } from '$lib/stores/auth';
 import { mediaStore } from '$lib/stores/media';
 import { uiStore } from '$lib/stores/ui';
+import { evaluateIncomingVersion } from '$lib/utils/watchTogetherSync';
 
 export type WatchAction = 'open' | 'play' | 'pause' | 'seek' | 'rate' | 'sync';
 
@@ -22,7 +24,9 @@ export interface WatchTogetherPacket {
     | 'yt_sync';
   action?: WatchAction;
   sessionId?: string;
+  seq?: number;
   revision?: number;
+  isHeartbeat?: boolean;
   url?: string;
   title?: string;
   playing?: boolean;
@@ -33,7 +37,9 @@ export interface WatchTogetherPacket {
   updatedAt?: number;
   updatedAtMs?: number;
   sentAt?: number;
+  receivedAt?: number;
   hostUserId?: string | null;
+  actorId?: string;
   senderUserId?: string;
   senderName?: string;
 }
@@ -41,6 +47,7 @@ export interface WatchTogetherPacket {
 export interface WatchTogetherState {
   isOpen: boolean;
   sessionId: string;
+  seq: number;
   revision: number;
   url: string;
   title: string;
@@ -48,13 +55,17 @@ export interface WatchTogetherState {
   currentTime: number;
   playbackRate: number;
   hostUserId: string | null;
+  actorId: string;
   updatedAt: number;
+  receivedAt: number;
   lastRemotePacket: WatchTogetherPacket | null;
+  lastPacketMode: 'accept' | 'heartbeat_drift_only' | null;
 }
 
 const INITIAL_STATE: WatchTogetherState = {
   isOpen: false,
   sessionId: '',
+  seq: 0,
   revision: 0,
   url: '',
   title: '',
@@ -62,8 +73,11 @@ const INITIAL_STATE: WatchTogetherState = {
   currentTime: 0,
   playbackRate: 1,
   hostUserId: null,
+  actorId: '',
   updatedAt: 0,
+  receivedAt: 0,
   lastRemotePacket: null,
+  lastPacketMode: null,
 };
 
 function generateSessionId(): string {
@@ -81,11 +95,27 @@ function senderMeta(): { senderUserId?: string; senderName: string } {
   };
 }
 
+function notifyRustWatchTogetherActive(active: boolean): void {
+  try {
+    void invoke('set_watch_together_active', { active }).catch(() => {});
+  } catch {
+    // Non-Tauri unit test environment.
+  }
+}
+
 function createWatchTogetherStore() {
   const store = writable<WatchTogetherState>({ ...INITIAL_STATE });
   const closedSessions = new Set<string>();
   let wired = false;
   let lastConnectedRoom: unknown = null;
+  let wasConnected = false;
+  let lastReportedActive = false;
+
+  function syncActiveFlag(active: boolean) {
+    if (active === lastReportedActive) return;
+    lastReportedActive = active;
+    notifyRustWatchTogetherActive(active);
+  }
 
   function markClosed(id: string | undefined | null) {
     const clean = id?.trim();
@@ -100,6 +130,7 @@ function createWatchTogetherStore() {
   function resetLocal(clearClosed = false) {
     if (clearClosed) closedSessions.clear();
     store.set({ ...INITIAL_STATE });
+    syncActiveFlag(false);
     if (get(uiStore).watchTogetherOpen) {
       uiStore.setWatchTogetherOpen(false);
     }
@@ -112,18 +143,24 @@ function createWatchTogetherStore() {
     mediaStore.subscribe(($media) => {
       if (!$media.isInCall) {
         lastConnectedRoom = null;
+        wasConnected = false;
         resetLocal(true);
         return;
       }
       const room = mediaStore.getRoom();
-      if (room && $media.connectionState === 'connected' && room !== lastConnectedRoom) {
+      const connectedNow = Boolean(room && $media.connectionState === 'connected');
+      if (connectedNow && (room !== lastConnectedRoom || !wasConnected)) {
         lastConnectedRoom = room;
+        wasConnected = true;
         const myId = get(authStore).identity?.id;
         void mediaStore.sendRoomData({
           type: 'wt:request_state',
           senderUserId: myId,
+          actorId: myId,
           sentAt: Date.now(),
         });
+      } else if (!connectedNow) {
+        wasConnected = false;
       }
     });
 
@@ -137,7 +174,8 @@ function createWatchTogetherStore() {
       if (!isWatchPkt) return;
 
       const myId = get(authStore).identity?.id;
-      if (pkt.senderUserId && myId && pkt.senderUserId === myId) return;
+      const senderId = pkt.actorId || pkt.senderUserId || '';
+      if (senderId && myId && senderId === myId) return;
 
       // Kesin kapatma: wt:close veya WATCH_STOP geldiğinde oturumu anında kilitle ve kapat
       if (pkt.type === 'wt:close' || pkt.type === 'WATCH_STOP') {
@@ -149,25 +187,66 @@ function createWatchTogetherStore() {
 
       if (pkt.type === 'wt:request_state' || pkt.type === 'WATCH_SYNC_REQUEST') {
         // Aktif bileşen host durumunu hemen yanıtlayabilmesi için paketi ilet
-        store.update((s) => ({ ...s, lastRemotePacket: pkt }));
+        store.update((s) => ({ ...s, lastRemotePacket: pkt, lastPacketMode: null }));
         return;
       }
 
       const incomingSession = pkt.sessionId?.trim() || '';
-      if (incomingSession && closedSessions.has(incomingSession)) {
-        // Kapanmış bir oturuma ait gecikmiş veya bayat sync paketlerini tamamen yoksay
+      const cur = get(store);
+      const rawSeq =
+        typeof pkt.seq === 'number' && Number.isFinite(pkt.seq)
+          ? pkt.seq
+          : typeof pkt.revision === 'number' && Number.isFinite(pkt.revision)
+            ? pkt.revision
+            : null;
+      const incomingSeq =
+        rawSeq ?? (incomingSession && incomingSession === cur.sessionId ? cur.seq + 1 : 1);
+      const incomingUpdatedAt = pkt.updatedAt ?? pkt.updatedAtMs ?? pkt.sentAt ?? Date.now();
+      const isHeartbeat =
+        pkt.isHeartbeat === true ||
+        (pkt.action === 'sync' && pkt.type === 'wt:sync' && !pkt.url) ||
+        pkt.type === 'WATCH_SYNC_STATE';
+
+      const decision = evaluateIncomingVersion(
+        {
+          sessionId: cur.sessionId,
+          seq: cur.seq,
+          updatedAt: cur.updatedAt,
+          actorId: cur.actorId,
+        },
+        {
+          sessionId: incomingSession,
+          seq: incomingSeq,
+          updatedAt: incomingUpdatedAt,
+          actorId: senderId,
+          isHeartbeat,
+          url: pkt.url,
+        },
+        closedSessions,
+      );
+
+      if (decision === 'ignore') {
         return;
       }
 
-      const cur = get(store);
-      const incomingRev = typeof pkt.revision === 'number' ? pkt.revision : null;
-      if (
-        incomingSession &&
-        cur.sessionId &&
-        incomingSession === cur.sessionId &&
-        incomingRev !== null &&
-        incomingRev < cur.revision
-      ) {
+      const receivedAt = Date.now();
+      const stampedPkt: WatchTogetherPacket = {
+        ...pkt,
+        seq: incomingSeq,
+        revision: incomingSeq,
+        actorId: senderId,
+        isHeartbeat,
+        receivedAt,
+      };
+
+      if (decision === 'heartbeat_drift_only') {
+        // Heartbeat with equal seq: ONLY notify component to evaluate gentle drift;
+        // never clobber playing, playbackRate, seq, or updatedAt.
+        store.update((s) => ({
+          ...s,
+          lastRemotePacket: stampedPkt,
+          lastPacketMode: 'heartbeat_drift_only',
+        }));
         return;
       }
 
@@ -175,7 +254,6 @@ function createWatchTogetherStore() {
       const nextPlaying = pkt.playing ?? pkt.isPlaying ?? cur.playing;
       const nextTime = pkt.currentTime ?? pkt.positionSec ?? cur.currentTime;
       const nextRate = pkt.playbackRate ?? cur.playbackRate;
-      const nextRev = incomingRev ?? (incomingSession === cur.sessionId ? cur.revision + 1 : 1);
       const nextHost = pkt.hostUserId !== undefined ? pkt.hostUserId : cur.hostUserId;
       const shouldAutoOpen =
         pkt.type === 'wt:open' ||
@@ -186,20 +264,25 @@ function createWatchTogetherStore() {
         if (!get(uiStore).watchTogetherOpen) {
           uiStore.setWatchTogetherOpen(true);
         }
+        syncActiveFlag(true);
       }
 
       store.set({
         isOpen: shouldAutoOpen ? true : cur.isOpen,
         sessionId: incomingSession || cur.sessionId || generateSessionId(),
-        revision: nextRev,
+        seq: incomingSeq,
+        revision: incomingSeq,
         url: nextUrl,
         title: pkt.title ?? cur.title,
         playing: nextPlaying,
         currentTime: nextTime,
         playbackRate: nextRate,
         hostUserId: nextHost ?? null,
-        updatedAt: pkt.sentAt ?? pkt.updatedAt ?? pkt.updatedAtMs ?? Date.now(),
-        lastRemotePacket: pkt,
+        actorId: senderId,
+        updatedAt: incomingUpdatedAt,
+        receivedAt,
+        lastRemotePacket: stampedPkt,
+        lastPacketMode: 'accept',
       });
     });
   }
@@ -226,6 +309,7 @@ function createWatchTogetherStore() {
       const next: WatchTogetherState = {
         isOpen: true,
         sessionId: sid,
+        seq: 1,
         revision: 1,
         url: input.url,
         title: input.title ?? input.url,
@@ -233,10 +317,14 @@ function createWatchTogetherStore() {
         currentTime: input.currentTime ?? 0,
         playbackRate: input.playbackRate ?? 1,
         hostUserId: hostId,
+        actorId: senderUserId ?? '',
         updatedAt: now,
+        receivedAt: now,
         lastRemotePacket: null,
+        lastPacketMode: null,
       };
       store.set(next);
+      syncActiveFlag(true);
       if (!get(uiStore).watchTogetherOpen) {
         uiStore.setWatchTogetherOpen(true);
       }
@@ -245,7 +333,9 @@ function createWatchTogetherStore() {
         type: 'wt:open',
         action: 'open',
         sessionId: sid,
+        seq: 1,
         revision: 1,
+        isHeartbeat: false,
         url: next.url,
         title: next.title,
         playing: next.playing,
@@ -254,6 +344,7 @@ function createWatchTogetherStore() {
         positionSec: next.currentTime,
         playbackRate: next.playbackRate,
         hostUserId: hostId,
+        actorId: senderUserId,
         senderUserId,
         senderName,
         updatedAt: now,
@@ -271,11 +362,14 @@ function createWatchTogetherStore() {
       currentTime: number;
       playbackRate: number;
       hostUserId?: string | null;
+      isHeartbeat?: boolean;
     }): void {
       const cur = get(store);
       const sid = cur.sessionId || generateSessionId();
       if (closedSessions.has(sid)) return;
-      const nextRev = cur.revision + 1;
+      const isHeartbeat = input.isHeartbeat === true;
+      // Passive heartbeats reuse `cur.seq` so they never overtake a peer's explicit action.
+      const nextSeq = isHeartbeat ? Math.max(1, cur.seq) : cur.seq + 1;
       const now = Date.now();
       const { senderUserId, senderName } = senderMeta();
       const hostId = input.hostUserId ?? cur.hostUserId ?? senderUserId ?? null;
@@ -286,21 +380,27 @@ function createWatchTogetherStore() {
         ...cur,
         isOpen: true,
         sessionId: sid,
-        revision: nextRev,
+        seq: nextSeq,
+        revision: nextSeq,
         url,
         title,
         playing: input.playing,
         currentTime: input.currentTime,
         playbackRate: input.playbackRate,
         hostUserId: hostId,
-        updatedAt: now,
+        actorId: isHeartbeat ? cur.actorId : senderUserId ?? '',
+        updatedAt: isHeartbeat ? cur.updatedAt : now,
+        receivedAt: now,
       });
+      syncActiveFlag(true);
 
       void mediaStore.sendRoomData({
         type: 'wt:sync',
         action: input.action,
         sessionId: sid,
-        revision: nextRev,
+        seq: nextSeq,
+        revision: nextSeq,
+        isHeartbeat,
         url,
         title,
         playing: input.playing,
@@ -309,10 +409,11 @@ function createWatchTogetherStore() {
         positionSec: input.currentTime,
         playbackRate: input.playbackRate,
         hostUserId: hostId,
+        actorId: senderUserId,
         senderUserId,
         senderName,
-        updatedAt: now,
-        updatedAtMs: now,
+        updatedAt: isHeartbeat ? cur.updatedAt || now : now,
+        updatedAtMs: isHeartbeat ? cur.updatedAt || now : now,
         sentAt: now,
       });
     },
@@ -324,10 +425,13 @@ function createWatchTogetherStore() {
 
       if (broadcast && get(mediaStore).isInCall) {
         const { senderUserId, senderName } = senderMeta();
+        const closeSeq = cur.seq + 1;
         void mediaStore.sendRoomData({
           type: 'wt:close',
           sessionId: sid || undefined,
-          revision: cur.revision + 1,
+          seq: closeSeq,
+          revision: closeSeq,
+          actorId: senderUserId,
           senderUserId,
           senderName,
           sentAt: Date.now(),
@@ -342,6 +446,7 @@ function createWatchTogetherStore() {
       const myId = get(authStore).identity?.id;
       void mediaStore.sendRoomData({
         type: 'wt:request_state',
+        actorId: myId,
         senderUserId: myId,
         sentAt: Date.now(),
       });

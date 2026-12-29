@@ -4,6 +4,7 @@
 //! Network errors are logged without revealing payload content.
 
 pub mod api;
+pub mod http_pool;
 pub mod realtime;
 pub mod retry;
 pub mod sync;

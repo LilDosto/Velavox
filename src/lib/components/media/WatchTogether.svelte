@@ -13,6 +13,14 @@
     type WatchAction,
     type WatchTogetherPacket,
   } from '$lib/stores/watchTogether';
+  import {
+    YT_STATE,
+    classifyYoutubeBridgeEvent,
+    computeExpectedTime,
+    createRemoteSyncGuard,
+    evaluateDriftAction,
+    interpolateLocalTime,
+  } from '$lib/utils/watchTogetherSync';
 
   interface Props {
     onclose?: () => void;
@@ -59,7 +67,16 @@
   let ytPlaying = $state(false);
   let ytTime = $state(0);
   let ytReady = false;
-  let pendingYtSync: WatchSync | null = null;
+  let ytAutoplayOnMount = $state(false);
+  let ytBuffering = false;
+  let videoBuffering = false;
+  let ytReportedTime = 0;
+  let ytReportedAtMs = 0;
+  let ytCmdSeq = 0;
+  let lastAutoSeekAtMs = 0;
+  let forceNextAlign = false;
+  let pendingYtSync: { packet: WatchSync | WatchTogetherPacket; mode: 'accept' | 'heartbeat_drift_only' } | null = null;
+  const syncGuard = createRemoteSyncGuard();
   const YT_RE = /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/;
   let volume = $state(Number(localStorage.getItem('ldchat_watch_volume') ?? '0.8'));
   let rate = $state(1);
@@ -95,7 +112,6 @@
   let hlsLevels = $state<Array<{ index: number; height: number; label: string }>>([]);
   let hlsLevelIndex = $state<number>(-1);
   let actionNoticeTimer: ReturnType<typeof setTimeout> | null = null;
-  let remoteResetTimer: ReturnType<typeof setTimeout> | null = null;
   let hls: {
     destroy(): void;
     currentLevel: number;
@@ -103,7 +119,6 @@
   } | null = null;
   let lastPublishAt = 0;
   let lastLocalControlAt = 0;
-  let applyingRemote = false;
   let activeOpenToken = 0;
   let watchDestroyed = false;
   let lastHandledPacketRef: WatchTogetherPacket | null = null;
@@ -154,15 +169,6 @@
     }, 3500);
   }
 
-  function markApplyingRemote(): void {
-    applyingRemote = true;
-    if (remoteResetTimer) clearTimeout(remoteResetTimer);
-    remoteResetTimer = setTimeout(() => {
-      applyingRemote = false;
-      remoteResetTimer = null;
-    }, 750);
-  }
-
   function newSession(): string {
     return `watch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   }
@@ -172,8 +178,57 @@
     return m ? m[1] : (value.length === 11 && /^[A-Za-z0-9_-]{11}$/.test(value) ? value : null);
   }
 
-  function postYt(message: Record<string, unknown>): void {
-    ytFrame?.contentWindow?.postMessage({ source: 'ld-chat', ...message }, 'https://ttmadethat.shop');
+  function postYt(message: Record<string, unknown>, includeCmdSeq = false): void {
+    const extra = includeCmdSeq ? { cmdSeq: ++ytCmdSeq } : {};
+    ytFrame?.contentWindow?.postMessage({ source: 'ld-chat', ...message, ...extra }, 'https://ttmadethat.shop');
+  }
+
+  function currentYtInterpolatedTime(nowMs = Date.now()): number {
+    return interpolateLocalTime({
+      reportedTime: ytReportedTime,
+      reportedAtMs: ytReportedAtMs,
+      playing: ytPlaying,
+      buffering: ytBuffering,
+      playbackRate: rate,
+      nowMs,
+    });
+  }
+
+  function alignToAuthoritativeStoreOnce(): void {
+    const wt = get(watchTogetherStore);
+    if (!wt.isOpen || !hasActiveMedia) return;
+    const nowMs = Date.now();
+    const target = computeExpectedTime({
+      position: wt.currentTime,
+      playing: wt.playing,
+      playbackRate: wt.playbackRate,
+      receivedAtMs: wt.receivedAt || nowMs,
+      nowMs,
+    });
+    const localTime = playerModeYoutube ? currentYtInterpolatedTime(nowMs) : (videoEl?.currentTime ?? 0);
+    const decision = evaluateDriftAction({
+      localTime,
+      targetTime: target,
+      playing: wt.playing,
+      baseRate: wt.playbackRate,
+      isYoutube: playerModeYoutube,
+      isPostBufferRealign: true,
+      lastAutoSeekAtMs,
+      nowMs,
+    });
+    if (decision.kind !== 'seek') return;
+    lastAutoSeekAtMs = nowMs;
+    if (playerModeYoutube) {
+      syncGuard.armProgrammatic('seek', { time: decision.targetTime, playing: wt.playing }, nowMs);
+      ytTime = decision.targetTime;
+      ytReportedTime = decision.targetTime;
+      ytReportedAtMs = nowMs;
+      postYt({ type: 'seek', time: decision.targetTime }, true);
+    } else if (videoEl) {
+      syncGuard.armProgrammatic('seek', { time: decision.targetTime, playing: wt.playing }, nowMs);
+      videoEl.currentTime = decision.targetTime;
+      if (audioEl) audioEl.currentTime = decision.targetTime;
+    }
   }
 
   function isAllowedWatchUrl(raw: string): boolean {
@@ -219,6 +274,8 @@
     const myId = get(authStore).identity?.id ?? null;
 
     if (announce) {
+      syncGuard.setAwaitingInitialSync(false);
+      syncGuard.armProgrammatic('open', { playing: true, time: 0, rate }, Date.now());
       const sid = watchTogetherStore.openSession({
         sessionId: forcedSessionId || undefined,
         url: value,
@@ -234,6 +291,9 @@
       lastLocalControlAt = Date.now();
       lastPublishAt = Date.now();
     } else {
+      // Late joiner / remote viewer MUST NOT broadcast t=0 before applying authoritative state.
+      syncGuard.setAwaitingInitialSync(true);
+      syncGuard.armProgrammatic('open', {}, Date.now());
       const storeCur = get(watchTogetherStore);
       sessionId = forcedSessionId || storeCur.sessionId || sessionId || newSession();
       if (storeCur.hostUserId) hostUserId = storeCur.hostUserId;
@@ -242,16 +302,27 @@
     try {
       if (id) {
         cleanupMediaElements();
+        const reuseFrame = playerModeYoutube && ytReady && Boolean(ytFrame?.contentWindow);
         youtubeId = id;
         playerModeYoutube = true;
-        ytReady = false;
+        ytBuffering = false;
+        ytReportedTime = 0;
+        ytReportedAtMs = Date.now();
+        ytTime = 0;
+        ytAutoplayOnMount = announce;
         pendingYtSync = null;
         streamUrl = '';
         dualAudioUrl = null;
         sourceUrl = value;
         title = 'YouTube';
         isLive = false;
-        ytPlaying = announce ? true : get(watchTogetherStore).playing;
+        ytPlaying = announce;
+        if (reuseFrame) {
+          syncGuard.armProgrammatic('open', { playing: announce, time: 0 }, Date.now());
+          postYt({ type: 'loadVideo', videoId: id, startSeconds: 0, autoplay: announce }, true);
+        } else {
+          ytReady = false;
+        }
         await tick();
         return;
       }
@@ -368,16 +439,19 @@
     return playerModeYoutube ? ytTime : (videoEl ? videoEl.currentTime : 0);
   }
 
-  function publish(type: WatchSync['type']): void {
+  function publish(type: WatchSync['type'], isHeartbeat = false): void {
     if (type === 'WATCH_STOP') {
       watchTogetherStore.closeSession(true);
+      return;
+    }
+    if (syncGuard.awaitingInitialSync && type !== 'WATCH_START') {
       return;
     }
     if (!sourceUrl && !streamUrl && !(playerModeYoutube && youtubeId)) return;
     const sentAt = Date.now();
     lastPublishAt = sentAt;
     const playingNow = playerModeYoutube ? ytPlaying : (videoEl ? !videoEl.paused : false);
-    const pos = currentPosition();
+    const pos = playerModeYoutube ? currentYtInterpolatedTime(sentAt) : currentPosition();
     const curStore = get(watchTogetherStore);
 
     if (!curStore.isOpen || !curStore.sessionId) {
@@ -410,70 +484,125 @@
       currentTime: pos,
       playbackRate: rate,
       hostUserId,
+      isHeartbeat,
     });
   }
 
-  function applySync(data: WatchSync | WatchTogetherPacket): void {
+  function applySync(
+    data: WatchSync | WatchTogetherPacket,
+    mode: 'accept' | 'heartbeat_drift_only' = 'accept',
+  ): void {
+    const nowMs = Date.now();
     const action = 'action' in data ? data.action : undefined;
-    const isPeriodic =
-      (action === 'sync' || data.type === 'WATCH_SYNC_STATE') &&
-      data.type !== 'wt:open' &&
-      data.type !== 'WATCH_START';
-    if (isPeriodic && Date.now() - lastLocalControlAt < 1200) {
+    const isHeartbeat =
+      mode === 'heartbeat_drift_only' ||
+      ('isHeartbeat' in data && data.isHeartbeat === true) ||
+      ((action === 'sync' || data.type === 'WATCH_SYNC_STATE') &&
+        data.type !== 'wt:open' &&
+        data.type !== 'WATCH_START');
+    if (isHeartbeat && !forceNextAlign && nowMs - lastLocalControlAt < 1800) {
       return;
     }
 
     const pos = data.currentTime ?? data.positionSec ?? 0;
-    const at = data.sentAt ?? ('updatedAt' in data ? data.updatedAt : undefined) ?? data.updatedAtMs ?? Date.now();
-    const shouldPlay = data.playing ?? data.isPlaying ?? false;
-    const elapsed = shouldPlay ? Math.min(5, Math.max(0, (Date.now() - at) / 1000)) : 0;
-    const target = pos + elapsed;
-    const currentPos = playerModeYoutube ? ytTime : (videoEl?.currentTime ?? 0);
-    const drift = Math.abs(currentPos - target);
-    const isExplicitSeek = action === 'seek' || data.type === 'WATCH_SEEK';
-    const isOpen = action === 'open' || data.type === 'wt:open' || data.type === 'WATCH_START';
-    // Küçük sapmalarda (< 1.0s) kesintisiz devam et, >= 1.2s (veya manuel seek) sapmada temiz seek yap
-    const shouldSeek = isExplicitSeek
-      ? drift >= 0.5
-      : isOpen
-        ? target > 0.5 && drift >= 0.8
-        : drift >= 1.2;
+    const receivedAtMs =
+      ('receivedAt' in data && typeof data.receivedAt === 'number' && data.receivedAt > 0
+        ? data.receivedAt
+        : nowMs);
+    const shouldPlay = data.playing ?? data.isPlaying ?? (playerModeYoutube ? ytPlaying : videoPlaying);
+    const targetRate =
+      typeof data.playbackRate === 'number' && data.playbackRate > 0 ? data.playbackRate : rate;
+    const target = computeExpectedTime({
+      position: pos,
+      playing: shouldPlay,
+      playbackRate: targetRate,
+      receivedAtMs,
+      nowMs,
+    });
+    const currentPos = playerModeYoutube ? currentYtInterpolatedTime(nowMs) : (videoEl?.currentTime ?? 0);
+    const isExplicitSeek = action === 'seek' || data.type === 'WATCH_SEEK' || forceNextAlign;
+    const isInitialSync = syncGuard.awaitingInitialSync || action === 'open' || data.type === 'wt:open' || data.type === 'WATCH_START';
+    const driftDecision = evaluateDriftAction({
+      localTime: currentPos,
+      targetTime: target,
+      playing: shouldPlay,
+      baseRate: targetRate,
+      isYoutube: playerModeYoutube,
+      isExplicitSeek,
+      isInitialSync,
+      lastAutoSeekAtMs,
+      nowMs,
+    });
+    if (forceNextAlign) forceNextAlign = false;
 
     if (playerModeYoutube) {
       if (!ytReady) {
-        pendingYtSync = data as WatchSync;
+        pendingYtSync = { packet: data, mode };
         return;
       }
-      markApplyingRemote();
-      if (shouldSeek) {
-        ytTime = target;
-        postYt({ type: 'seek', time: ytTime });
-      }
-      if (!isPeriodic || ytPlaying !== shouldPlay) {
-        ytPlaying = shouldPlay;
-        postYt({ type: shouldPlay ? 'play' : 'pause' });
-      }
-      if (data.playbackRate && Math.abs(rate - data.playbackRate) > 0.01) {
+      syncGuard.setAwaitingInitialSync(false);
+      if (mode !== 'heartbeat_drift_only' && typeof data.playbackRate === 'number' && Math.abs(rate - data.playbackRate) > 0.01) {
         rate = data.playbackRate;
-        postYt({ type: 'rate', rate });
+        syncGuard.armProgrammatic('rate', { rate }, nowMs);
+        postYt({ type: 'rate', rate }, true);
+      }
+      if (driftDecision.kind === 'seek') {
+        lastAutoSeekAtMs = nowMs;
+        syncGuard.armProgrammatic('seek', { time: driftDecision.targetTime, playing: shouldPlay }, nowMs);
+        ytTime = driftDecision.targetTime;
+        ytReportedTime = driftDecision.targetTime;
+        ytReportedAtMs = nowMs;
+        postYt({ type: 'seek', time: driftDecision.targetTime }, true);
+      }
+      if (mode !== 'heartbeat_drift_only' && (ytPlaying !== shouldPlay || isInitialSync)) {
+        syncGuard.armProgrammatic(shouldPlay ? 'play' : 'pause', { playing: shouldPlay }, nowMs);
+        ytPlaying = shouldPlay;
+        postYt({ type: shouldPlay ? 'play' : 'pause' }, true);
       }
       return;
     }
 
     const el = videoEl;
     if (!el) return;
-    markApplyingRemote();
-    if (data.playbackRate && Math.abs(el.playbackRate - data.playbackRate) > 0.01) {
+    syncGuard.setAwaitingInitialSync(false);
+    if (mode !== 'heartbeat_drift_only' && typeof data.playbackRate === 'number' && Math.abs(rate - data.playbackRate) > 0.01) {
       rate = data.playbackRate;
+      syncGuard.armProgrammatic('rate', { rate }, nowMs);
       el.playbackRate = rate;
       if (audioEl) audioEl.playbackRate = rate;
     }
-    if (shouldSeek) {
-      el.currentTime = target;
-      if (audioEl) audioEl.currentTime = target;
+    if (driftDecision.kind === 'seek') {
+      lastAutoSeekAtMs = nowMs;
+      syncGuard.armProgrammatic('seek', { time: driftDecision.targetTime, playing: shouldPlay }, nowMs);
+      el.currentTime = driftDecision.targetTime;
+      if (audioEl) audioEl.currentTime = driftDecision.targetTime;
+      if (Math.abs(el.playbackRate - rate) > 0.01) {
+        el.playbackRate = rate;
+        if (audioEl) audioEl.playbackRate = rate;
+      }
+    } else if (driftDecision.kind === 'rate_nudge') {
+      if (Math.abs(el.playbackRate - driftDecision.targetRate) > 0.005) {
+        syncGuard.armProgrammatic('rate', { rate: driftDecision.targetRate }, nowMs);
+        el.playbackRate = driftDecision.targetRate;
+        if (audioEl) audioEl.playbackRate = driftDecision.targetRate;
+      }
+    } else if (Math.abs(el.playbackRate - rate) > 0.005) {
+      syncGuard.armProgrammatic('rate', { rate }, nowMs);
+      el.playbackRate = rate;
+      if (audioEl) audioEl.playbackRate = rate;
     }
-    if (shouldPlay && el.paused) { void el.play().catch(() => {}); void audioEl?.play().catch(() => {}); }
-    if (!shouldPlay && !el.paused) { el.pause(); audioEl?.pause(); }
+    if (mode !== 'heartbeat_drift_only') {
+      if (shouldPlay && el.paused) {
+        syncGuard.armProgrammatic('play', { playing: true }, nowMs);
+        void el.play().catch(() => {});
+        void audioEl?.play().catch(() => {});
+      }
+      if (!shouldPlay && !el.paused) {
+        syncGuard.armProgrammatic('pause', { playing: false }, nowMs);
+        el.pause();
+        audioEl?.pause();
+      }
+    }
   }
 
   function applyStateFromStore(): void {
@@ -483,14 +612,17 @@
       type: 'wt:sync',
       action: 'open',
       sessionId: wt.sessionId,
+      seq: wt.seq,
+      revision: wt.seq,
       url: wt.url,
       title: wt.title,
       playing: wt.playing,
       currentTime: wt.currentTime,
       playbackRate: wt.playbackRate,
+      receivedAt: wt.receivedAt || Date.now(),
       sentAt: wt.updatedAt || Date.now(),
       hostUserId: wt.hostUserId ?? undefined,
-    });
+    }, 'accept');
   }
 
   function announceRemoteAction(data: WatchSync | WatchTogetherPacket): void {
@@ -582,10 +714,13 @@
     if (!watchState.isOpen) return;
     if (pkt.hostUserId) hostUserId = pkt.hostUserId;
     if (pkt.sessionId) sessionId = pkt.sessionId;
-    announceRemoteAction(pkt);
+    const mode = watchState.lastPacketMode ?? 'accept';
+    if (mode !== 'heartbeat_drift_only') {
+      announceRemoteAction(pkt);
+    }
 
     if (hasActiveMedia && (!pkt.url || pkt.url === sourceUrl)) {
-      applySync(pkt);
+      applySync(pkt, mode);
     }
   });
 
@@ -593,6 +728,7 @@
   const heartbeat = setInterval(() => {
     const myId = get(authStore).identity?.id;
     if ((!streamUrl && !(playerModeYoutube && youtubeId)) || !inCall) return;
+    if (ytBuffering || videoBuffering) return;
     if (audioEl && videoEl) {
       audioEl.muted = get(mediaStore).isDeafened;
       if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.35) audioEl.currentTime = videoEl.currentTime;
@@ -601,8 +737,8 @@
     }
     const effectiveHost = resolveEffectiveHost();
     if (!effectiveHost || effectiveHost !== myId) return;
-    if (Date.now() - lastPublishAt > 3500) publish('WATCH_SYNC_STATE');
-  }, 4000);
+    if (Date.now() - lastPublishAt > 4500) publish('WATCH_SYNC_STATE', true);
+  }, 5000);
 
   onMount(() => {
     const onWindowMessage = (event: MessageEvent) => {
@@ -614,9 +750,7 @@
         error = typeof data.message === 'string' ? data.message : 'YouTube oynatıcı hatası oluştu.';
         return;
       }
-      const prevPlaying = ytPlaying;
-      if (typeof data.playing === 'boolean') ytPlaying = data.playing;
-      if (typeof data.time === 'number') ytTime = data.time;
+      const nowMs = Date.now();
       if (data.type === 'ready') {
         ytReady = true;
         postYt({ type: 'volume', volume: get(mediaStore).isDeafened ? 0 : volume });
@@ -627,13 +761,73 @@
         if (pendingYtSync) {
           const queued = pendingYtSync;
           pendingYtSync = null;
-          applySync(queued);
-        } else if (ytPlaying) {
-          postYt({ type: 'play' });
+          applySync(queued.packet, queued.mode);
+        } else if (!syncGuard.awaitingInitialSync && ytPlaying) {
+          syncGuard.armProgrammatic('play', { playing: true }, nowMs);
+          postYt({ type: 'play' }, true);
+        } else if (syncGuard.awaitingInitialSync) {
+          applyStateFromStore();
         }
-      } else if (data.type === 'state' && typeof data.playing === 'boolean' && data.playing !== prevPlaying && !applyingRemote) {
-        lastLocalControlAt = Date.now();
-        publish(data.playing ? 'WATCH_PLAY' : 'WATCH_PAUSE');
+        return;
+      }
+      if (data.type !== 'state') return;
+
+      const reportedTime = typeof data.time === 'number' && Number.isFinite(data.time) ? data.time : ytTime;
+      const playerState = typeof data.playerState === 'number' ? data.playerState : undefined;
+      const isBufferingEvt = data.buffering === true || playerState === YT_STATE.BUFFERING;
+      const interpolated = currentYtInterpolatedTime(nowMs);
+      const programmaticFlag = data.programmatic === true;
+      const suppressedPlay = syncGuard.shouldSuppress('play', { playing: true, programmatic: programmaticFlag }, nowMs);
+      const suppressedPause = syncGuard.shouldSuppress('pause', { playing: false, programmatic: programmaticFlag }, nowMs);
+      const suppressedSeek = syncGuard.shouldSuppress('seek', { time: reportedTime, programmatic: programmaticFlag }, nowMs);
+
+      const decision = classifyYoutubeBridgeEvent({
+        playerState,
+        buffering: isBufferingEvt,
+        reason: typeof data.reason === 'string' ? data.reason : undefined,
+        reportedTime,
+        interpolatedLocalTime: interpolated,
+        wasPlaying: ytPlaying,
+        wasBuffering: ytBuffering,
+        suppressedPlay,
+        suppressedPause,
+        suppressedSeek,
+      });
+
+      ytTime = reportedTime;
+      ytReportedTime = reportedTime;
+      ytReportedAtMs = nowMs;
+
+      if (decision.action === 'buffering') {
+        ytBuffering = true;
+        // NEVER flip ytPlaying to false or broadcast WATCH_PAUSE during buffering!
+        return;
+      }
+      if (decision.action === 'buffer_recovered') {
+        ytBuffering = false;
+        ytPlaying = true;
+        // Re-align locally once after buffering finishes; never broadcast play.
+        alignToAuthoritativeStoreOnce();
+        return;
+      }
+      if (playerState === YT_STATE.PLAYING) {
+        ytBuffering = false;
+        ytPlaying = true;
+      } else if (playerState === YT_STATE.PAUSED || playerState === YT_STATE.ENDED) {
+        ytBuffering = false;
+        ytPlaying = false;
+      }
+
+      if (decision.action === 'local_play') {
+        lastLocalControlAt = nowMs;
+        publish('WATCH_PLAY');
+      } else if (decision.action === 'local_pause') {
+        lastLocalControlAt = nowMs;
+        publish('WATCH_PAUSE');
+      } else if (decision.action === 'local_seek') {
+        lastLocalControlAt = nowMs;
+        syncGuard.armProgrammatic('seek', { time: decision.time, playing: ytPlaying }, nowMs);
+        publish('WATCH_SEEK');
       }
     };
     const onDocPointerDown = (e: MouseEvent) => {
@@ -658,7 +852,6 @@
     return () => {
       clearInterval(heartbeat);
       if (actionNoticeTimer) clearTimeout(actionNoticeTimer);
-      if (remoteResetTimer) clearTimeout(remoteResetTimer);
       cleanupMediaElements();
       window.removeEventListener('message', onWindowMessage);
       window.removeEventListener('keydown', onWindowKeyDown);
@@ -670,32 +863,56 @@
     activeOpenToken++;
     clearInterval(heartbeat);
     if (actionNoticeTimer) clearTimeout(actionNoticeTimer);
-    if (remoteResetTimer) clearTimeout(remoteResetTimer);
     cleanupMediaElements();
   });
 
   function togglePlay(): void {
-    lastLocalControlAt = Date.now();
-    if (playerModeYoutube) { ytPlaying = !ytPlaying; postYt({ type: ytPlaying ? 'play' : 'pause' }); publish(ytPlaying ? 'WATCH_PLAY' : 'WATCH_PAUSE'); return; }
+    const nowMs = Date.now();
+    lastLocalControlAt = nowMs;
+    if (playerModeYoutube) {
+      const nextPlaying = !ytPlaying;
+      ytPlaying = nextPlaying;
+      syncGuard.setAwaitingInitialSync(false);
+      syncGuard.armProgrammatic(nextPlaying ? 'play' : 'pause', { playing: nextPlaying }, nowMs);
+      postYt({ type: nextPlaying ? 'play' : 'pause' }, true);
+      publish(nextPlaying ? 'WATCH_PLAY' : 'WATCH_PAUSE');
+      return;
+    }
     const el = videoEl;
     if (!el) return;
+    syncGuard.setAwaitingInitialSync(false);
     if (el.paused) void el.play().catch(() => {}); else el.pause();
   }
 
   function seek(delta: number): void {
-    lastLocalControlAt = Date.now();
-    if (playerModeYoutube) { ytTime = Math.max(0, ytTime + delta); postYt({ type: 'seek', time: ytTime }); publish('WATCH_SEEK'); return; }
+    const nowMs = Date.now();
+    lastLocalControlAt = nowMs;
+    if (playerModeYoutube) {
+      const nextTime = Math.max(0, currentYtInterpolatedTime(nowMs) + delta);
+      ytTime = nextTime;
+      ytReportedTime = nextTime;
+      ytReportedAtMs = nowMs;
+      syncGuard.setAwaitingInitialSync(false);
+      syncGuard.armProgrammatic('seek', { time: nextTime, playing: ytPlaying }, nowMs);
+      postYt({ type: 'seek', time: nextTime }, true);
+      publish('WATCH_SEEK');
+      return;
+    }
     const el = videoEl;
     if (!el) return;
+    syncGuard.setAwaitingInitialSync(false);
     el.currentTime = Math.max(0, el.currentTime + delta);
     if (audioEl) audioEl.currentTime = el.currentTime;
   }
 
   function setRate(next: number): void {
-    lastLocalControlAt = Date.now();
+    const nowMs = Date.now();
+    lastLocalControlAt = nowMs;
     rate = next;
     openPopover = null;
-    if (playerModeYoutube) postYt({ type: 'rate', rate: next });
+    syncGuard.setAwaitingInitialSync(false);
+    syncGuard.armProgrammatic('rate', { rate: next }, nowMs);
+    if (playerModeYoutube) postYt({ type: 'rate', rate: next }, true);
     if (videoEl) videoEl.playbackRate = next;
     if (audioEl) audioEl.playbackRate = next;
     publish('WATCH_RATE');
@@ -743,7 +960,7 @@
       if (refreshedEl) {
         const restorePlayback = () => {
           refreshedEl.removeEventListener('loadedmetadata', restorePlayback);
-          markApplyingRemote();
+          syncGuard.armProgrammatic('seek', { time: prevTime, playing: wasPlaying }, Date.now());
           if (prevTime > 0 && Number.isFinite(prevTime)) {
             refreshedEl.currentTime = prevTime;
             if (audioEl) audioEl.currentTime = prevTime;
@@ -771,8 +988,16 @@
   }
 
   function resync(): void {
-    publish('WATCH_SEEK');
-    toastStore.info('Senkronizasyon isteği gönderildi.');
+    const myId = get(authStore).identity?.id;
+    const effectiveHost = resolveEffectiveHost();
+    if (effectiveHost && myId && effectiveHost === myId) {
+      publish('WATCH_SEEK');
+      toastStore.info('Oda mevcut zamanınıza hizalandı.');
+    } else {
+      forceNextAlign = true;
+      watchTogetherStore.requestState();
+      toastStore.info('Senkronizasyon isteği gönderildi.');
+    }
   }
 
   function closePlayer(announce = true): void {
@@ -788,6 +1013,13 @@
     youtubeId = null;
     playerModeYoutube = false;
     ytReady = false;
+    ytAutoplayOnMount = false;
+    ytBuffering = false;
+    videoBuffering = false;
+    ytReportedTime = 0;
+    ytReportedAtMs = 0;
+    forceNextAlign = false;
+    syncGuard.reset();
     pendingYtSync = null;
     ytPlaying = false;
     ytTime = 0;
@@ -810,11 +1042,38 @@
     toastStore.success('Bağlantı kopyalandı.');
   }
 
-  function onVideoEvent(type: 'play' | 'pause' | 'seeked' | 'ratechange'): void {
-    if (type === 'play') videoPlaying = true;
-    else if (type === 'pause') videoPlaying = false;
-    if (applyingRemote || !hasActiveMedia) return;
-    lastLocalControlAt = Date.now();
+  function onVideoEvent(type: 'play' | 'pause' | 'seeked' | 'ratechange' | 'waiting' | 'playing'): void {
+    const nowMs = Date.now();
+    if (type === 'waiting') {
+      videoBuffering = true;
+      return;
+    }
+    if (type === 'playing') {
+      if (videoBuffering) {
+        videoBuffering = false;
+        videoPlaying = true;
+        alignToAuthoritativeStoreOnce();
+        return;
+      }
+      videoPlaying = true;
+      return;
+    }
+    if (type === 'play') {
+      videoPlaying = true;
+      videoBuffering = false;
+    } else if (type === 'pause') {
+      if (videoBuffering) return;
+      videoPlaying = false;
+    }
+    if (!hasActiveMedia) return;
+    if (type === 'play' || type === 'pause') {
+      if (syncGuard.shouldSuppress(type, { playing: type === 'play' }, nowMs)) return;
+    } else if (type === 'seeked') {
+      if (syncGuard.shouldSuppress('seek', { time: videoEl?.currentTime ?? 0 }, nowMs)) return;
+    } else if (type === 'ratechange') {
+      if (syncGuard.shouldSuppress('rate', { rate: videoEl?.playbackRate ?? rate }, nowMs)) return;
+    }
+    lastLocalControlAt = nowMs;
     if (type === 'play') { void audioEl?.play().catch(() => {}); publish('WATCH_PLAY'); }
     else if (type === 'pause') { audioEl?.pause(); publish('WATCH_PAUSE'); }
     else if (type === 'seeked') { if (audioEl && videoEl) audioEl.currentTime = videoEl.currentTime; publish('WATCH_SEEK'); }
@@ -935,7 +1194,7 @@
           <iframe
             bind:this={ytFrame}
             class="wt-frame"
-            src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}&cb=2`}
+            src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}&autoplay=${ytAutoplayOnMount ? 1 : 0}&cb=3`}
             title="YouTube"
             allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
             referrerpolicy="strict-origin-when-cross-origin"
@@ -949,6 +1208,8 @@
             playsinline
             onplay={() => onVideoEvent('play')}
             onpause={() => onVideoEvent('pause')}
+            onwaiting={() => onVideoEvent('waiting')}
+            onplaying={() => onVideoEvent('playing')}
             onseeked={() => onVideoEvent('seeked')}
             onratechange={() => onVideoEvent('ratechange')}
           ></video>

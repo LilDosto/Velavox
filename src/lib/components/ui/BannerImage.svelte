@@ -1,33 +1,27 @@
 <script lang="ts" module>
+  import { bannerBlobCache } from '$lib/stores/imageBlobCache';
+
   // Public bucket origin. Banners are public by design, so this URL is a
   // synchronous, dependency-free render path beside the IPC/local cache.
-  const bannerMemoryCache = new Map<string, string>();
   const failedPublicHashes = new Set<string>();
-  const MAX_BANNER_CACHE = 128;
 
-  export function cacheBanner(hash: string, dataUrl: string) {
+  export function cacheBanner(hash: string, dataUrl: string): string {
     if (hash && dataUrl) {
-      const key = hash.trim();
-      if (bannerMemoryCache.has(key)) bannerMemoryCache.delete(key);
-      while (bannerMemoryCache.size >= MAX_BANNER_CACHE) {
-        const oldest = bannerMemoryCache.keys().next().value;
-        if (oldest === undefined) break;
-        bannerMemoryCache.delete(oldest);
-      }
-      bannerMemoryCache.set(key, dataUrl);
+      return bannerBlobCache.put(hash, dataUrl);
     }
+    return dataUrl;
   }
 
   export function removeBannerCache(hash: string | null | undefined) {
     if (hash) {
       const key = hash.trim();
-      bannerMemoryCache.delete(key);
+      bannerBlobCache.remove(key);
       failedPublicHashes.delete(key);
     }
   }
 
   export function clearBannerCache() {
-    bannerMemoryCache.clear();
+    bannerBlobCache.clear();
     failedPublicHashes.clear();
   }
 </script>
@@ -67,7 +61,30 @@
   // turns `$effect` into a self-retriggering loop that cancels in-flight loads.
   let lastHash: string | null = null;
   let loadedForCurrentHash = false;
+  let leasedBannerUrl: string | null = null;
   let hoverAnimated = $state(false);
+
+  function releaseBannerLease() {
+    if (leasedBannerUrl) {
+      bannerBlobCache.release(leasedBannerUrl);
+      leasedBannerUrl = null;
+    }
+  }
+
+  function setResolvedBannerSrc(src: string | null) {
+    if (src === resolvedSrc) return;
+    const prev = leasedBannerUrl;
+    if (src && src.startsWith('blob:')) {
+      bannerBlobCache.acquireUrl(src);
+      leasedBannerUrl = src;
+    } else {
+      leasedBannerUrl = null;
+    }
+    resolvedSrc = src;
+    if (prev && prev !== leasedBannerUrl) {
+      bannerBlobCache.release(prev);
+    }
+  }
 
   const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
   const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
@@ -78,9 +95,9 @@
   const showHoverAnimated = $derived(!animate && isAnimated && hoverAnimated && !!resolvedSrc && resolvedSrc !== displaySrc);
 
   const bannerResolverDeps: BannerResolverDeps = {
-    getCached: (key) => bannerMemoryCache.get(key),
+    getCached: (key) => bannerBlobCache.peek(key),
     setCached: cacheBanner,
-    deleteCached: (key) => bannerMemoryCache.delete(key),
+    deleteCached: (key) => bannerBlobCache.remove(key),
     isPublicFailed: (key) => failedPublicHashes.has(key),
     markPublicFailed: (key) => failedPublicHashes.add(key),
     getAvatar: (key, refresh) => identityApi.getAvatar(key, refresh),
@@ -106,7 +123,8 @@
     ).then((recovered) => {
       if (lastHash !== errorHash) return;
       if (recovered) {
-        resolvedSrc = recovered.src;
+        const nextUrl = bannerBlobCache.peek(errorHash) ?? recovered.src;
+        setResolvedBannerSrc(nextUrl);
         imgBroken = false;
       } else {
         imgBroken = true;
@@ -127,26 +145,27 @@
     lastGoodSrc = null;
 
     if (!cleanHash) {
-      resolvedSrc = null;
+      setResolvedBannerSrc(null);
       return;
     }
 
     if (isDirectBannerUrl(cleanHash)) {
-      resolvedSrc = cleanHash;
+      setResolvedBannerSrc(cleanHash);
       return;
     }
 
-    const cached = bannerMemoryCache.get(cleanHash);
+    const cached = bannerBlobCache.peek(cleanHash);
     if (cached) {
-      resolvedSrc = cached;
-      return;
+      setResolvedBannerSrc(cached);
+      return () => releaseBannerLease();
     }
 
-    resolvedSrc = null;
+    setResolvedBannerSrc(null);
     const handle = resolveBannerSource(cleanHash, bannerResolverDeps, {
       onSrc(src) {
         if (lastHash !== cleanHash) return;
-        resolvedSrc = src;
+        const resolved = bannerBlobCache.peek(cleanHash) ?? src;
+        setResolvedBannerSrc(resolved);
         imgBroken = false;
       },
       onBroken() {
@@ -156,7 +175,10 @@
       hasLoaded: () => loadedForCurrentHash,
       isBroken: () => imgBroken,
     });
-    return () => handle.cancel();
+    return () => {
+      handle.cancel();
+      releaseBannerLease();
+    };
   });
 </script>
 
@@ -172,6 +194,7 @@
       src={displaySrc}
       {alt}
       loading="eager"
+      decoding="async"
       class="veil-banner-img loaded"
       onload={() => {
         if (!imgBroken) {
@@ -187,6 +210,7 @@
         alt=""
         aria-hidden="true"
         loading="eager"
+        decoding="async"
         class="veil-banner-img veil-banner-anim loaded"
       />
     {/if}

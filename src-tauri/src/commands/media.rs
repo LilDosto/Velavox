@@ -245,6 +245,11 @@ pub async fn join_voice_channel(
         }
     }
 
+    state.voice_session_active.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(window) = tauri::Manager::get_webview_window(&state.app, "main") {
+        crate::set_webview_memory_level(&window, false);
+    }
+
     // Ephemeral signal over realtime so non-connected users in the space can see who is in the voice channel.
     // Never broadcast global voice_presence for 1:1 DM calls.
     if should_broadcast_voice_presence(input.is_direct_call, is_dm_1to1) {
@@ -274,7 +279,24 @@ pub async fn join_voice_channel(
 /// Broadcast `voice_presence: leave` directly from Rust (used both by the
 /// Tauri IPC command and by tray/app shutdown paths where WebView2 may already
 /// be suspended or closing).
+/// True only when the hidden window may safely enter WebView2 LOW memory mode.
+pub(crate) fn should_enter_tray_low_memory(
+    voice_active: bool,
+    watch_together_active: bool,
+    window_visible: bool,
+) -> bool {
+    !voice_active && !watch_together_active && !window_visible
+}
+
 pub(crate) async fn broadcast_voice_leave(state: &AppState) {
+    state.voice_session_active.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(window) = tauri::Manager::get_webview_window(&state.app, "main") {
+        let wt_active = state.watch_together_active.load(std::sync::atomic::Ordering::Acquire);
+        let visible = window.is_visible().unwrap_or(true);
+        if should_enter_tray_low_memory(false, wt_active, visible) {
+            crate::set_webview_memory_level(&window, true);
+        }
+    }
     if let Some(identity) = state.get_or_restore_identity().await {
         let realtime = state.network.read().await.realtime.clone();
         realtime.broadcast(serde_json::json!({
@@ -283,6 +305,46 @@ pub(crate) async fn broadcast_voice_leave(state: &AppState) {
             "user_id": identity.id.to_string(),
         }));
     }
+}
+
+/// Update whether a voice/direct-call session is active so tray hide only
+/// enters WebView2 low-memory mode when both voice and Watch Together are idle.
+#[tauri::command]
+pub async fn set_voice_session_active(
+    active: bool,
+    state: State<'_, AppState>,
+) -> Result<(), VeilError> {
+    state.voice_session_active.store(active, std::sync::atomic::Ordering::Release);
+    if let Some(window) = tauri::Manager::get_webview_window(&state.app, "main") {
+        let wt_active = state.watch_together_active.load(std::sync::atomic::Ordering::Acquire);
+        let visible = window.is_visible().unwrap_or(true);
+        if active || wt_active {
+            crate::set_webview_memory_level(&window, false);
+        } else if should_enter_tray_low_memory(false, false, visible) {
+            crate::set_webview_memory_level(&window, true);
+        }
+    }
+    Ok(())
+}
+
+/// Update whether Watch Together is active so tray hide never throttles an
+/// active synchronized video session.
+#[tauri::command]
+pub async fn set_watch_together_active(
+    active: bool,
+    state: State<'_, AppState>,
+) -> Result<(), VeilError> {
+    state.watch_together_active.store(active, std::sync::atomic::Ordering::Release);
+    if let Some(window) = tauri::Manager::get_webview_window(&state.app, "main") {
+        let voice_active = state.voice_session_active.load(std::sync::atomic::Ordering::Acquire);
+        let visible = window.is_visible().unwrap_or(true);
+        if active || voice_active {
+            crate::set_webview_memory_level(&window, false);
+        } else if should_enter_tray_low_memory(false, false, visible) {
+            crate::set_webview_memory_level(&window, true);
+        }
+    }
+    Ok(())
 }
 
 /// Leave the current voice channel
@@ -781,5 +843,14 @@ mod tests {
         .expect("must deserialize legacy payload without callId");
         assert_eq!(legacy.kind, "call_invite");
         assert!(legacy.call_id.is_none());
+    }
+
+    #[test]
+    fn tray_low_memory_blocked_during_voice_or_watch_together() {
+        assert!(should_enter_tray_low_memory(false, false, false));
+        assert!(!should_enter_tray_low_memory(true, false, false));
+        assert!(!should_enter_tray_low_memory(false, true, false));
+        assert!(!should_enter_tray_low_memory(true, true, false));
+        assert!(!should_enter_tray_low_memory(false, false, true));
     }
 }

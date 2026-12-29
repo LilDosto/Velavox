@@ -51,9 +51,9 @@ impl Database {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "secure_delete", "ON")?;
-        conn.pragma_update(None, "cache_size", -32000i32)?; // 32MB cache
+        conn.pragma_update(None, "cache_size", -4000i32)?; // 4MB cache
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64); // 128MB mmap (best-effort)
+        let _ = conn.pragma_update(None, "mmap_size", 16_777_216i64); // 16MB mmap (best-effort)
 
         info!("Database opened at {:?}", path);
         Ok(Self {
@@ -63,6 +63,13 @@ impl Database {
             activity_tables_ready: AtomicBool::new(false),
             roles_normalized: AtomicBool::new(false),
         })
+    }
+
+    /// Release idle SQLite page-cache memory and passively checkpoint the WAL.
+    pub fn trim_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        }
     }
 
     /// Drop the on-disk SQLite connection and swap in an in-memory placeholder.

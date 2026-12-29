@@ -165,6 +165,7 @@ pub(crate) async fn send_public_get_pinned(
             .timeout(timeout)
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .resolve_to_addrs(&host, &addrs)
             .build()
             .map_err(VeilError::NetworkError)?;
@@ -276,16 +277,7 @@ fn cache_put(url: &str, value: &EmbedResult) {
 }
 
 fn client() -> Result<reqwest::Client, VeilError> {
-    static SHARED_EMBED_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TIMEOUT)
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    });
-    Ok(SHARED_EMBED_CLIENT.clone())
+    Ok(crate::network::http_pool::client_no_redirect())
 }
 
 fn empty(url: &str, kind: &str) -> EmbedResult {

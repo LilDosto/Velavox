@@ -1967,10 +1967,25 @@ mod windows_sources {
         let mut system = PROCESS_SYS.lock().unwrap_or_else(|e| e.into_inner());
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
-            ProcessRefreshKind::new()
-                .with_exe(UpdateKind::OnlyIfNotSet)
-                .with_cmd(UpdateKind::OnlyIfNotSet),
+            ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
         );
+        // Fetch command lines only for Java/Minecraft candidates instead of retaining
+        // argv vectors for all 250-400 OS processes.
+        let java_pids: Vec<sysinfo::Pid> = system
+            .processes()
+            .values()
+            .filter(|p| {
+                let n = p.name().to_string_lossy();
+                n.eq_ignore_ascii_case("java.exe") || n.eq_ignore_ascii_case("javaw.exe")
+            })
+            .map(|p| p.pid())
+            .collect();
+        if !java_pids.is_empty() {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&java_pids),
+                ProcessRefreshKind::new().with_cmd(UpdateKind::OnlyIfNotSet),
+            );
+        }
         let now = Instant::now();
         let mut failed_pids = FAILED_PID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Prune expired or exited PIDs so the negative cache stays tiny.
@@ -1993,19 +2008,24 @@ mod windows_sources {
                     .unwrap_or_default();
                 path = path.strip_prefix("\\\\?\\").unwrap_or(&path).to_string();
                 let pid = process.pid().as_u32();
-                let mut cmd: Vec<String> = process
-                    .cmd()
-                    .iter()
-                    .map(|value| value.to_string_lossy().to_string())
-                    .collect();
                 let process_titles = titles.remove(&pid).unwrap_or_default();
                 let mut name = process.name().to_string_lossy().to_ascii_lowercase();
+                let is_java = name == "java.exe" || name == "javaw.exe";
+                let mut cmd: Vec<String> = if is_java {
+                    process
+                        .cmd()
+                        .iter()
+                        .map(|value| value.to_string_lossy().to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 if pid > 4
-                    && (path.is_empty() || cmd.is_empty())
+                    && (path.is_empty() || (is_java && cmd.is_empty()))
                     && !should_skip_failed_pid(&failed_pids, pid, now)
                 {
                     if let Some((fb_path, fb_cmd)) =
-                        query_process_fallback(pid, path.is_empty(), cmd.is_empty())
+                        query_process_fallback(pid, path.is_empty(), is_java && cmd.is_empty())
                     {
                         if path.is_empty() {
                             if let Some(p) = fb_path {
@@ -2343,13 +2363,12 @@ mod windows_sources {
     static ART_CACHE: Lazy<Mutex<HashMap<String, (Option<String>, Instant)>>> =
         Lazy::new(|| Mutex::new(HashMap::new()));
 
-    static HTTP: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .user_agent("LD Chat/1.0 (steam cover resolver)")
-            .build()
-            .ok()
-    });
+    const ART_USER_AGENT: &str = "LD Chat/1.0 (steam cover resolver)";
+    const ART_TIMEOUT: Duration = Duration::from_secs(8);
+
+    fn art_client() -> reqwest::Client {
+        crate::network::http_pool::client_default()
+    }
 
     fn clean_artist(raw: &str) -> String {
         let trimmed = raw.trim();
@@ -3562,12 +3581,15 @@ mod windows_sources {
                 return cached;
             }
         }
-        let found = if let Some(client) = HTTP.as_ref() {
+        let found = {
+            let client = art_client();
             let input = format!(
                 r#"{{"ids":[{{"appid":{app_id}}}],"context":{{"country_code":"US"}},"data_request":{{"include_assets":true}}}}"#
             );
             let response = client
                 .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+                .timeout(ART_TIMEOUT)
+                .header(reqwest::header::USER_AGENT, ART_USER_AGENT)
                 .query(&[("input_json", input)])
                 .send()
                 .await;
@@ -3579,8 +3601,6 @@ mod windows_sources {
                     .and_then(|body| parse_store_capsule(&body)),
                 _ => None,
             }
-        } else {
-            None
         };
         let mut cache = CAPSULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         super::write_art_cache_swr(
@@ -3619,9 +3639,12 @@ mod windows_sources {
                 return cached;
             }
         }
-        let found = if let Some(client) = HTTP.as_ref() {
+        let found = {
+            let client = art_client();
             let response = client
                 .get("https://store.steampowered.com/api/appdetails/")
+                .timeout(ART_TIMEOUT)
+                .header(reqwest::header::USER_AGENT, ART_USER_AGENT)
                 .query(&[("appids", app_id.to_string())])
                 .send()
                 .await;
@@ -3644,8 +3667,6 @@ mod windows_sources {
                     None
                 }
             }
-        } else {
-            None
         };
         let mut cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         super::write_art_cache_swr(
@@ -3663,9 +3684,11 @@ mod windows_sources {
         let candidate = format!(
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
         );
-        let client = HTTP.as_ref()?;
+        let client = art_client();
         let ok = client
             .head(&candidate)
+            .timeout(ART_TIMEOUT)
+            .header(reqwest::header::USER_AGENT, ART_USER_AGENT)
             .send()
             .await
             .map(|r| r.status().is_success())
@@ -3715,9 +3738,12 @@ mod windows_sources {
         let mut found: Option<String> = None;
         let mut store_id: Option<u64> = None;
         let mut tiny_fallback: Option<String> = None;
-        if let Some(client) = HTTP.as_ref() {
+        {
+            let client = art_client();
             let response = client
                 .get("https://store.steampowered.com/api/storesearch/")
+                .timeout(ART_TIMEOUT)
+                .header(reqwest::header::USER_AGENT, ART_USER_AGENT)
                 .query(&[("term", term), ("l", "english"), ("cc", "US")])
                 .send()
                 .await;
@@ -3798,9 +3824,12 @@ mod windows_sources {
         }
 
         let mut found: Option<String> = None;
-        if let Some(client) = HTTP.as_ref() {
+        {
+            let client = art_client();
             let response = client
                 .get("https://itunes.apple.com/search")
+                .timeout(ART_TIMEOUT)
+                .header(reqwest::header::USER_AGENT, ART_USER_AGENT)
                 .query(&[("term", term.as_str()), ("limit", "1"), ("entity", "song")])
                 .send()
                 .await;

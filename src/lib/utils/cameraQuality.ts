@@ -1,9 +1,23 @@
-import {
+import type {
+  TrackPublishOptions,
+  VideoCaptureOptions,
+  VideoCodec,
   VideoPreset,
-  type TrackPublishOptions,
-  type VideoCaptureOptions,
-  type VideoCodec,
 } from 'livekit-client';
+
+function makeVideoPreset(
+  width: number,
+  height: number,
+  maxBitrate: number,
+  maxFramerate: number,
+): VideoPreset {
+  return {
+    width,
+    height,
+    aspectRatio: width / height,
+    encoding: { maxBitrate, maxFramerate },
+  } as VideoPreset;
+}
 
 export type WebcamProfileId =
   | '360p15'
@@ -302,10 +316,10 @@ export function buildWebcamPublishOptions(
   const simulcastLayers =
     spec.height >= 1080
       ? [
-          new VideoPreset(854, 480, 900_000, 30),
-          new VideoPreset(1280, 720, 2_200_000, 30),
+          makeVideoPreset(854, 480, 900_000, 30),
+          makeVideoPreset(1280, 720, 2_200_000, 30),
         ]
-      : [new VideoPreset(854, 480, 900_000, 30)];
+      : [makeVideoPreset(854, 480, 900_000, 30)];
 
   return {
     simulcast: true,

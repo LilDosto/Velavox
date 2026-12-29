@@ -111,6 +111,65 @@ interface RealtimeMessageDeletePayload {
 
 const CACHE_KEY_PREFIX = 'veilanon_msg_cache_';
 const MAX_CACHED_MESSAGES_PER_CHANNEL = 100;
+export const MAX_RESIDENT_CHANNELS = 8;
+
+/**
+ * Evict oldest idle channels beyond `maxResident`, preserving the active
+ * channel and any channel with local unconfirmed (`sending`/`failed`/`queued`/
+ * `waiting_key`) bubbles.
+ */
+export function evictOverflowChannels(
+  state: MessageState,
+  lruOrder: string[],
+  activeChannelId: string | null,
+  unconfirmedStatuses: ReadonlySet<Message['status']>,
+  maxResident = MAX_RESIDENT_CHANNELS,
+  onEvict?: (channelId: string, msgs: Message[]) => void,
+): { state: MessageState; lruOrder: string[]; evicted: string[] } {
+  const keys = Object.keys(state.byChannel);
+  if (keys.length <= maxResident) {
+    return { state, lruOrder, evicted: [] };
+  }
+  const ordered = [
+    ...lruOrder.filter((id) => id in state.byChannel),
+    ...keys.filter((id) => !lruOrder.includes(id)),
+  ];
+  const nextByChannel = { ...state.byChannel };
+  const nextHasMore = { ...state.hasMore };
+  const nextLoading = { ...state.loading };
+  const evicted: string[] = [];
+
+  for (const cid of ordered) {
+    if (Object.keys(nextByChannel).length <= maxResident) break;
+    if (cid === activeChannelId) continue;
+    const msgs = nextByChannel[cid];
+    if (Array.isArray(msgs) && msgs.some((m) => unconfirmedStatuses.has(m.status))) {
+      continue;
+    }
+    if (Array.isArray(msgs) && msgs.length > 0) {
+      onEvict?.(cid, msgs);
+    }
+    delete nextByChannel[cid];
+    delete nextHasMore[cid];
+    delete nextLoading[cid];
+    evicted.push(cid);
+  }
+
+  if (evicted.length === 0) {
+    return { state, lruOrder: ordered, evicted };
+  }
+  const evictedSet = new Set(evicted);
+  return {
+    state: {
+      ...state,
+      byChannel: nextByChannel,
+      hasMore: nextHasMore,
+      loading: nextLoading,
+    },
+    lruOrder: ordered.filter((id) => !evictedSet.has(id)),
+    evicted,
+  };
+}
 
 function stripAttachmentKeys(attachments: unknown): unknown[] {
   if (!Array.isArray(attachments)) return [];
@@ -512,7 +571,30 @@ function createMessageStore() {
   const loadInFlight = new Map<string, Promise<void>>();
   /** Channels whose first SQLite transcript page has been loaded into memory. */
   const loadedChannels = new Set<string>();
+  let channelLruOrder: string[] = [];
   let activeChannelGetter: (() => string | null) | undefined;
+
+  function touchAndEvictChannels(s: MessageState, channelId: string): MessageState {
+    channelLruOrder = channelLruOrder.filter((id) => id !== channelId);
+    channelLruOrder.push(channelId);
+    let activeId: string | null = null;
+    try {
+      activeId = activeChannelGetter?.() ?? null;
+    } catch { /* ignore */ }
+    const res = evictOverflowChannels(
+      s,
+      channelLruOrder,
+      activeId,
+      LOCAL_UNCONFIRMED_STATUSES,
+      MAX_RESIDENT_CHANNELS,
+      (evictedId, msgs) => {
+        saveChannelCache(evictedId, msgs);
+        loadedChannels.delete(evictedId);
+      },
+    );
+    channelLruOrder = res.lruOrder;
+    return res.state;
+  }
 
   // ── Admin /clear ────────────────────────────────────────────────────────
   // Runs through the permission-gated Rust purge command: no bot dependency and
@@ -607,7 +689,7 @@ function createMessageStore() {
     if (!hasMemoryList && !isLoaded) {
       return;
     }
-    update(s => ({
+    update(s => touchAndEvictChannels({
       ...s,
       byChannel: {
         ...s.byChannel,
@@ -617,7 +699,7 @@ function createMessageStore() {
         ...s.hasMore,
         [channelId]: Boolean(s.hasMore[channelId]) || liveCount >= 50,
       },
-    }));
+    }, channelId));
   }
 
   function setMlsPendingState(channelId: string, message: string | null) {
@@ -1106,7 +1188,7 @@ function createMessageStore() {
         }
       } catch { /* ignored */ }
 
-      const others = [...cachedOthers, ...prioritizedRemote, ...secondaryRemote].slice(0, 40);
+      const others = [...cachedOthers, ...prioritizedRemote, ...secondaryRemote].slice(0, 12);
 
       if (activeId) {
         void this.syncChannel(activeId);
@@ -1649,7 +1731,7 @@ function createMessageStore() {
             loadedChannels.add(channelId);
           }
 
-          return {
+          return touchAndEvictChannels({
             ...s,
             byChannel: {
               ...s.byChannel,
@@ -1664,7 +1746,7 @@ function createMessageStore() {
                   finalMessages.filter((m) => !m.deletedAt).length >= 50,
             },
             loading: { ...s.loading, [channelId]: false },
-          };
+          }, channelId);
         });
 
         // Await bounded remote sync so ChatView's markRead and `hasMore` see fresh
@@ -1895,6 +1977,7 @@ function createMessageStore() {
       loadInFlight.clear();
       mlsSyncInFlight.clear();
       loadedChannels.clear();
+      channelLruOrder = [];
       activeChannelGetter = undefined;
       if (typeof window !== 'undefined') {
         try {

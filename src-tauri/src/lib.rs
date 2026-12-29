@@ -68,6 +68,7 @@ pub fn run() {
             crate::commands::notifications::set_window_visible(true);
             crate::commands::notifications::set_window_focused(app, true);
             if let Some(window) = app.get_webview_window("main") {
+                crate::set_webview_memory_level(&window, false);
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -293,11 +294,21 @@ pub fn run() {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_refresh = chrono::Utc::now();
+                let mut maintenance_ticks: u32 = 0;
                 loop {
                     interval.tick().await;
                     let Some(state) = refresh_handle.try_state::<AppState>() else {
                         continue;
                     };
+                    maintenance_ticks = maintenance_ticks.wrapping_add(1);
+                    if maintenance_ticks % 10 == 0 {
+                        let db = state.db.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Ok(guard) = db.try_read() {
+                                guard.trim_memory();
+                            }
+                        });
+                    }
                     if state.supabase_refresh_token.read().await.is_none() {
                         continue;
                     }
@@ -389,6 +400,19 @@ pub fn run() {
                             api.prevent_close();
                             crate::commands::notifications::set_window_visible(false);
                             let _ = window_for_close.hide();
+                            if let Some(state) = window_for_close.app_handle().try_state::<AppState>() {
+                                let voice_active = state.voice_session_active.load(std::sync::atomic::Ordering::Acquire);
+                                let wt_active = state.watch_together_active.load(std::sync::atomic::Ordering::Acquire);
+                                if crate::commands::media::should_enter_tray_low_memory(voice_active, wt_active, false) {
+                                    crate::set_webview_memory_level(&window_for_close, true);
+                                }
+                                let db = state.db.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    if let Ok(guard) = db.try_read() {
+                                        guard.trim_memory();
+                                    }
+                                });
+                            }
                             let _ = window_for_close.app_handle().emit("window:hidden-to-tray", ());
                         }
                         tauri::WindowEvent::Focused(focused) => {
@@ -417,6 +441,7 @@ pub fn run() {
                             crate::commands::notifications::set_window_visible(true);
                             crate::commands::notifications::set_window_focused(app, true);
                             if let Some(window) = app.get_webview_window("main") {
+                                crate::set_webview_memory_level(&window, false);
                                 let _ = window.show();
                                 let _ = window.unminimize();
                                 let _ = window.set_focus();
@@ -451,6 +476,7 @@ pub fn run() {
                         }
                         "settings" => {
                             if let Some(window) = app.get_webview_window("main") {
+                                crate::set_webview_memory_level(&window, false);
                                 let _ = window.show();
                                 let _ = window.unminimize();
                                 let _ = window.set_focus();
@@ -495,6 +521,7 @@ pub fn run() {
                         crate::commands::notifications::set_window_visible(true);
                         crate::commands::notifications::set_window_focused(app, true);
                         if let Some(window) = app.get_webview_window("main") {
+                            crate::set_webview_memory_level(&window, false);
                             let is_visible = window.is_visible().unwrap_or(false);
                             let is_minimized = window.is_minimized().unwrap_or(false);
                             if !is_visible || is_minimized {
@@ -570,6 +597,8 @@ pub fn run() {
             // Media
             media::join_voice_channel,
             media::leave_voice_channel,
+            media::set_voice_session_active,
+            media::set_watch_together_active,
             media::get_livekit_token,
             media::set_audio_device,
             media::set_video_device,
@@ -705,6 +734,34 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("Velavox: fatal error while running application");
 }
+
+/// Hint WebView2 to release V8/Blink/GPU caches while hidden in the tray
+/// (only when no voice/call/screen-share session is active). Never calls `TrySuspend()`.
+#[cfg(windows)]
+pub(crate) fn set_webview_memory_level(window: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    let target = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let _ = window.with_webview(move |webview| unsafe {
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let _ = core19.SetMemoryUsageTargetLevel(target);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_webview_memory_level(_window: &tauri::WebviewWindow, _low: bool) {}
 
 /// Strict origin check for WebView2 auto-granted media permissions.
 /// Subframes (YouTube, Twitch, WatchTogether, etc.) are explicitly denied

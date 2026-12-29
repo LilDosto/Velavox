@@ -1338,9 +1338,7 @@
     text-align: center;
     max-width: 420px;
     padding: var(--space-6, 1.5rem);
-    background: rgba(20, 23, 30, 0.9);
-    backdrop-filter: blur(24px);
-    -webkit-backdrop-filter: blur(24px);
+    background: rgba(20, 23, 30, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: var(--radius-xl, 1rem);
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
@@ -1397,8 +1395,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    background: rgba(22, 25, 32, 0.88);
-    backdrop-filter: blur(8px);
+    background: rgba(22, 25, 32, 0.95);
     padding: 4px 8px;
     border-radius: var(--radius-lg);
     border: 1px solid rgba(255, 255, 255, 0.14);

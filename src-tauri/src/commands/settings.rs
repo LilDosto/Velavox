@@ -87,6 +87,9 @@ pub async fn update_settings(
             tracing::warn!("Failed to apply network proxy dynamically: {}", e);
         }
     }
+    if let Err(e) = crate::network::http_pool::apply_proxy(proxy_url.as_deref()) {
+        tracing::warn!("Failed to apply shared HTTP pool proxy dynamically: {}", e);
+    }
 
     if old_show_activity != saved.show_activity {
         super::activity::handle_show_activity_changed(state.inner(), saved.show_activity).await;

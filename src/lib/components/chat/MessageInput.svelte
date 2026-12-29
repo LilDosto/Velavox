@@ -1671,8 +1671,7 @@
     left: 0;
     z-index: var(--z-popover);
     min-width: 180px;
-    background: color-mix(in srgb, var(--veil-bg-raised) 92%, transparent);
-    backdrop-filter: blur(14px);
+    background: color-mix(in srgb, var(--veil-bg-raised) 97%, transparent);
     border: 1px solid var(--veil-border);
     border-radius: var(--radius-xl);
     box-shadow: var(--shadow-xl);
@@ -1779,7 +1778,6 @@
     border-radius: var(--radius-lg, 10px);
     padding: 6px 10px;
     box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.05);
-    backdrop-filter: blur(16px);
     pointer-events: none;
     opacity: 0;
     visibility: hidden;
@@ -1970,9 +1968,7 @@
     justify-content: space-between;
     gap: var(--space-2);
     padding: 6px 10px;
-    background: color-mix(in srgb, var(--veil-bg-elevated) 95%, transparent);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: color-mix(in srgb, var(--veil-bg-elevated) 98%, transparent);
     border: 1px solid var(--veil-border);
     border-left: 3px solid var(--veil-brand);
     border-radius: var(--radius-lg);

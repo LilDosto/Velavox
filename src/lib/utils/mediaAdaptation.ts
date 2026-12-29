@@ -1,10 +1,39 @@
-import {
+import type {
   ConnectionQuality,
+  TrackPublishOptions,
+  VideoCodec,
   VideoPreset,
   VideoQuality,
-  type TrackPublishOptions,
-  type VideoCodec,
 } from 'livekit-client';
+
+// Mirror LiveKit wire enums locally so cameraQuality / mediaAdaptation do not
+// force `livekit-client` into the initial eager bundle.
+const LK_VIDEO_QUALITY = {
+  LOW: 0 as VideoQuality,
+  MEDIUM: 1 as VideoQuality,
+  HIGH: 2 as VideoQuality,
+} as const;
+
+const LK_CONN_QUALITY = {
+  Excellent: 'excellent',
+  Good: 'good',
+  Poor: 'poor',
+  Lost: 'lost',
+} as const;
+
+function makeVideoPreset(
+  width: number,
+  height: number,
+  maxBitrate: number,
+  maxFramerate: number,
+): VideoPreset {
+  return {
+    width,
+    height,
+    aspectRatio: width / height,
+    encoding: { maxBitrate, maxFramerate },
+  } as VideoPreset;
+}
 import {
   effectiveDegradationPreference,
   screenShareMaxBitrate,
@@ -57,17 +86,13 @@ export function createAdaptationCounters(startedAtMs = 0): AdaptationCounters {
 
 export function mapConnectionQuality(q: ConnectionQuality | string | undefined): LiveConnectionQuality {
   switch (q) {
-    case ConnectionQuality.Excellent:
-    case 'excellent':
+    case LK_CONN_QUALITY.Excellent:
       return 'excellent';
-    case ConnectionQuality.Good:
-    case 'good':
+    case LK_CONN_QUALITY.Good:
       return 'good';
-    case ConnectionQuality.Poor:
-    case 'poor':
+    case LK_CONN_QUALITY.Poor:
       return 'poor';
-    case ConnectionQuality.Lost:
-    case 'lost':
+    case LK_CONN_QUALITY.Lost:
       return 'lost';
     default:
       return 'unknown';
@@ -92,10 +117,10 @@ export function buildCameraPublishOptions(
 ): TrackPublishOptions {
   const primary = CAMERA_TIER_BITRATES[tier];
   const simulcastLayers = lowCaptureOnly
-    ? [new VideoPreset(320, 180, 160_000, 15)]
+    ? [makeVideoPreset(320, 180, 160_000, 15)]
     : [
-        new VideoPreset(320, 180, 160_000, 15),
-        new VideoPreset(640, 360, 500_000, 24),
+        makeVideoPreset(320, 180, 160_000, 15),
+        makeVideoPreset(640, 360, 500_000, 24),
       ];
 
   return {
@@ -115,13 +140,13 @@ export function computeScreenShareLowerLayer(
   fps: ScreenShareFps,
 ): VideoPreset {
   if (resolution === '480p') {
-    return new VideoPreset(426, 240, 220_000, Math.min(fps, 15));
+    return makeVideoPreset(426, 240, 220_000, Math.min(fps, 15));
   }
   if (resolution === '720p') {
-    return new VideoPreset(640, 360, fps >= 60 ? 550_000 : 350_000, Math.min(fps, 24));
+    return makeVideoPreset(640, 360, fps >= 60 ? 550_000 : 350_000, Math.min(fps, 24));
   }
   // 1080p / source -> sharp 540p base layer for weak connections, grid tiles, and PiP
-  return new VideoPreset(960, 540, fps >= 60 ? 900_000 : 550_000, Math.min(fps, 30));
+  return makeVideoPreset(960, 540, fps >= 60 ? 900_000 : 550_000, Math.min(fps, 30));
 }
 
 /**
@@ -151,7 +176,7 @@ export function buildScreenSharePublishOptions(
       maxFramerate: quality.fps,
     },
     ...(enableSimulcast
-      ? { screenShareSimulcastLayers: [new VideoPreset(1280, 720, 1_800_000, 30)] }
+      ? { screenShareSimulcastLayers: [makeVideoPreset(1280, 720, 1_800_000, 30)] }
       : {}),
     degradationPreference: effectiveDegradationPreference(quality),
   };
@@ -456,29 +481,29 @@ export function resolveSubscriberVideoQuality(opts: {
   connectionQuality: LiveConnectionQuality;
   isScreenShare: boolean;
 }): VideoQuality {
-  if (opts.viewerQualityPref === 'high') return VideoQuality.HIGH;
-  if (opts.viewerQualityPref === 'medium') return VideoQuality.MEDIUM;
-  if (opts.viewerQualityPref === 'low') return VideoQuality.LOW;
+  if (opts.viewerQualityPref === 'high') return LK_VIDEO_QUALITY.HIGH;
+  if (opts.viewerQualityPref === 'medium') return LK_VIDEO_QUALITY.MEDIUM;
+  if (opts.viewerQualityPref === 'low') return LK_VIDEO_QUALITY.LOW;
 
   if (opts.isPiP) {
-    return VideoQuality.LOW;
+    return LK_VIDEO_QUALITY.LOW;
   }
   if (opts.viewerDataSaver) {
-    return opts.focused && opts.isScreenShare ? VideoQuality.MEDIUM : VideoQuality.LOW;
+    return opts.focused && opts.isScreenShare ? LK_VIDEO_QUALITY.MEDIUM : LK_VIDEO_QUALITY.LOW;
   }
   if (opts.connectionQuality === 'poor' || opts.connectionQuality === 'lost') {
-    return opts.focused && opts.isScreenShare ? VideoQuality.MEDIUM : VideoQuality.LOW;
+    return opts.focused && opts.isScreenShare ? LK_VIDEO_QUALITY.MEDIUM : LK_VIDEO_QUALITY.LOW;
   }
   if (opts.focused) {
-    return VideoQuality.HIGH;
+    return LK_VIDEO_QUALITY.HIGH;
   }
   if (opts.compact) {
-    return VideoQuality.LOW;
+    return LK_VIDEO_QUALITY.LOW;
   }
   // Visible non-compact screen shares on stage (equal grid / split DM view) always
   // request HIGH so text/gameplay never stays blurry on a 540p lower layer.
   if (opts.isScreenShare) {
-    return VideoQuality.HIGH;
+    return LK_VIDEO_QUALITY.HIGH;
   }
-  return VideoQuality.MEDIUM;
+  return LK_VIDEO_QUALITY.MEDIUM;
 }

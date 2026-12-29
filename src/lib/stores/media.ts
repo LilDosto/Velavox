@@ -8,27 +8,60 @@
 import { writable, get } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
 import { humanizeError } from '$lib/utils/humanizeError';
-import {
+import type {
   Room,
-  RoomEvent,
-  ParticipantEvent,
-  Track,
-  AudioPresets,
-  VideoPresets,
   ExternalE2EEKeyProvider,
-  type E2EEOptions,
-  type LocalAudioTrack,
-  type LocalTrackPublication,
-  type Participant,
-  type RemoteParticipant,
-  type RemoteTrack,
-  type RemoteTrackPublication,
-  type AudioCaptureOptions,
-  type VideoCaptureOptions,
-  type ScreenShareCaptureOptions,
-  type TrackPublishOptions,
+  E2EEOptions,
+  LocalAudioTrack,
+  LocalTrackPublication,
+  Participant,
+  RemoteParticipant,
+  RemoteTrack,
+  RemoteTrackPublication,
+  AudioCaptureOptions,
+  VideoCaptureOptions,
+  ScreenShareCaptureOptions,
+  TrackPublishOptions,
+  Track as LiveKitTrack,
 } from 'livekit-client';
-import E2EEWorker from 'livekit-client/e2ee-worker?worker';
+
+type LiveKitModule = typeof import('livekit-client');
+let livekitMod: LiveKitModule | null = null;
+let livekitLoadPromise: Promise<LiveKitModule> | null = null;
+
+async function loadLiveKit(): Promise<LiveKitModule> {
+  if (livekitMod) return livekitMod;
+  livekitLoadPromise ??= import('livekit-client').then((mod) => {
+    livekitMod = mod;
+    return mod;
+  });
+  return livekitLoadPromise;
+}
+
+// Local mirror of LiveKit's wire-value enums so `livekit-client` stays out of
+// the startup bundle until a user joins a voice channel or starts a call.
+const Track = {
+  Source: {
+    Camera: 'camera' as LiveKitTrack.Source.Camera,
+    Microphone: 'microphone' as LiveKitTrack.Source.Microphone,
+    ScreenShare: 'screen_share' as LiveKitTrack.Source.ScreenShare,
+    ScreenShareAudio: 'screen_share_audio' as LiveKitTrack.Source.ScreenShareAudio,
+    Unknown: 'unknown' as LiveKitTrack.Source.Unknown,
+  },
+  Kind: {
+    Audio: 'audio' as LiveKitTrack.Kind.Audio,
+    Video: 'video' as LiveKitTrack.Kind.Video,
+    Unknown: 'unknown' as LiveKitTrack.Kind.Unknown,
+  },
+} as const;
+
+const AudioPresets = {
+  musicHighQualityStereo: { maxBitrate: 128000 },
+} as const;
+
+const VideoPresets = {
+  h720: { resolution: { width: 1280, height: 720, frameRate: 30, aspectRatio: 16 / 9 } },
+} as const;
 import { settingsApi, mlsApi } from '$lib/api/tauri';
 import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
@@ -358,61 +391,78 @@ async function setScreenAudioSenderBitrate(activeRoom: Room, maxBitrate: number)
  * lets receivers keep the previous epoch in their keyring and decrypt both old
  * and new frames.
  */
-class MlsE2eeKeyProvider extends ExternalE2EEKeyProvider {
-  constructor(ratchetWindowSize = 4) {
-    super();
-    // `ExternalE2EEKeyProvider` forces `ratchetWindowSize: 0`; widen it so the
-    // worker keeps neighbouring epoch keys available while frames are in flight.
-    // `getOptions()` exposes the live options object the room hands to the worker.
-    const options = this.getOptions();
-    if (options) {
-      options.ratchetWindowSize = Math.max(2, Math.trunc(ratchetWindowSize));
-      if (typeof options.keyringSize !== 'number' || options.keyringSize < 16) {
-        options.keyringSize = 16;
+type MlsE2eeKeyProviderInstance = ExternalE2EEKeyProvider & {
+  setKey(key: string | Uint8Array | ArrayBuffer, keyIndex?: number): Promise<void>;
+};
+
+let cachedMlsKeyProviderCtor:
+  | (new (ratchetWindowSize?: number) => MlsE2eeKeyProviderInstance)
+  | null = null;
+
+function getMlsE2eeKeyProviderCtor(
+  lk: LiveKitModule,
+): new (ratchetWindowSize?: number) => MlsE2eeKeyProviderInstance {
+  if (cachedMlsKeyProviderCtor) return cachedMlsKeyProviderCtor;
+
+  class MlsE2eeKeyProvider extends lk.ExternalE2EEKeyProvider {
+    constructor(ratchetWindowSize = 4) {
+      super();
+      // `ExternalE2EEKeyProvider` forces `ratchetWindowSize: 0`; widen it so the
+      // worker keeps neighbouring epoch keys available while frames are in flight.
+      // `getOptions()` exposes the live options object the room hands to the worker.
+      const options = this.getOptions();
+      if (options) {
+        options.ratchetWindowSize = Math.max(2, Math.trunc(ratchetWindowSize));
+        if (typeof options.keyringSize !== 'number' || options.keyringSize < 16) {
+          options.keyringSize = 16;
+        }
       }
+    }
+
+    /**
+     * Install `key` at an explicit, monotonically increasing epoch index.
+     * `ExternalE2EEKeyProvider.setKey()` ignores key indices entirely, so the
+     * material is derived exactly like the SDK does (PBKDF2 for strings, HKDF for
+     * raw bytes) and handed to the internal key-registration hook with the index.
+     */
+    override async setKey(
+      key: string | Uint8Array | ArrayBuffer,
+      keyIndex?: number,
+    ): Promise<void> {
+      const raw =
+        typeof key === 'string'
+          ? new TextEncoder().encode(key)
+          : key instanceof Uint8Array
+            ? key
+            : new Uint8Array(key);
+      const material = await crypto.subtle.importKey(
+        'raw',
+        raw,
+        typeof key === 'string' ? { name: 'PBKDF2' } : 'HKDF',
+        false,
+        ['deriveBits', 'deriveKey'],
+      );
+      if (keyIndex === undefined) {
+        // Stock behaviour when no epoch index is supplied.
+        (this as unknown as {
+          onSetEncryptionKey(material: CryptoKey, participantIdentity?: string): void;
+        }).onSetEncryptionKey(material);
+        return;
+      }
+      // `onSetEncryptionKey` is marked @internal in the SDK typings, but it is the
+      // only API that records key material together with its explicit index.
+      (this as unknown as {
+        onSetEncryptionKey(
+          material: CryptoKey,
+          participantIdentity?: string,
+          keyIndex?: number,
+        ): void;
+      }).onSetEncryptionKey(material, undefined, Math.max(0, Math.trunc(keyIndex)));
     }
   }
 
-  /**
-   * Install `key` at an explicit, monotonically increasing epoch index.
-   * `ExternalE2EEKeyProvider.setKey()` ignores key indices entirely, so the
-   * material is derived exactly like the SDK does (PBKDF2 for strings, HKDF for
-   * raw bytes) and handed to the internal key-registration hook with the index.
-   */
-  override async setKey(
-    key: string | Uint8Array | ArrayBuffer,
-    keyIndex?: number,
-  ): Promise<void> {
-    const raw =
-      typeof key === 'string'
-        ? new TextEncoder().encode(key)
-        : key instanceof Uint8Array
-          ? key
-          : new Uint8Array(key);
-    const material = await crypto.subtle.importKey(
-      'raw',
-      raw,
-      typeof key === 'string' ? { name: 'PBKDF2' } : 'HKDF',
-      false,
-      ['deriveBits', 'deriveKey'],
-    );
-    if (keyIndex === undefined) {
-      // Stock behaviour when no epoch index is supplied.
-      (this as unknown as {
-        onSetEncryptionKey(material: CryptoKey, participantIdentity?: string): void;
-      }).onSetEncryptionKey(material);
-      return;
-    }
-    // `onSetEncryptionKey` is marked @internal in the SDK typings, but it is the
-    // only API that records key material together with its explicit index.
-    (this as unknown as {
-      onSetEncryptionKey(
-        material: CryptoKey,
-        participantIdentity?: string,
-        keyIndex?: number,
-      ): void;
-    }).onSetEncryptionKey(material, undefined, Math.max(0, Math.trunc(keyIndex)));
-  }
+  cachedMlsKeyProviderCtor = MlsE2eeKeyProvider;
+  return cachedMlsKeyProviderCtor;
 }
 
 function createMediaStore() {
@@ -466,7 +516,7 @@ function createMediaStore() {
   };
 
   let room: Room | null = null;
-  let activeKeyProvider: MlsE2eeKeyProvider | null = null;
+  let activeKeyProvider: MlsE2eeKeyProviderInstance | null = null;
   /** E2EE worker owned by the active room; terminated whenever the room is disposed. */
   let activeE2eeWorker: Worker | null = null;
   /** Index of the MLS epoch key currently installed (`0` = first key, monotonic). */
@@ -544,7 +594,7 @@ function createMediaStore() {
     gain: GainNode;
     trackSid: string;
     participantId: string;
-    sourceType: Track.Source;
+    sourceType: LiveKitTrack.Source;
     trackId: string;
   }
   let remoteAudioCtx: AudioContext | null = null;
@@ -752,7 +802,7 @@ function createMediaStore() {
     return 1;
   }
 
-  function computeEffectiveAudioVolume(source: Track.Source, participantId: string): number {
+  function computeEffectiveAudioVolume(source: LiveKitTrack.Source, participantId: string): number {
     if (get({ subscribe }).isDeafened) return 0;
     const key = resolveParticipantVolKey(participantId);
     const baseVol = source === Track.Source.ScreenShareAudio
@@ -788,7 +838,7 @@ function createMediaStore() {
           el.volume = 0;
           return;
         }
-        const source = (el.dataset.source as Track.Source) || Track.Source.Microphone;
+        const source = (el.dataset.source as LiveKitTrack.Source) || Track.Source.Microphone;
         const pid = el.dataset.participantId || el.dataset.participantSid || '';
         el.muted = isDeafened;
         el.volume = Math.min(1, computeEffectiveAudioVolume(source, pid));
@@ -2212,6 +2262,7 @@ function createMediaStore() {
       isJoining = true;
       /** Generation of this connect; a newer join/switch/leave invalidates it. */
       const seq = ++joinSeq;
+      void invoke('set_voice_session_active', { active: true }).catch(() => {});
 
       // Mute/deafen are user intent, not room state: joining or switching must
       // never silently unmute the microphone or clear an active deafen.
@@ -2221,7 +2272,7 @@ function createMediaStore() {
 
       let targetRoom: Room | null = null;
       let targetWorker: Worker | null = null;
-      let keyProvider: MlsE2eeKeyProvider | null = null;
+      let keyProvider: MlsE2eeKeyProviderInstance | null = null;
       let joinedBackendVoice = false;
       /** True when the E2EE room/key could not even be created (unsupported browser). */
       let e2eeSetupFailed = false;
@@ -2367,9 +2418,16 @@ function createMediaStore() {
             ? Math.max(0, Math.trunc(tokenResp.mlsEpoch!))
             : 0;
 
+        const lk = await loadLiveKit();
+        if (await abortIfStale()) return false;
+        const { Room, RoomEvent, ParticipantEvent } = lk;
+
         activeKeyProvider = null;
         if (effectiveE2eeKey) {
-          const provider = new MlsE2eeKeyProvider();
+          const MlsKeyProvider = getMlsE2eeKeyProviderCtor(lk);
+          const { default: E2EEWorker } = await import('livekit-client/e2ee-worker?worker');
+          if (await abortIfStale()) return false;
+          const provider = new MlsKeyProvider();
           const worker = new E2EEWorker();
           keyProvider = provider;
           targetWorker = worker;
@@ -3102,6 +3160,7 @@ function createMediaStore() {
       lastTimedOutCallId = null;
       callPeerId = peerId;
       activeCallId = callId;
+      void invoke('set_voice_session_active', { active: true }).catch(() => {});
 
       let joined = false;
       try {
@@ -3267,6 +3326,7 @@ function createMediaStore() {
       resetState();
       stopRingSfx();
       playSfx('leave');
+      void invoke('set_voice_session_active', { active: false }).catch(() => {});
       const cleanup = (async () => {
         await disposeRoomSession(r, worker);
         try {

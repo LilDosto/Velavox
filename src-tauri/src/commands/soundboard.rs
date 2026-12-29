@@ -154,15 +154,7 @@ pub async fn fetch_myinstants(
         _ => return Err(crate::error::VeilError::InvalidInput("Geçersiz MyInstants ucu".into())),
     };
     let page = page.max(1);
-    static SHARED_SOUNDBOARD_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
-        once_cell::sync::Lazy::new(|| {
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LD-Chat/1.0")
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        });
-    let client = &*SHARED_SOUNDBOARD_CLIENT;
+    let client = crate::network::http_pool::client_default();
 
     // 1) Our cached VPS proxy.
     let proxy_url = format!(
@@ -171,7 +163,16 @@ pub async fn fetch_myinstants(
         enc(&query),
         page
     );
-    if let Ok(res) = client.get(&proxy_url).send().await {
+    if let Ok(res) = client
+        .get(&proxy_url)
+        .timeout(std::time::Duration::from_secs(15))
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LD-Chat/1.0",
+        )
+        .send()
+        .await
+    {
         if res.status().is_success() {
             if let Ok(json) = res.json::<serde_json::Value>().await {
                 if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
@@ -196,6 +197,11 @@ pub async fn fetch_myinstants(
     };
     let html = client
         .get(&direct)
+        .timeout(std::time::Duration::from_secs(15))
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LD-Chat/1.0",
+        )
         .send()
         .await
         .map_err(|e| crate::error::VeilError::Network(e.to_string()))?

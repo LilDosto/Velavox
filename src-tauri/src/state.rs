@@ -53,6 +53,10 @@ pub struct AppState {
     /// Last explicit user presence status ("online", "away", "dnd", "invisible", "offline").
     /// Owned by Rust so background heartbeats & realtime reconnects mirror the real status even when WebView2 sleeps.
     pub current_presence: Arc<RwLock<String>>,
+    /// True while a voice channel or 1:1 direct call is active (prevents tray LOW memory mode).
+    pub voice_session_active: AtomicBool,
+    /// True while Watch Together is open (prevents tray LOW memory mode from interrupting playback).
+    pub watch_together_active: AtomicBool,
 }
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
@@ -389,6 +393,7 @@ impl AppState {
         let settings = AppSettings::load(&data_dir).unwrap_or_default();
         if let Some(proxy_url) = settings.network_privacy.get_effective_proxy_url() {
             let _ = network.api.apply_proxy(Some(&proxy_url));
+            let _ = crate::network::http_pool::apply_proxy(Some(&proxy_url));
         }
 
         Ok(Self {
@@ -406,6 +411,8 @@ impl AppState {
             role_members_modified: Arc::new(RwLock::new(HashMap::new())),
             spaces_modified: Arc::new(RwLock::new(HashMap::new())),
             current_presence: Arc::new(RwLock::new("online".to_string())),
+            voice_session_active: AtomicBool::new(false),
+            watch_together_active: AtomicBool::new(false),
         })
     }
 

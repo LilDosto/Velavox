@@ -262,16 +262,10 @@ pub async fn scan_link_online(url: String, state: State<'_, AppState>) -> Result
             }
         }
     }
-    static SHARED_SCAN_CLIENT: once_cell::sync::Lazy<reqwest::Client> =
-        once_cell::sync::Lazy::new(|| {
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(8))
-                .user_agent("LD-Chat-LinkScan/1.0")
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        });
-    let response = SHARED_SCAN_CLIENT
+    let response = crate::network::http_pool::client_default()
         .post("https://translate.ttmadethat.shop/api/scan-link")
+        .timeout(std::time::Duration::from_secs(8))
+        .header(reqwest::header::USER_AGENT, "LD-Chat-LinkScan/1.0")
         .header("X-LD-Scan-Key", scan_key())
         .json(&serde_json::json!({ "url": url }))
         .send()
