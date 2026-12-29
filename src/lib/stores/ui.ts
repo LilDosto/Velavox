@@ -28,6 +28,7 @@ export type Modal =
   | 'channel-edit'
   | 'space-settings'
   | 'role-editor'
+  | 'screen-share-picker'
   | null;
 
 export interface BgPlaylistItem {

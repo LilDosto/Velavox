@@ -18,7 +18,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, activity_history, auth, bots, embeds, link_security, youtube, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, notifications, privacy_tools, settings, social, spaces, translate};
+use commands::{activity, activity_history, auth, bots, embeds, link_security, youtube, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, native_media as native_media_cmd, notifications, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -608,6 +608,10 @@ pub fn run() {
             media::move_voice_member,
             media::moderate_voice_member,
             media::read_image_as_base64,
+            // Native media (companion screen:<userId> discovery & preview)
+            native_media_cmd::native_media_probe_capabilities,
+            native_media_cmd::native_media_list_sources,
+            native_media_cmd::native_media_release_preview_resources,
             // Files
             files::upload_file,
             files::upload_bytes,

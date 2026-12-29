@@ -113,6 +113,7 @@ sysinfo = "0.31"
 
 # ── Native LiveKit Publisher (companion screen:<userId> publisher) ───────────
 livekit = { version = "0.15.0", features = ["native-tls"] }
+png = "0.18.1"
 
 # ── WebView2 COM interop (Windows) ───────────────────────────────────────────
 # Media permission auto-grant: microphone/camera/screen prompts are answered
@@ -139,9 +140,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_System_WinRT_Direct3D11",
     "Win32_Media_Audio",

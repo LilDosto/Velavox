@@ -204,6 +204,7 @@ export interface ScreenShareOptions {
   resolution?: { width: number; height: number };
   frameRate?: number;
   audio?: boolean;
+  nativeSource?: import('$lib/utils/screenShareQuality').NativeCaptureSelection | null;
 }
 
 export interface ScreenShareQuality {
@@ -249,6 +250,7 @@ export interface VoiceState {
   activeCameraTier: CameraQualityTier;
   isScreenSharing: boolean;
   activeScreenShareTier: UplinkTier;
+  selectedNativeSource: import('$lib/utils/screenShareQuality').NativeCaptureSelection | null;
   connectionQuality: LiveConnectionQuality;
   viewerDataSaver: boolean;
   viewerVideoQuality: ViewerVideoQualityPref;
@@ -499,6 +501,7 @@ function createMediaStore() {
     activeCameraTier: initialCameraTier,
     isScreenSharing: false,
     activeScreenShareTier: 'high',
+    selectedNativeSource: null,
     connectionQuality: 'unknown',
     viewerDataSaver: initialViewerDataSaver,
     viewerVideoQuality: initialViewerVideoQuality,
@@ -2286,6 +2289,7 @@ function createMediaStore() {
       activeCameraTier: initialTierForPreset(previous.cameraQuality),
       isScreenSharing: false,
       activeScreenShareTier: 'high',
+      selectedNativeSource: null,
       connectionQuality: 'unknown',
       viewerDataSaver: previous.viewerDataSaver,
       viewerVideoQuality: previous.viewerVideoQuality,
@@ -4076,6 +4080,9 @@ function createMediaStore() {
         const captureResolution = explicitResolution ?? resolutionToCapture(preset);
         const frameRate = (options?.frameRate ?? savedQuality.fps) as ScreenSharePreset['fps'];
         const includeAudio = options?.audio ?? savedQuality.audio;
+        if (options?.nativeSource !== undefined) {
+          update((s) => ({ ...s, selectedNativeSource: options.nativeSource ?? null }));
+        }
         const effectiveQuality: ScreenSharePreset = {
           resolution: preset,
           fps: frameRate === 15 || frameRate === 30 || frameRate === 60 ? frameRate : savedQuality.fps,
@@ -4269,6 +4276,7 @@ function createMediaStore() {
           await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
         }
         syncLocalState();
+        update((s) => ({ ...s, selectedNativeSource: null }));
         playSfx('streamStop');
       } catch (err) {
         toastStore.error(humanizeError(err, 'Ekran paylaşımı durdurulamadı.'));

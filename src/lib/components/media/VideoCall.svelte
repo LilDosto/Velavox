@@ -482,7 +482,7 @@
     if (media.isScreenSharing) {
       await mediaStore.stopScreenShare();
     } else {
-      await mediaStore.startScreenShare();
+      uiStore.openModal('screen-share-picker');
     }
   }
 

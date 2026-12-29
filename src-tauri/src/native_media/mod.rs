@@ -12,6 +12,8 @@
 
 use serde::Serialize;
 
+pub mod sources;
+
 /// Supported Media Foundation hardware video encoder names per codec.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HardwareEncoderSupport {
@@ -77,6 +79,11 @@ pub fn probe_capabilities() -> NativeMediaCapabilities {
             webrtc_pre_encoded_supported: true,
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn query_windows_build_number_pub() -> u32 {
+    query_windows_build_number()
 }
 
 #[cfg(windows)]

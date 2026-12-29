@@ -3163,6 +3163,7 @@ dependencies = [
  "openmls_memory_storage",
  "openmls_rust_crypto",
  "openmls_traits",
+ "png",
  "psl",
  "rand 0.8.7",
  "regex",

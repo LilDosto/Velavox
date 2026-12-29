@@ -200,7 +200,7 @@
   async function toggleScreenShare() {
     try {
       if (media.isScreenSharing) await mediaStore.stopScreenShare();
-      else await mediaStore.startScreenShare();
+      else uiStore.openModal('screen-share-picker');
     } catch { /* media store already surfaces the failure */ }
   }
 

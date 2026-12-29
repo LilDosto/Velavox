@@ -6,8 +6,11 @@ import {
   effectiveContentHint,
   effectiveDegradationPreference,
   loadHideLocalScreenPreview,
+  loadScreenShareQuality,
   saveHideLocalScreenPreview,
+  saveScreenShareQuality,
   resolutionToCapture,
+  resolveAudioModeForSource,
   resolveScreenShareCodecOrder,
   screenShareMaxBitrate,
   qualityLabel,
@@ -26,6 +29,8 @@ describe('screenShareQuality', () => {
       adaptive: true,
       codec: 'auto',
       simulcast: false,
+      windowAudioMode: 'app',
+      monitorAudioMode: 'system',
     });
   });
 
@@ -189,5 +194,46 @@ describe('screenShareQuality', () => {
     expect(
       isSoftwareCpuBottleneck({ ...diag!, qualityLimitationReason: 'none' }),
     ).toBe(false);
+  });
+
+  it('defaults window audio to app-only loopback, monitor audio to system, and persists picker preferences', () => {
+    const store = new Map<string, string>();
+    const prevStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      },
+    });
+    try {
+      expect(resolveAudioModeForSource('window', {})).toBe('app');
+      expect(resolveAudioModeForSource('monitor', {})).toBe('system');
+      expect(resolveAudioModeForSource('window', { audio: false })).toBe('none');
+      expect(resolveAudioModeForSource('monitor', { windowAudioMode: 'app' })).toBe('system');
+
+      saveScreenShareQuality({
+        ...DEFAULT_SCREEN_SHARE_QUALITY,
+        resolution: 'source',
+        fps: 60,
+        contentHint: 'detail',
+        codec: 'av1',
+        windowAudioMode: 'app',
+        monitorAudioMode: 'none',
+      });
+      const loaded = loadScreenShareQuality();
+      expect(loaded.resolution).toBe('source');
+      expect(loaded.fps).toBe(60);
+      expect(loaded.contentHint).toBe('detail');
+      expect(loaded.codec).toBe('av1');
+      expect(loaded.windowAudioMode).toBe('app');
+      expect(loaded.monitorAudioMode).toBe('none');
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevStorage,
+      });
+    }
   });
 });

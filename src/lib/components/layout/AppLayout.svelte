@@ -36,6 +36,7 @@
   let roleEditorPromise: Promise<typeof import('../spaces/RoleEditor.svelte')> | null = null;
   let userProfilePromise: Promise<typeof import('../social/UserProfile.svelte')> | null = null;
   let quickSwitcherPromise: Promise<typeof import('../ui/QuickSwitcher.svelte')> | null = null;
+  let screenSharePickerPromise: Promise<typeof import('../media/ScreenSharePickerModal.svelte')> | null = null;
 
   const loadSettingsModal = () => (settingsModalPromise ??= import('../settings/SettingsModal.svelte'));
   const loadCreateSpace = () => (createSpacePromise ??= import('../spaces/CreateSpace.svelte'));
@@ -47,6 +48,7 @@
   const loadRoleEditor = () => (roleEditorPromise ??= import('../spaces/RoleEditor.svelte'));
   const loadUserProfile = () => (userProfilePromise ??= import('../social/UserProfile.svelte'));
   const loadQuickSwitcher = () => (quickSwitcherPromise ??= import('../ui/QuickSwitcher.svelte'));
+  const loadScreenSharePicker = () => (screenSharePickerPromise ??= import('../media/ScreenSharePickerModal.svelte'));
 
   import BottomUserBar from './BottomUserBar.svelte';
 
@@ -818,6 +820,10 @@
       <RoleEditor />
     {/await}
   </Modal>
+{:else if ui.openModal === 'screen-share-picker'}
+  {#await loadScreenSharePicker() then { default: ScreenSharePickerModal }}
+    <ScreenSharePickerModal />
+  {/await}
 {/if}
 
 <!-- Global Quick Switcher (Ctrl+K / Cmd+K) -->

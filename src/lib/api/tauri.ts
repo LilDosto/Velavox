@@ -507,6 +507,23 @@ export const voiceApi = {
   },
 };
 
+export const nativeMediaApi = {
+  probeCapabilities() {
+    return invoke<import('$lib/utils/screenShareQuality').NativeMediaCapabilities>(
+      'native_media_probe_capabilities',
+    );
+  },
+  listSources(includeThumbnails = true) {
+    return invoke<import('$lib/utils/screenShareQuality').NativeCaptureSourceList>(
+      'native_media_list_sources',
+      { includeThumbnails },
+    );
+  },
+  releasePreviewResources() {
+    return invoke<void>('native_media_release_preview_resources');
+  },
+};
+
 // ── Files ────────────────────────────────────────────────────────
 
 export const fileApi = {

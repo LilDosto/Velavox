@@ -4,6 +4,56 @@ export type ScreenShareResolution = '480p' | '720p' | '1080p' | 'source';
 export type ScreenShareFps = 15 | 30 | 60;
 export type ScreenShareContentHint = 'motion' | 'detail';
 export type ScreenShareCodecPref = 'auto' | 'av1' | 'vp9' | 'h264' | 'vp8';
+export type ScreenShareAudioMode = 'app' | 'system' | 'none';
+export type CaptureSourceKind = 'window' | 'monitor';
+
+export interface NativeCaptureSource {
+  id: string;
+  kind: CaptureSourceKind;
+  title: string;
+  process_name: string | null;
+  pid: number | null;
+  width: number;
+  height: number;
+  is_primary: boolean;
+  is_minimized: boolean;
+  thumbnail_data_url: string | null;
+}
+
+export interface NativeCaptureSourceList {
+  monitors: NativeCaptureSource[];
+  windows: NativeCaptureSource[];
+  wgc_supported: boolean;
+  process_loopback_supported: boolean;
+}
+
+export interface NativeMediaCapabilities {
+  wgc_supported: boolean;
+  windows_build: number;
+  process_loopback_supported: boolean;
+  gpu_adapters: string[];
+  hw_encoders: {
+    av1: string[];
+    vp9: string[];
+    h264: string[];
+    hevc: string[];
+  };
+  e2ee_kdf: string;
+  livekit_sdk_version: string;
+  webrtc_builtin_win_hw_encoder: boolean;
+  webrtc_pre_encoded_supported: boolean;
+}
+
+export interface NativeCaptureSelection {
+  id: string;
+  kind: CaptureSourceKind;
+  title: string;
+  processName: string | null;
+  pid: number | null;
+  width: number;
+  height: number;
+  audioMode: ScreenShareAudioMode;
+}
 
 export interface ScreenShareQuality {
   resolution: ScreenShareResolution;
@@ -14,6 +64,10 @@ export interface ScreenShareQuality {
   codec?: ScreenShareCodecPref;
   /** Optional dual-layer simulcast (adds a 720p30 lower layer for weak viewers on 1080p/source). */
   simulcast?: boolean;
+  /** Preferred audio mode when sharing a specific window (defaults to 'app'). */
+  windowAudioMode?: ScreenShareAudioMode;
+  /** Preferred audio mode when sharing an entire monitor (defaults to 'system'). */
+  monitorAudioMode?: 'system' | 'none';
 }
 
 const STORAGE_KEY = 'ldchat_screen_quality';
@@ -55,7 +109,35 @@ export const DEFAULT_SCREEN_SHARE_QUALITY: ScreenShareQuality = {
   adaptive: true,
   codec: 'auto',
   simulcast: false,
+  windowAudioMode: 'app',
+  monitorAudioMode: 'system',
 };
+
+function normalizeWindowAudioMode(raw: unknown, legacyAudio?: boolean): ScreenShareAudioMode {
+  if (raw === 'app' || raw === 'system' || raw === 'none') return raw;
+  if (legacyAudio === false) return 'none';
+  return 'app';
+}
+
+function normalizeMonitorAudioMode(raw: unknown, legacyAudio?: boolean): 'system' | 'none' {
+  if (raw === 'system' || raw === 'none') return raw;
+  if (legacyAudio === false) return 'none';
+  return 'system';
+}
+
+/**
+ * Resolve the effective audio mode for the chosen source kind:
+ * windows default to app-only process loopback ('app'), monitors default to 'system'.
+ */
+export function resolveAudioModeForSource(
+  kind: CaptureSourceKind,
+  quality?: Partial<Pick<ScreenShareQuality, 'windowAudioMode' | 'monitorAudioMode' | 'audio'>>,
+): ScreenShareAudioMode {
+  if (kind === 'window') {
+    return normalizeWindowAudioMode(quality?.windowAudioMode, quality?.audio);
+  }
+  return normalizeMonitorAudioMode(quality?.monitorAudioMode, quality?.audio);
+}
 
 function normalizeCodec(raw: unknown): ScreenShareCodecPref {
   if (raw === 'auto' || raw === 'av1' || raw === 'vp9' || raw === 'h264' || raw === 'vp8') {
@@ -128,6 +210,8 @@ export function loadScreenShareQuality(): ScreenShareQuality {
     if (!raw) return { ...DEFAULT_SCREEN_SHARE_QUALITY };
     const parsed = JSON.parse(raw) as Partial<ScreenShareQuality>;
     const fps = normalizeFps(parsed.fps);
+    const windowAudioMode = normalizeWindowAudioMode(parsed.windowAudioMode, parsed.audio);
+    const monitorAudioMode = normalizeMonitorAudioMode(parsed.monitorAudioMode, parsed.audio);
     return {
       resolution: normalizeResolution(parsed.resolution),
       fps,
@@ -136,6 +220,8 @@ export function loadScreenShareQuality(): ScreenShareQuality {
       adaptive: parsed.adaptive !== false,
       codec: normalizeCodec(parsed.codec),
       simulcast: parsed.simulcast === true,
+      windowAudioMode,
+      monitorAudioMode,
     };
   } catch {
     return { ...DEFAULT_SCREEN_SHARE_QUALITY };
@@ -145,6 +231,8 @@ export function loadScreenShareQuality(): ScreenShareQuality {
 export function saveScreenShareQuality(quality: ScreenShareQuality): void {
   if (typeof localStorage === 'undefined') return;
   try {
+    const windowAudioMode = normalizeWindowAudioMode(quality.windowAudioMode, quality.audio);
+    const monitorAudioMode = normalizeMonitorAudioMode(quality.monitorAudioMode, quality.audio);
     const normalized: ScreenShareQuality = {
       resolution: normalizeResolution(quality.resolution),
       fps: normalizeFps(quality.fps),
@@ -153,6 +241,8 @@ export function saveScreenShareQuality(quality: ScreenShareQuality): void {
       adaptive: quality.adaptive !== false,
       codec: normalizeCodec(quality.codec),
       simulcast: quality.simulcast === true,
+      windowAudioMode,
+      monitorAudioMode,
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
   } catch { /* storage may be unavailable */ }
