@@ -13,6 +13,7 @@ mod crypto;
 mod db;
 mod error;
 mod models;
+pub mod native_media;
 mod network;
 mod secrets;
 mod state;
