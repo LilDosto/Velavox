@@ -73,15 +73,15 @@
 
 | Encryption | Core | Media | Distribution |
 | :--- | :--- | :--- | :--- |
-| **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **LiveKit SFU · 48 kHz Opus · 60 FPS / 12 Mbps** | **Minisign-Signed OTA · AGPL-3.0** |
+| **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **Native WGC · WASAPI Loopback · HW AV1 · 60 FPS** | **Minisign-Signed OTA · AGPL-3.0** |
 
-### Lightweight Footprint (`v1.4.6`, Windows x64)
+### Lightweight Footprint (`v1.5.0`, Windows x64)
 
 | Metric | Velavox | Discord (`Discord.exe`) |
 | :--- | :--- | :--- |
-| **Installer Size (NSIS)** | **19.0 MB** (`19,973,053` bytes) | ~100 – 150 MB |
+| **Installer Size (NSIS)** | **24.98 MB** (`26,197,494` bytes) | ~100 – 150 MB |
 | **Desktop Runtime** | **Tauri v2 + Rust (WebView2)** | Bundled Chromium (Electron) |
-| **Rust Core Process (`ld-chat.exe`)** | **~17.7 MB** (Private Working Set) | N/A |
+| **Hardware AV1 Encode (`1080p60`, Arc B580)** | **10.09 ms avg** (`zero_copy_d3d11`, `5.4 KB/frame`) | N/A |
 | **Total RAM (Task Manager Private Working Set)** | **~168.5 MB** open/idle · **~124.8 MB** in tray (`LOW` mode; **~71% lower**, **~79% in tray**) | **~591 MB** (6 processes) |
 
 ### Preview
@@ -155,9 +155,9 @@ Content encryption and routing metadata are separated transparently—no vague c
 | Voice, Video & Streaming | Encrypted Messaging & Community |
 | :--- | :--- |
 | • Isolated 1:1 direct calls & low-latency voice channels | • Replies, inline edits, reactions, mentions & offline-resilient SQLite queue |
-| • GPU-accelerated automatic SVC/Simulcast webcam (`1080p60`) | • Watch Together synchronized co-viewing + floating in-app PiP |
-| • Ultra up to **12 Mbps / 60 FPS** screen sharing with codec selector & viewer adaptive/manual quality | • Full-screen-aware Soundboard & masonry GIPHY picker |
-| • Independent per-stream volume (`0%–200%`) | • Bot & Automation API (slash commands, embeds, buttons, SSE) |
+| • Native Rust **WGC + DXGI + GPU D3D11 BT.709 `BGRA→NV12`** screen sharing with custom picker modal (no yellow border) | • Watch Together synchronized co-viewing + floating in-app PiP |
+| • **WASAPI Process Loopback** per-app audio isolation & self-excluding system audio (zero voice echo) | • Full-screen-aware Soundboard & masonry GIPHY picker |
+| • Hardware MFT **`AV1 → VP9 → H.264`** (`zero_copy_d3d11`, `PreEncoded`, `HKDF` SFrame E2EE) + **100% auto** viewer adaptation & on-demand `screen-low` | • Bot & Automation API (slash commands, embeds, buttons, SSE) |
 | • Built-in **RNNoise** & **DeepFilterNet3** WASM noise suppression | • Granular roles, channel overwrites, protected DB column triggers & voice moderation |
 | • WebView2 GPU acceleration without background gaming throttling | • 10 full-app themes, 27 profile gradients & optional Steam/Epic/music badges with one-click wipe |
 
@@ -197,8 +197,10 @@ winget install LilDosto.Velavox
 ### Verify Installer Integrity (Windows PowerShell)
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.4.6_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.5.0_x64-setup.exe
 ```
+
+Expected SHA-256 (`v1.5.0`): `36d044548109c5a1c81b87dad4734a7b7eaf0e3cc89afafdadc48ce24fdd2bfb`
 
 Compare the output against `SHA256SUMS.txt` attached to the release before running setup.
 

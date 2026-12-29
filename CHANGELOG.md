@@ -4,6 +4,22 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-29
+
+### Added
+- **Native Rust Screen Share & Media Engine:** Completely replaced `getDisplayMedia()` and the `http://tauri.localhost` system picker with a direct **Windows Graphics Capture (WGC)** + DXGI + zero-CPU-copy **GPU D3D11 BT.709 `BGRA→NV12`** pipeline (with `IsBorderRequired(false)` to hide the yellow Windows capture border).
+- **Custom Velavox Screen & Window Picker Modal:** Live thumbnail cards with cloaked/ghost UWP/shell/self-window filtering, unified Resolution / FPS / **Game (`motion`)**–**Desktop (`detail`)** / Codec / Audio selection, and immediate `release_preview_resources` + `IDXGIDevice3::Trim()` cleanup on close.
+- **Per-Application Audio Isolation (WASAPI Process Loopback):** Window shares isolate the target process tree (`INCLUDE_TARGET_PROCESS_TREE`), while full-screen shares capture system audio excluding Velavox itself (`EXCLUDE_TARGET_PROCESS_TREE`) as `48 kHz` stereo PCM — zero voice-chat echo.
+- **Hardware Media Foundation MFT + Rust LiveKit `PreEncoded` + `HKDF` SFrame E2EE:** Vendor-matched hardware `AV1 HW → VP9 HW → H.264 HW` (`zero_copy_d3d11`, `B-frame = 0`, instant forced IDR), publish-only `screen:<userId>` companion publisher, track-level self-unsubscribe, full UI merging (hidden from participant counts, speaking rings, and join/leave SFX; owner stream volume slider controls companion audio), and live mid-share `mls_epoch` key rotation.
+- **100% Automatic Viewer Adaptation & Low Latency:** Removed manual viewer quality selectors; added asymmetric subscriber hysteresis (`0 ms` step-down / `10 s` clean dwell step-up), video-only `0.10 s` `playoutDelayHint`, and an on-demand GPU `NV12→NV12` `screen-low` (`720p30` / `480p30`) secondary spatial layer with make-before-break switching.
+
+### Performance & Benchmarks (Intel Arc B580, `--release`, `1920×1080 @ 60`)
+- **AV1 HW:** `avg 10.09 ms`, `p50 9.56 ms`, `p95 13.20 ms`, `max 16.02 ms`, `first_idr 16.02 ms`, `5.4 KB/frame` (`zero_copy_d3d11=true`).
+- **H.264 HW:** `avg 23.15 ms`, `p50 20.25 ms`, `p95 37.35 ms`, `max 53.84 ms`, `first_idr 10.49 ms`, `6.4 KB/frame` (`zero_copy_d3d11=true`).
+
+### Build & Security
+- Enabled MSVC `+crt-static` in CI (`rust-tests`) and clean release wrapper, plus `/DNDEBUG /d1trimfile:` C/C++ path trimming to eliminate UTF-16 `cxx-1.0.206/src/cxx.cc` assert paths from release binaries (`0` path/secret leaks).
+
 ## [1.4.6] - 2026-12-29
 
 ### Performance & Memory Optimization
