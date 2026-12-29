@@ -612,6 +612,10 @@ pub fn run() {
             native_media_cmd::native_media_probe_capabilities,
             native_media_cmd::native_media_list_sources,
             native_media_cmd::native_media_release_preview_resources,
+            native_media_cmd::native_media_start_share,
+            native_media_cmd::native_media_stop_share,
+            native_media_cmd::native_media_update_e2ee_key,
+            native_media_cmd::native_media_get_share_status,
             // Files
             files::upload_file,
             files::upload_bytes,

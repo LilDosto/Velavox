@@ -163,6 +163,11 @@ pub struct CapturedNv12Frame {
 unsafe impl Send for CapturedNv12Frame {}
 
 impl CapturedNv12Frame {
+    #[cfg(windows)]
+    pub(crate) fn device_ref(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        &self.device
+    }
+
     /// Read contiguous NV12 bytes (Y plane `w*h` + interleaved UV plane `w*h/2`)
     /// into CPU memory for verification tests or software fallback encoders.
     #[cfg(windows)]

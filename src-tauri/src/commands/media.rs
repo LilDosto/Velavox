@@ -144,6 +144,53 @@ async fn fetch_livekit_token_from_edge(
     Ok(edge_resp)
 }
 
+/// Request a publish-only `screen:<userId>` companion LiveKit token and the
+/// channel's fail-closed E2EE media key + MLS epoch for the native publisher.
+pub(crate) async fn fetch_screen_publisher_token_and_key(
+    state: &AppState,
+    channel_id: &str,
+) -> Result<(String, String, String, u64), String> {
+    let _ = validate_channel_id(channel_id).map_err(|e| format!("Invalid channel ID: {e:?}"))?;
+    let payload = serde_json::json!({
+        "channel_id": channel_id,
+        "purpose": "screen_publisher",
+    });
+
+    super::auth::ensure_supabase_session(state).await;
+    let first = {
+        let api = state.network.read().await.api_snapshot();
+        api.invoke_function::<EdgeLiveKitTokenResponse>("livekit-token", &payload)
+            .await
+    };
+    let token_resp = match first {
+        Err(VeilError::Unauthenticated) => {
+            if super::auth::force_refresh_supabase_session(state).await {
+                let api = state.network.read().await.api_snapshot();
+                api.invoke_function::<EdgeLiveKitTokenResponse>("livekit-token", &payload)
+                    .await
+            } else {
+                Err(VeilError::Unauthenticated)
+            }
+        }
+        other => other,
+    }
+    .map_err(|e| format!("screen_publisher token request failed: {e:?}"))?;
+
+    if token_resp.token.is_empty() || token_resp.url.is_empty() {
+        return Err("screen_publisher token response incomplete".to_string());
+    }
+
+    let Ok(Some((e2ee_key, mls_epoch))) = super::mls::mls_call_key_with_epoch(channel_id, state).await
+    else {
+        return Err(
+            "Şifreli ekran paylaşımı anahtarı (E2EE) alınamadı — şifresiz yayın reddedildi."
+                .to_string(),
+        );
+    };
+
+    Ok((token_resp.url, token_resp.token, e2ee_key, mls_epoch))
+}
+
 async fn ensure_voice_channel_access(
     state: &State<'_, AppState>,
     channel_id: &str,

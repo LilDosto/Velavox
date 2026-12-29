@@ -15,6 +15,8 @@ use serde::Serialize;
 pub mod sources;
 pub mod video_capture;
 pub mod audio_capture;
+pub mod encoder;
+pub mod publisher;
 
 /// Supported Media Foundation hardware video encoder names per codec.
 #[derive(Debug, Clone, Default, Serialize)]

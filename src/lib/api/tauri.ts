@@ -522,7 +522,48 @@ export const nativeMediaApi = {
   releasePreviewResources() {
     return invoke<void>('native_media_release_preview_resources');
   },
+  startShare(input: {
+    channelId: string;
+    sourceId: string;
+    sourceKind: 'window' | 'monitor';
+    sourcePid?: number | null;
+    width?: number | null;
+    height?: number | null;
+    fps: number;
+    contentMode: 'motion' | 'detail';
+    codecPref?: string | null;
+    audioMode: 'app' | 'system' | 'none';
+    estimatedUplinkKbps?: number | null;
+  }) {
+    return invoke<NativeShareStatus>('native_media_start_share', { input });
+  },
+  stopShare() {
+    return invoke<void>('native_media_stop_share');
+  },
+  updateE2eeKey(e2eeKey: string, mlsEpoch: number) {
+    return invoke<void>('native_media_update_e2ee_key', { e2eeKey, mlsEpoch });
+  },
+  getShareStatus() {
+    return invoke<NativeShareStatus>('native_media_get_share_status');
+  },
 };
+
+export interface NativeShareStatus {
+  active: boolean;
+  channelId: string | null;
+  sourceId: string | null;
+  codec: string | null;
+  encoderName: string | null;
+  zeroCopyD3d11: boolean;
+  audioBackend: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  framesEncoded: number;
+  keyframesSent: number;
+  e2eeEpoch: number;
+}
 
 // ── Files ────────────────────────────────────────────────────────
 
