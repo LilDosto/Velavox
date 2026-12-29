@@ -2,12 +2,17 @@ import { describe, it, expect } from 'vitest';
 import { VideoQuality } from 'livekit-client';
 import {
   applySimulcastTierToEncodings,
+  applyVideoPlayoutDelayHint,
   buildCameraPublishOptions,
   buildScreenSharePublishOptions,
   createAdaptationCounters,
+  createSubscriberHysteresisState,
   resolveSubscriberVideoQuality,
   screenShareAudioBitrateForTier,
+  stepSubscriberVideoQuality,
   stepUplinkTier,
+  SUBSCRIBER_STEP_UP_DWELL_MS,
+  VIDEO_PLAYOUT_DELAY_HINT_SEC,
 } from './mediaAdaptation';
 
 describe('mediaAdaptation', () => {
@@ -273,5 +278,65 @@ describe('mediaAdaptation', () => {
     r = stepUplinkTier(tier, counters, healthyLowBwe, t, 'high', { kind: 'screen' });
     expect(r.changed).toBe(true);
     expect(r.nextTier).toBe('high');
+  });
+
+  it('applies subscriber quality hysteresis: immediate step-down, 10s dwell before step-up', () => {
+    let state = createSubscriberHysteresisState(VideoQuality.HIGH);
+
+    // Step-down happens immediately (0 ms delay)
+    let res = stepSubscriberVideoQuality(state, VideoQuality.LOW, 'poor', 1_000);
+    expect(res.quality).toBe(VideoQuality.LOW);
+    expect(res.pendingUpgradeMs).toBeNull();
+    state = res.state;
+
+    // Never steps UP while connection is poor/lost
+    res = stepSubscriberVideoQuality(state, VideoQuality.HIGH, 'poor', 2_000);
+    expect(res.quality).toBe(VideoQuality.LOW);
+    expect(res.pendingUpgradeMs).toBeNull();
+    state = res.state;
+
+    // Starts dwell timer when connection becomes good
+    res = stepSubscriberVideoQuality(state, VideoQuality.HIGH, 'good', 10_000);
+    expect(res.quality).toBe(VideoQuality.LOW);
+    expect(res.pendingUpgradeMs).toBe(SUBSCRIBER_STEP_UP_DWELL_MS);
+    state = res.state;
+
+    // Still holds LOW before 10 s dwell expires
+    res = stepSubscriberVideoQuality(state, VideoQuality.HIGH, 'excellent', 19_999);
+    expect(res.quality).toBe(VideoQuality.LOW);
+    expect(res.pendingUpgradeMs).toBe(1);
+    state = res.state;
+
+    // Poor dip resets dwell timer
+    res = stepSubscriberVideoQuality(state, VideoQuality.LOW, 'poor', 19_500);
+    expect(res.quality).toBe(VideoQuality.LOW);
+    state = res.state;
+
+    // Restart dwell from 20_000 -> promotes at 30_000
+    res = stepSubscriberVideoQuality(state, VideoQuality.HIGH, 'good', 20_000);
+    expect(res.quality).toBe(VideoQuality.LOW);
+    state = res.state;
+
+    res = stepSubscriberVideoQuality(state, VideoQuality.HIGH, 'good', 30_000);
+    expect(res.quality).toBe(VideoQuality.HIGH);
+    expect(res.pendingUpgradeMs).toBeNull();
+  });
+
+  it('applies playoutDelayHint strictly to remote video receivers and never touches audio', () => {
+    const videoReceiver: { playoutDelayHint?: number } = {};
+    const audioReceiver: { playoutDelayHint?: number } = {};
+
+    expect(
+      applyVideoPlayoutDelayHint({ kind: 'video', receiver: videoReceiver }, VIDEO_PLAYOUT_DELAY_HINT_SEC),
+    ).toBe(true);
+    expect(videoReceiver.playoutDelayHint).toBe(0.1);
+
+    expect(
+      applyVideoPlayoutDelayHint({ kind: 'audio', receiver: audioReceiver }, VIDEO_PLAYOUT_DELAY_HINT_SEC),
+    ).toBe(false);
+    expect(audioReceiver.playoutDelayHint).toBeUndefined();
+
+    expect(applyVideoPlayoutDelayHint({ kind: 'video' })).toBe(false);
+    expect(applyVideoPlayoutDelayHint(null)).toBe(false);
   });
 });

@@ -972,23 +972,6 @@
       </div>
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">İzleyici Video Kalitesi</div>
-          <div class="veil-settings-row-desc">Başkalarının kamera ve ekran paylaşımlarını izlerken kullanılacak varsayılan katman.</div>
-        </div>
-        <VeilSelect
-          options={[
-            { value: 'auto', label: 'Otomatik (Hatta Uyumlu — Önerilen)' },
-            { value: 'high', label: 'Yüksek (En Net Katman)' },
-            { value: 'medium', label: 'Orta (Dengeli)' },
-            { value: 'low', label: 'Düşük (Tasarruf / Yavaş Hat)' },
-          ]}
-          value={$mediaStore.viewerVideoQuality}
-          label="İzleyici Video Kalitesi"
-          onChange={(v) => mediaStore.setViewerVideoQuality(v as 'auto' | 'high' | 'medium' | 'low')}
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Düşük Bant İzleme (Veri Tasarrufu)</div>
           <div class="veil-settings-row-desc">Diğer kullanıcıların kamera ve ekran paylaşımlarını daha düşük katmanda izleyerek donmayı azaltır.</div>
         </div>

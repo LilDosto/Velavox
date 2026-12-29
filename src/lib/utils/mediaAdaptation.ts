@@ -548,3 +548,112 @@ export function resolveSubscriberVideoQuality(opts: {
   }
   return LK_VIDEO_QUALITY.MEDIUM;
 }
+
+/**
+ * Steady low-latency playout delay hint (in seconds) applied strictly to remote
+ * video `RTCRtpReceiver`s. Keeps screen share & camera frames responsive (~100 ms)
+ * while leaving audio receivers completely untouched for uninterrupted voice.
+ */
+export const VIDEO_PLAYOUT_DELAY_HINT_SEC = 0.1;
+
+/** Dwell period required before stepping subscriber video quality back UP. */
+export const SUBSCRIBER_STEP_UP_DWELL_MS = 10_000;
+
+export interface SubscriberHysteresisState {
+  activeQuality: VideoQuality;
+  upgradeCandidateSince: number | null;
+}
+
+export function createSubscriberHysteresisState(
+  initialQuality: VideoQuality = LK_VIDEO_QUALITY.HIGH,
+): SubscriberHysteresisState {
+  return {
+    activeQuality: initialQuality,
+    upgradeCandidateSince: null,
+  };
+}
+
+/**
+ * Stabilize remote subscriber video quality changes with asymmetric hysteresis:
+ * - Step-down (`desired < current`) happens immediately (0 ms delay) so weak or
+ *   congested links drop smoothly without freezing.
+ * - Step-up (`desired > current`) requires sustained healthy conditions
+ *   (`connectionQuality` not `'poor'`/`'lost'`) for `dwellMs` (default 10 s)
+ *   so fluctuating Wi-Fi never oscillates between layers.
+ */
+export function stepSubscriberVideoQuality(
+  state: SubscriberHysteresisState,
+  desiredQuality: VideoQuality,
+  connectionQuality: LiveConnectionQuality,
+  nowMs: number,
+  dwellMs: number = SUBSCRIBER_STEP_UP_DWELL_MS,
+): { quality: VideoQuality; state: SubscriberHysteresisState; pendingUpgradeMs: number | null } {
+  const current = state.activeQuality;
+
+  if (desiredQuality < current) {
+    return {
+      quality: desiredQuality,
+      state: { activeQuality: desiredQuality, upgradeCandidateSince: null },
+      pendingUpgradeMs: null,
+    };
+  }
+
+  if (desiredQuality === current) {
+    return {
+      quality: current,
+      state: { activeQuality: current, upgradeCandidateSince: null },
+      pendingUpgradeMs: null,
+    };
+  }
+
+  // Never step UP while the link is poor or lost.
+  if (connectionQuality === 'poor' || connectionQuality === 'lost') {
+    return {
+      quality: current,
+      state: { activeQuality: current, upgradeCandidateSince: null },
+      pendingUpgradeMs: null,
+    };
+  }
+
+  const since = state.upgradeCandidateSince ?? nowMs;
+  const elapsed = nowMs - since;
+  if (elapsed >= dwellMs) {
+    return {
+      quality: desiredQuality,
+      state: { activeQuality: desiredQuality, upgradeCandidateSince: null },
+      pendingUpgradeMs: null,
+    };
+  }
+
+  return {
+    quality: current,
+    state: { activeQuality: current, upgradeCandidateSince: since },
+    pendingUpgradeMs: Math.max(0, dwellMs - elapsed),
+  };
+}
+
+/**
+ * Safely apply `playoutDelayHint` ONLY to a remote VIDEO `RTCRtpReceiver`.
+ * Never touches audio tracks or audio receivers.
+ */
+export function applyVideoPlayoutDelayHint(
+  track: unknown,
+  hintSec: number = VIDEO_PLAYOUT_DELAY_HINT_SEC,
+): boolean {
+  if (!track || typeof track !== 'object') return false;
+  const candidate = track as {
+    kind?: string;
+    mediaStreamTrack?: { kind?: string };
+    receiver?: (RTCRtpReceiver & { playoutDelayHint?: number }) | null;
+  };
+  const kind = candidate.kind ?? candidate.mediaStreamTrack?.kind;
+  if (kind !== 'video') return false;
+  const receiver = candidate.receiver;
+  if (!receiver || typeof receiver !== 'object') return false;
+  try {
+    receiver.playoutDelayHint = hintSec;
+    return true;
+  } catch {
+    return false;
+  }
+}

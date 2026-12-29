@@ -1,12 +1,19 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { ParticipantEvent, RoomEvent, Track, VideoQuality } from 'livekit-client';
+  import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
   import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
   import {
+    applyVideoPlayoutDelayHint,
+    createSubscriberHysteresisState,
     resolveSubscriberVideoQuality,
-    type ViewerVideoQualityPref,
+    stepSubscriberVideoQuality,
+    VIDEO_PLAYOUT_DELAY_HINT_SEC,
   } from '$lib/utils/mediaAdaptation';
+  import {
+    isOwnScreenPublisher,
+    resolveScreenPublisherDisplayName,
+  } from '$lib/utils/nativeScreenShare';
   import {
     loadHideLocalScreenPreview,
     saveHideLocalScreenPreview,
@@ -61,31 +68,46 @@
   let objectFit = $state<'contain' | 'cover'>('contain');
   let ctxMenu = $state<{ x: number; y: number } | null>(null);
   let localPreviewHidden = $state(loadHideLocalScreenPreview());
-  let streamQualityOverride = $state<ViewerVideoQualityPref>('auto');
+  let hysteresisState = createSubscriberHysteresisState();
+  let upgradeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastAppliedQuality: number | null = null;
 
-  const VIEWER_QUALITY_OPTIONS: Array<{ value: ViewerVideoQualityPref; label: string }> = [
-    { value: 'auto', label: 'Otomatik' },
-    { value: 'high', label: 'Yüksek' },
-    { value: 'medium', label: 'Orta' },
-    { value: 'low', label: 'Düşük' },
-  ];
+  function clearUpgradeTimer() {
+    if (upgradeTimer) {
+      clearTimeout(upgradeTimer);
+      upgradeTimer = null;
+    }
+  }
 
   function toggleLocalPreview() {
     localPreviewHidden = !localPreviewHidden;
     saveHideLocalScreenPreview(localPreviewHidden);
   }
 
+  const isLocalNativeShare = $derived(
+    Boolean(isLocal && media.isScreenSharing && media.nativeShareStatus?.active)
+  );
+
   const isFullscreenActive = $derived(
     onToggleFullscreen ? isStageFullscreen : (localNativeFullscreen || localCssFullscreen)
   );
 
-  const sharerName = $derived(
-    isLocal ? 'Sen' : (participant?.name ?? participant?.identity ?? 'Kullanıcı')
-  );
+  const sharerName = $derived.by(() => {
+    if (isLocal) return 'Sen';
+    if (!participant) return 'Kullanıcı';
+    return resolveScreenPublisherDisplayName(participant, media.participants);
+  });
 
   const stageTitle = $derived(
     isLocal ? 'Ekranını paylaşıyorsun' : `${sharerName} ekranını paylaşıyor`
   );
+
+  const nativeAudioLabel = $derived.by(() => {
+    const mode = media.selectedNativeSource?.audioMode;
+    if (mode === 'app') return 'Uygulama Sesi';
+    if (mode === 'system') return 'Sistem Sesi';
+    return 'Sessiz';
+  });
 
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
   function clearClickTimer() {
@@ -104,34 +126,37 @@
 
   function syncScreenSubscriberQuality(pub: TrackPublication | undefined) {
     if (!pub || isLocal || !pub.isSubscribed || pub.isMuted) return;
+    if (isOwnScreenPublisher(participant?.identity, room?.localParticipant?.identity, participant?.metadata)) {
+      return;
+    }
     const remotePub = pub as RemoteTrackPublication;
-    const effectiveViewerPref: ViewerVideoQualityPref =
-      streamQualityOverride !== 'auto' ? streamQualityOverride : media.viewerVideoQuality;
     const desired = resolveSubscriberVideoQuality({
       focused,
       compact,
       isPiP: false,
       viewerDataSaver: media.viewerDataSaver,
-      viewerQualityPref: effectiveViewerPref,
       connectionQuality: media.connectionQuality,
       isScreenShare: true,
     });
-    if (typeof remotePub.setVideoQuality === 'function') {
-      try {
-        remotePub.setVideoQuality(desired);
-      } catch { /* best effort */ }
+    const stepped = stepSubscriberVideoQuality(
+      hysteresisState,
+      desired,
+      media.connectionQuality,
+      Date.now(),
+    );
+    hysteresisState = stepped.state;
+    clearUpgradeTimer();
+    if (stepped.pendingUpgradeMs !== null) {
+      const targetPub = pub;
+      upgradeTimer = setTimeout(() => {
+        upgradeTimer = null;
+        syncScreenSubscriberQuality(targetPub);
+      }, stepped.pendingUpgradeMs + 50);
     }
-    // Prevent `adaptiveStream` from clamping a visible screen share in a split DM
-    // pane or equal-grid tile down to a blurry 540p lower layer.
-    if (typeof remotePub.setVideoDimensions === 'function') {
+    if (lastAppliedQuality !== stepped.quality && typeof remotePub.setVideoQuality === 'function') {
+      lastAppliedQuality = stepped.quality;
       try {
-        const dims =
-          desired === VideoQuality.HIGH
-            ? { width: 1920, height: 1080 }
-            : desired === VideoQuality.MEDIUM
-              ? { width: 1280, height: 720 }
-              : { width: 640, height: 360 };
-        remotePub.setVideoDimensions(dims);
+        remotePub.setVideoQuality(stepped.quality);
       } catch { /* best effort */ }
     }
   }
@@ -146,11 +171,14 @@
   onDestroy(() => {
     clearClickTimer();
     clearSubscribeRetry();
+    clearUpgradeTimer();
   });
 
+  const volumeTargetId = $derived(participant?.identity || participant?.sid || '');
+
   $effect(() => {
-    if (!isLocal && participant?.sid) {
-      const saved = Math.round(mediaStore.getScreenShareVolume(participant.sid) * 100);
+    if (!isLocal && volumeTargetId) {
+      const saved = Math.round(mediaStore.getScreenShareVolume(volumeTargetId) * 100);
       streamVolume = Math.min(200, Math.max(0, saved));
     }
   });
@@ -158,15 +186,15 @@
   function onStreamVolumeChange(val: number) {
     const clamped = Math.min(200, Math.max(0, Math.round(val)));
     streamVolume = clamped;
-    if (!isLocal && participant?.sid) {
-      mediaStore.setScreenShareVolume(participant.sid, clamped / 100);
+    if (!isLocal && volumeTargetId) {
+      mediaStore.setScreenShareVolume(volumeTargetId, clamped / 100);
     }
   }
 
   function toggleStreamAudioMute() {
-    if (!isLocal && participant?.sid) {
-      mediaStore.toggleScreenShareMute(participant.sid);
-      streamVolume = Math.min(200, Math.max(0, Math.round(mediaStore.getScreenShareVolume(participant.sid) * 100)));
+    if (!isLocal && volumeTargetId) {
+      mediaStore.toggleScreenShareMute(volumeTargetId);
+      streamVolume = Math.min(200, Math.max(0, Math.round(mediaStore.getScreenShareVolume(volumeTargetId) * 100)));
       return;
     }
     streamVolume = streamVolume > 0 ? 0 : 100;
@@ -176,8 +204,8 @@
     if (!isSharingActive) return;
     e.preventDefault();
     e.stopPropagation();
-    if (!isLocal && participant?.sid) {
-      streamVolume = Math.min(200, Math.max(0, Math.round(mediaStore.getScreenShareVolume(participant.sid) * 100)));
+    if (!isLocal && volumeTargetId) {
+      streamVolume = Math.min(200, Math.max(0, Math.round(mediaStore.getScreenShareVolume(volumeTargetId) * 100)));
     }
     const menuW = 228;
     const menuH = !isLocal ? 200 : 104;
@@ -221,8 +249,6 @@
     void focused;
     void compact;
     void media.viewerDataSaver;
-    void media.viewerVideoQuality;
-    void streamQualityOverride;
     void media.connectionQuality;
     if (isLocal || !participant) return;
     syncScreenSubscriberQuality(participant.getTrackPublication(Track.Source.ScreenShare));
@@ -233,7 +259,28 @@
     const p = participant;
     const currentRoom = room;
     const previewHidden = isLocal && localPreviewHidden;
+    const nativeLocal = isLocalNativeShare;
+    if (nativeLocal) {
+      if (attachedTrackRef && el) {
+        try { attachedTrackRef.detach(el); } catch { /* best effort */ }
+        el.srcObject = null;
+        attachedTrackRef = null;
+        attachedSid = null;
+      }
+      isSharingActive = true;
+      streamPaused = false;
+      hasScreenAudio = false;
+      clearSubscribeRetry();
+      return;
+    }
     if (!el || !p) {
+      isSharingActive = false;
+      streamPaused = false;
+      hasScreenAudio = false;
+      clearSubscribeRetry();
+      return;
+    }
+    if (!isLocal && isOwnScreenPublisher(p.identity, currentRoom?.localParticipant?.identity, p.metadata)) {
       isSharingActive = false;
       streamPaused = false;
       hasScreenAudio = false;
@@ -307,6 +354,9 @@
             if (track.mediaStreamTrack) {
               el.srcObject = new MediaStream([track.mediaStreamTrack]);
             }
+          }
+          if (!isLocal) {
+            applyVideoPlayoutDelayHint(track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
           }
         }
         // Video-only element: keep muted unconditionally so autoplay never blocks;
@@ -482,7 +532,7 @@
 >
   <video
     class="veil-screen-video"
-    class:hidden={!isSharingActive || (isLocal && localPreviewHidden)}
+    class:hidden={!isSharingActive || isLocalNativeShare || (isLocal && localPreviewHidden)}
     style:object-fit={focused ? objectFit : 'contain'}
     bind:this={videoEl}
     aria-label="Paylaşılan ekran"
@@ -492,7 +542,47 @@
   ></video>
 
   {#if isSharingActive}
-    {#if isLocal && localPreviewHidden}
+    {#if isLocalNativeShare}
+      <div class="veil-native-share-card" class:compact>
+        <div class="veil-native-share-icon" aria-hidden="true">
+          <Icon name="monitor" size={compact ? 20 : 28} />
+        </div>
+        {#if !compact}
+          <p class="veil-screen-preview-title">
+            {media.selectedNativeSource?.title || 'Ekranını paylaşıyorsun'}
+          </p>
+          <div class="veil-native-chips">
+            {#if media.nativeShareStatus?.codec}
+              <span class="veil-native-chip accent">
+                {media.nativeShareStatus.codec.toUpperCase()}
+              </span>
+            {/if}
+            {#if media.nativeShareStatus?.width && media.nativeShareStatus?.height}
+              <span class="veil-native-chip">
+                {media.nativeShareStatus.width}×{media.nativeShareStatus.height} @ {media.nativeShareStatus.fps} FPS
+              </span>
+            {/if}
+            {#if media.nativeShareStatus?.zeroCopyD3d11}
+              <span class="veil-native-chip">D3D11 Sıfır Kopya</span>
+            {/if}
+            <span class="veil-native-chip">{nativeAudioLabel}</span>
+          </div>
+          {#if media.nativeShareStatus?.encoderName}
+            <span class="veil-screen-preview-sub">{media.nativeShareStatus.encoderName}</span>
+          {/if}
+          <button
+            type="button"
+            class="veil-native-stop-btn"
+            onclick={(e) => { e.stopPropagation(); void mediaStore.stopScreenShare(); }}
+          >
+            <Icon name="square" size={12} />
+            <span>Yayını Durdur</span>
+          </button>
+        {:else}
+          <span class="veil-native-chip accent">CANLI</span>
+        {/if}
+      </div>
+    {:else if isLocal && localPreviewHidden}
       <div class="veil-screen-preview-paused">
         <div class="veil-screen-empty-icon" aria-hidden="true">
           <Icon name="eye-off" size={compact ? 20 : 28} />
@@ -551,7 +641,7 @@
           {/if}
 
 
-          {#if isLocal}
+          {#if isLocal && !isLocalNativeShare}
             <button
               type="button"
               class="veil-screen-pill-btn"
@@ -583,7 +673,7 @@
       <!-- Grid / Filmstrip stream tile badges & hover cue -->
       {#if !compact}
         <div class="veil-screen-grid-top">
-          {#if isLocal}
+          {#if isLocal && !isLocalNativeShare}
             <button
               type="button"
               class="veil-screen-mini-audio"
@@ -693,24 +783,16 @@
         </button>
 
         <div class="veil-ctx-sep" role="separator"></div>
-        <div class="veil-ctx-vol-block">
-          <div class="veil-ctx-vol-header">
-            <span class="veil-ctx-vol-label">İzleme Kalitesi</span>
-          </div>
-          <div class="veil-ctx-quality-row">
-            {#each VIEWER_QUALITY_OPTIONS as opt (opt.value)}
-              <button
-                type="button"
-                class="veil-ctx-q-btn"
-                class:active={streamQualityOverride === opt.value}
-                onclick={() => { streamQualityOverride = opt.value; ctxMenu = null; }}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-        </div>
-
+      {:else if isLocalNativeShare}
+        <button
+          type="button"
+          class="veil-ctx-item danger"
+          role="menuitem"
+          onclick={() => { ctxMenu = null; void mediaStore.stopScreenShare(); }}
+        >
+          <Icon name="square" size={14} />
+          <span>Yayını Durdur</span>
+        </button>
         <div class="veil-ctx-sep" role="separator"></div>
       {:else}
         <button
@@ -818,6 +900,87 @@
 
   .veil-screen-video.hidden {
     display: none;
+  }
+
+  .veil-native-share-card {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 18px;
+    text-align: center;
+    background: radial-gradient(circle at 50% 35%, rgba(16, 185, 129, 0.14), rgba(11, 14, 20, 0.96) 70%);
+  }
+
+  .veil-native-share-card.compact {
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .veil-native-share-icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: #34d399;
+  }
+
+  .veil-native-share-card.compact .veil-native-share-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+  }
+
+  .veil-native-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .veil-native-chip {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #e2e8f0;
+  }
+
+  .veil-native-chip.accent {
+    background: rgba(16, 185, 129, 0.18);
+    border-color: rgba(16, 185, 129, 0.42);
+    color: #6ee7b7;
+  }
+
+  .veil-native-stop-btn {
+    margin-top: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    background: rgba(239, 68, 68, 0.2);
+    color: #fecaca;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .veil-native-stop-btn:hover {
+    background: rgba(239, 68, 68, 0.34);
+    color: #ffffff;
   }
 
   .veil-screen-preview-paused {
@@ -1188,30 +1351,6 @@
     accent-color: var(--veil-brand, #7c3aed);
     cursor: pointer;
     margin: 0;
-  }
-
-  .veil-ctx-quality-row {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 4px;
-    margin-top: 4px;
-  }
-
-  .veil-ctx-q-btn {
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.05);
-    color: #cbd5e1;
-    border-radius: 6px;
-    padding: 4px 6px;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .veil-ctx-q-btn.active {
-    background: var(--veil-brand, #7c3aed);
-    border-color: var(--veil-brand, #7c3aed);
-    color: #fff;
   }
 
   .veil-ctx-item {

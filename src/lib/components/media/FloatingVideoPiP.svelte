@@ -5,7 +5,17 @@
   import { mediaStore } from '$lib/stores/media';
   import { mediaSpeakingStore, isRemoteSpeaking } from '$lib/stores/mediaLiveState';
   import { callStore } from '$lib/stores/call';
-  import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
+  import {
+    applyVideoPlayoutDelayHint,
+    resolveSubscriberVideoQuality,
+    VIDEO_PLAYOUT_DELAY_HINT_SEC,
+  } from '$lib/utils/mediaAdaptation';
+  import {
+    isOwnScreenPublisher,
+    isScreenPublisherIdentity,
+    resolveScreenPublisherDisplayName,
+    screenPublisherOwnerId,
+  } from '$lib/utils/nativeScreenShare';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
@@ -75,7 +85,12 @@
     if (!media.isInCall || isViewingVoiceChannel) return;
     const room = mediaStore.getRoom();
     if (!room) return;
+    const localIdentity = room.localParticipant?.identity ?? null;
     for (const remote of room.remoteParticipants.values()) {
+      // Never subscribe to our own Rust companion `screen:<ownUserId>` publisher.
+      if (isOwnScreenPublisher(remote.identity, localIdentity, remote.metadata)) {
+        continue;
+      }
       for (const source of [Track.Source.ScreenShare, Track.Source.Camera]) {
         const pub = remote.getTrackPublication?.(source) as
           | (TrackPublication & { setSubscribed?: (v: boolean) => void })
@@ -112,12 +127,21 @@
     const room = mediaStore.getRoom();
     if (!room) return [];
 
+    const localIdentity = room.localParticipant?.identity ?? null;
     const found: PiPStream[] = [];
     const addFromParticipant = (p: Participant, isLocal: boolean) => {
-      const name = participantDisplayName(p, isLocal);
-      const speaking = isLocal
-        ? (!media.isMuted && speakingState.local)
-        : (p.isSpeaking || isRemoteSpeaking(speakingState, p.sid, p.identity, p.name));
+      if (!isLocal && isOwnScreenPublisher(p.identity, localIdentity, p.metadata)) {
+        return;
+      }
+      const isCompanion = !isLocal && isScreenPublisherIdentity(p.identity);
+      const name = isCompanion
+        ? resolveScreenPublisherDisplayName(p, media.participants)
+        : participantDisplayName(p, isLocal);
+      const speaking = isCompanion
+        ? false
+        : isLocal
+          ? (!media.isMuted && speakingState.local)
+          : (p.isSpeaking || isRemoteSpeaking(speakingState, p.sid, p.identity, p.name));
       const getPub = (source: Track.Source) =>
         (p as Participant & { getTrackPublication?: (s: Track.Source) => TrackPublication | undefined })
           .getTrackPublication?.(source);
@@ -125,8 +149,11 @@
       const screenPub = getPub(Track.Source.ScreenShare);
       const screenTrack = resolveLiveTrack(screenPub);
       if (screenTrack) {
+        const ownerId = isCompanion
+          ? (screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid)
+          : (p.identity || p.sid);
         found.push({
-          id: `s:${p.identity || p.sid}`,
+          id: `s:${ownerId}`,
           label: name,
           kind: 'screen',
           isLocal,
@@ -137,6 +164,8 @@
           publication: screenPub,
         });
       }
+
+      if (isCompanion) return;
 
       const camPub = getPub(Track.Source.Camera);
       const camTrack = resolveLiveTrack(camPub);
@@ -262,6 +291,9 @@
         if (stream.track.mediaStreamTrack) {
           node.srcObject = new MediaStream([stream.track.mediaStreamTrack]);
         }
+      }
+      if (!stream.isLocal) {
+        applyVideoPlayoutDelayHint(stream.track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
       }
     }
 

@@ -25,7 +25,39 @@ const mocks = vi.hoisted(() => {
   }> = [];
 
   let screenTracksResolver: ((tracks: typeof createdScreenTracks) => void) | null = null;
+  let nativeStartShareResolver: ((status: unknown) => void) | null = null;
+  const nativeMediaApi = {
+    probeCapabilities: vi.fn(async () => null),
+    listSources: vi.fn(async () => ({ monitors: [], windows: [], wgc_supported: true, process_loopback_supported: true })),
+    releasePreviewResources: vi.fn(async () => undefined),
+    startShare: vi.fn(
+      () =>
+        new Promise((resolve) => {
+          nativeStartShareResolver = resolve;
+        }),
+    ),
+    stopShare: vi.fn(async () => undefined),
+    updateE2eeKey: vi.fn(async () => undefined),
+    getShareStatus: vi.fn(async () => ({
+      active: false,
+      channelId: null,
+      sourceId: null,
+      codec: null,
+      encoderName: null,
+      zeroCopyD3d11: false,
+      audioBackend: null,
+      width: 0,
+      height: 0,
+      fps: 0,
+      bitrateKbps: 0,
+      framesEncoded: 0,
+      keyframesSent: 0,
+      e2eeEpoch: 0,
+    })),
+  };
   let failNextConnect = false;
+  let lastMockRoom: MockRoom | null = null;
+  const roomHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
 
   class MockRoom {
     state = 'disconnected';
@@ -55,9 +87,18 @@ const mocks = vi.hoisted(() => {
       publishTrack: vi.fn(async () => undefined),
       unpublishTrack: vi.fn(async () => undefined),
     };
-    on = vi.fn();
-    off = vi.fn();
-    removeAllListeners = vi.fn();
+    on = vi.fn((ev: string, fn: (...args: unknown[]) => void) => {
+      const list = roomHandlers.get(ev) ?? [];
+      list.push(fn);
+      roomHandlers.set(ev, list);
+    });
+    off = vi.fn((ev: string, fn: (...args: unknown[]) => void) => {
+      const list = roomHandlers.get(ev) ?? [];
+      roomHandlers.set(ev, list.filter((x) => x !== fn));
+    });
+    removeAllListeners = vi.fn(() => {
+      roomHandlers.clear();
+    });
     connect = vi.fn(async () => {
       if (failNextConnect) {
         failNextConnect = false;
@@ -70,6 +111,10 @@ const mocks = vi.hoisted(() => {
     });
     startAudio = vi.fn(async () => undefined);
     setE2EEEnabled = vi.fn(async () => undefined);
+    constructor() {
+      lastMockRoom = this;
+      roomHandlers.clear();
+    }
   }
 
   class MockWorker {
@@ -83,12 +128,25 @@ const mocks = vi.hoisted(() => {
     getOptions = vi.fn(() => ({ ratchetWindowSize: 2, failureTolerance: -1 }));
   }
 
+  const playSound = vi.fn();
+  const mlsCallKey = vi.fn(async () => 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=');
+  const mlsChannelStatus = vi.fn(async () => ({ epoch: 1 }));
+
   return {
     invoke,
     MockRoom,
     MockWorker,
     MockKeyProvider,
     createdScreenTracks,
+    nativeMediaApi,
+    playSound,
+    mlsCallKey,
+    mlsChannelStatus,
+    getLastRoom: () => lastMockRoom,
+    emitRoom(ev: string, ...args: unknown[]) {
+      const list = roomHandlers.get(ev) ?? [];
+      for (const fn of list) fn(...args);
+    },
     resolveJoinVoice(val: unknown) {
       const r = joinVoiceResolver;
       joinVoiceResolver = null;
@@ -98,6 +156,11 @@ const mocks = vi.hoisted(() => {
       const r = screenTracksResolver;
       screenTracksResolver = null;
       r?.(tracks);
+    },
+    resolveNativeStartShare(status: unknown) {
+      const r = nativeStartShareResolver;
+      nativeStartShareResolver = null;
+      r?.(status);
     },
     failNextConnectOnce() {
       failNextConnect = true;
@@ -118,6 +181,9 @@ vi.mock('livekit-client', () => ({
     ConnectionQualityChanged: 'connectionQualityChanged',
     ParticipantConnected: 'participantConnected',
     ParticipantDisconnected: 'participantDisconnected',
+    ParticipantMetadataChanged: 'participantMetadataChanged',
+    TrackPublished: 'trackPublished',
+    TrackUnpublished: 'trackUnpublished',
     TrackSubscribed: 'trackSubscribed',
     TrackUnsubscribed: 'trackUnsubscribed',
     TrackMuted: 'trackMuted',
@@ -181,11 +247,13 @@ vi.mock('$lib/api/tauri', () => ({
     })),
   },
   mlsApi: {
-    callKey: vi.fn(async () => 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='),
+    callKey: mocks.mlsCallKey,
+    channelStatus: mocks.mlsChannelStatus,
   },
+  nativeMediaApi: mocks.nativeMediaApi,
 }));
 vi.mock('$lib/utils/soundEngine', () => ({
-  playSound: vi.fn(),
+  playSound: mocks.playSound,
   stopSound: vi.fn(),
   startRing: vi.fn(),
   stopRing: vi.fn(),
@@ -238,7 +306,7 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     expect(mocks.invoke).toHaveBeenCalledWith('leave_voice_channel');
   });
 
-  it('stops newly created screen tracks when room changes during createScreenTracks await', async () => {
+  it('stops native share immediately when room changes during nativeMediaApi.startShare await', async () => {
     const joinPromise = mediaStore.joinVoice('ch-screen-1');
     mocks.resolveJoinVoice({
       token: 'tok',
@@ -251,28 +319,256 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     });
     expect(await joinPromise).toBe(true);
 
-    const sharePromise = mediaStore.startScreenShare({ audio: false });
-    // Yield once so createScreenTracks is awaited
-    await Promise.resolve();
-    await mediaStore.leaveVoice();
-
-    const track = {
-      source: 'screen_share',
-      kind: 'video',
-      stop: vi.fn(),
-      mediaStreamTrack: {
-        stop: vi.fn(),
-        contentHint: '',
-        onended: null,
-        getSettings: () => ({}),
+    const sharePromise = mediaStore.startScreenShare({
+      audio: true,
+      nativeSource: {
+        id: 'window:100',
+        kind: 'window',
+        title: 'Game',
+        processName: 'game.exe',
+        pid: 1234,
+        width: 1920,
+        height: 1080,
+        audioMode: 'app',
       },
-    };
-    mocks.resolveScreenTracks([track]);
+    });
+    await Promise.resolve();
+    expect(mocks.getLastRoom()?.localParticipant.createScreenTracks).not.toHaveBeenCalled();
+
+    await mediaStore.leaveVoice();
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-screen-1',
+      sourceId: 'window:100',
+      codec: 'av1',
+      encoderName: 'Intel HW AV1',
+      zeroCopyD3d11: true,
+      audioBackend: 'wasapi-process-loopback',
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 6000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 0,
+    });
     await sharePromise;
 
-    expect(track.stop).toHaveBeenCalled();
-    expect(track.mediaStreamTrack.stop).toHaveBeenCalled();
+    expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalled();
     expect(get(mediaStore).isScreenSharing).toBe(false);
+    expect(get(mediaStore).nativeShareStatus).toBeNull();
+  });
+
+  it('blocks self-subscription on own companion screen:<ownUserId> audio and video tracks', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-self-sub');
+    mocks.resolveJoinVoice({
+      token: 'tok',
+      url: 'wss://lk.test',
+      roomName: 'ch-self-sub',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await joinPromise).toBe(true);
+    mocks.playSound.mockClear();
+
+    const videoPub = { kind: 'video', source: 'screen_share', isMuted: false, isSubscribed: true, setSubscribed: vi.fn() };
+    const audioPub = { kind: 'audio', source: 'screen_share_audio', isMuted: false, isSubscribed: true, setSubscribed: vi.fn() };
+    const ownCompanion = {
+      sid: 'sid-screen-me',
+      identity: 'screen:me-1',
+      name: 'Me',
+      metadata: JSON.stringify({ kind: 'screen_publisher', owner_user_id: 'me-1' }),
+      isMicrophoneEnabled: false,
+      isCameraEnabled: false,
+      isScreenShareEnabled: true,
+      isSpeaking: false,
+      videoTrackPublications: new Map([['v1', videoPub]]),
+      audioTrackPublications: new Map([['a1', audioPub]]),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+
+    mocks.getLastRoom()?.remoteParticipants.set('screen:me-1', ownCompanion);
+    mocks.emitRoom('participantConnected', ownCompanion);
+    expect(videoPub.setSubscribed).toHaveBeenCalledWith(false);
+    expect(audioPub.setSubscribed).toHaveBeenCalledWith(false);
+    expect(mocks.playSound).not.toHaveBeenCalled();
+
+    // TrackPublished for a new track on own companion is also unsubscribed immediately.
+    const lateAudioPub = { kind: 'audio', source: 'screen_share_audio', isMuted: false, isSubscribed: true, setSubscribed: vi.fn() };
+    mocks.emitRoom('trackPublished', lateAudioPub, ownCompanion);
+    expect(lateAudioPub.setSubscribed).toHaveBeenCalledWith(false);
+
+    // Companion never appears in participants list.
+    expect(get(mediaStore).participants).toHaveLength(0);
+  });
+
+  it('merges remote screen:<userId> silently into owner state and routes ScreenShareAudio volume', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-merge');
+    mocks.resolveJoinVoice({
+      token: 'tok',
+      url: 'wss://lk.test',
+      roomName: 'ch-merge',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const human = {
+      sid: 'sid-u2',
+      identity: 'user-2',
+      name: 'Ayse',
+      metadata: '{}',
+      isMicrophoneEnabled: true,
+      isCameraEnabled: false,
+      isScreenShareEnabled: false,
+      isSpeaking: false,
+      videoTrackPublications: new Map(),
+      audioTrackPublications: new Map(),
+      setVolume: vi.fn(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    const companion = {
+      sid: 'sid-screen-u2',
+      identity: 'screen:user-2',
+      name: 'Ayse',
+      metadata: JSON.stringify({ kind: 'screen_publisher', owner_user_id: 'user-2' }),
+      isMicrophoneEnabled: false,
+      isCameraEnabled: false,
+      isScreenShareEnabled: true,
+      isSpeaking: false,
+      videoTrackPublications: new Map([
+        ['vs1', { kind: 'video', source: 'screen_share', isMuted: false, isSubscribed: true, setSubscribed: vi.fn() }],
+      ]),
+      audioTrackPublications: new Map([
+        ['as1', { kind: 'audio', source: 'screen_share_audio', isMuted: false, isSubscribed: true, track: null }],
+      ]),
+      setVolume: vi.fn(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+
+    const r = mocks.getLastRoom()!;
+    r.remoteParticipants.set('user-2', human);
+    mocks.emitRoom('participantConnected', human);
+    mocks.playSound.mockClear();
+
+    r.remoteParticipants.set('screen:user-2', companion);
+    mocks.emitRoom('participantConnected', companion);
+    expect(mocks.playSound).not.toHaveBeenCalled();
+
+    const parts = get(mediaStore).participants;
+    expect(parts).toHaveLength(1);
+    expect(parts[0].userId).toBe('user-2');
+    expect(parts[0].isScreenSharing).toBe(true);
+
+    // Owner volume slider controls companion ScreenShareAudio!
+    mediaStore.setScreenShareVolume('user-2', 0.4);
+    expect(companion.setVolume).toHaveBeenCalledWith(0.4, 'screen_share_audio');
+
+    // Companion disconnect is silent and clears owner's isScreenSharing flag.
+    r.remoteParticipants.delete('screen:user-2');
+    mocks.emitRoom('participantDisconnected', companion);
+    expect(mocks.playSound).not.toHaveBeenCalled();
+    expect(get(mediaStore).participants[0].isScreenSharing).toBe(false);
+  });
+
+  it('rotates native share E2EE key live on MLS epoch advance without stopping share', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-e2ee-rot');
+    mocks.resolveJoinVoice({
+      token: 'tok',
+      url: 'wss://lk.test',
+      roomName: 'ch-e2ee-rot',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const sharePromise = mediaStore.startScreenShare({
+      audio: false,
+      nativeSource: {
+        id: 'monitor:1',
+        kind: 'monitor',
+        title: 'Primary Display',
+        processName: null,
+        pid: null,
+        width: 1920,
+        height: 1080,
+        audioMode: 'none',
+      },
+    });
+    await Promise.resolve();
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-e2ee-rot',
+      sourceId: 'monitor:1',
+      codec: 'av1',
+      encoderName: 'Intel HW AV1',
+      zeroCopyD3d11: true,
+      audioBackend: null,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 6000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 1,
+    });
+    await sharePromise;
+    mocks.nativeMediaApi.stopShare.mockClear();
+
+    const nextKey = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=';
+    mocks.mlsChannelStatus.mockResolvedValueOnce({ epoch: 2 });
+    mocks.mlsCallKey.mockResolvedValueOnce(nextKey);
+
+    await mediaStore.refreshE2eeKey('ch-e2ee-rot');
+    expect(mocks.nativeMediaApi.updateE2eeKey).toHaveBeenCalledWith(nextKey, 2);
+    expect(mocks.nativeMediaApi.stopShare).not.toHaveBeenCalled();
+  });
+
+  it('sets playoutDelayHint strictly on remote video receiver in TrackSubscribed', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-playout');
+    mocks.resolveJoinVoice({
+      token: 'tok',
+      url: 'wss://lk.test',
+      roomName: 'ch-playout',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const remote = {
+      sid: 'sid-u3',
+      identity: 'screen:user-3',
+      metadata: JSON.stringify({ kind: 'screen_publisher', owner_user_id: 'user-3' }),
+    };
+    const videoReceiver: { playoutDelayHint?: number } = {};
+    const audioReceiver: { playoutDelayHint?: number } = {};
+
+    mocks.emitRoom(
+      'trackSubscribed',
+      { kind: 'video', source: 'screen_share', sid: 'tv1', receiver: videoReceiver },
+      { kind: 'video', source: 'screen_share' },
+      remote,
+    );
+    mocks.emitRoom(
+      'trackSubscribed',
+      { kind: 'audio', source: 'screen_share_audio', sid: 'ta1', receiver: audioReceiver, detach: () => [], attachedElements: [] },
+      { kind: 'audio', source: 'screen_share_audio' },
+      remote,
+    );
+
+    expect(videoReceiver.playoutDelayHint).toBe(0.1);
+    expect(audioReceiver.playoutDelayHint).toBeUndefined();
   });
 
   it('M1: switchVoiceChannel (voice_channel -> voice_channel) does not emit global leave_voice_channel', async () => {

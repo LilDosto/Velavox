@@ -20,7 +20,6 @@ import type {
   RemoteTrackPublication,
   AudioCaptureOptions,
   VideoCaptureOptions,
-  ScreenShareCaptureOptions,
   TrackPublishOptions,
   Track as LiveKitTrack,
 } from 'livekit-client';
@@ -55,35 +54,37 @@ const Track = {
   },
 } as const;
 
-const AudioPresets = {
-  musicHighQualityStereo: { maxBitrate: 128000 },
-} as const;
-
 const VideoPresets = {
   h720: { resolution: { width: 1280, height: 720, frameRate: 30, aspectRatio: 16 / 9 } },
 } as const;
-import { settingsApi, mlsApi } from '$lib/api/tauri';
+import { settingsApi, mlsApi, nativeMediaApi, type NativeShareStatus } from '$lib/api/tauri';
 import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
+import {
+  isOwnScreenPublisher,
+  isScreenPublisherIdentity,
+  normalizeVoiceParticipantId,
+  screenPublisherOwnerId,
+} from '$lib/utils/nativeScreenShare';
 import {
   effectiveContentHint,
   effectiveDegradationPreference,
   loadScreenShareQuality,
   resolutionToCapture,
-  resolveScreenShareCodecOrder,
   saveScreenShareQuality,
   screenShareMaxBitrate,
   type ScreenShareQuality as ScreenSharePreset,
 } from '$lib/utils/screenShareQuality';
 import {
   applySimulcastTierToEncodings,
+  applyVideoPlayoutDelayHint,
   buildCameraPublishOptions,
-  buildScreenSharePublishOptions,
   createAdaptationCounters,
   extractSenderStatsSample,
   mapConnectionQuality,
   screenShareAudioBitrateForTier,
   stepUplinkTier,
+  VIDEO_PLAYOUT_DELAY_HINT_SEC,
   type AdaptationCounters,
   type LiveConnectionQuality,
   type UplinkTier,
@@ -251,6 +252,7 @@ export interface VoiceState {
   isScreenSharing: boolean;
   activeScreenShareTier: UplinkTier;
   selectedNativeSource: import('$lib/utils/screenShareQuality').NativeCaptureSelection | null;
+  nativeShareStatus: NativeShareStatus | null;
   connectionQuality: LiveConnectionQuality;
   viewerDataSaver: boolean;
   viewerVideoQuality: ViewerVideoQualityPref;
@@ -334,38 +336,6 @@ export function microphoneErrorText(err: unknown): string {
   }
   return humanizeError(err, 'Mikrofon başlatılamadı.');
 }
-
-/**
- * High-fidelity capture constraints for system/application screen-share audio.
- * Explicitly disables WebRTC voice-processing DSP (AEC/NS/AGC/voiceIsolation)
- * that Chromium applies when bare `audio: true` is passed to getDisplayMedia(),
- * which otherwise causes muffled/distorted music and game audio and mono downmix.
- */
-const SCREEN_SHARE_AUDIO_CAPTURE_OPTS: AudioCaptureOptions & {
-  suppressLocalAudioPlayback?: boolean;
-} = {
-  echoCancellation: false,
-  noiseSuppression: false,
-  autoGainControl: false,
-  voiceIsolation: false,
-  channelCount: 2,
-  sampleRate: 48000,
-  sampleSize: 16,
-  restrictOwnAudio: true,
-  suppressLocalAudioPlayback: false,
-};
-
-/**
- * High-quality stereo Opus publish options for Track.Source.ScreenShareAudio.
- * Explicitly overrides room publishDefaults (which use voice-oriented dtx/red/mono/48kbps).
- */
-const SCREEN_SHARE_AUDIO_PUBLISH_OPTS: TrackPublishOptions = {
-  source: Track.Source.ScreenShareAudio,
-  audioPreset: AudioPresets.musicHighQualityStereo,
-  dtx: false,
-  red: false,
-  forceStereo: true,
-};
 
 /** Set Opus music maxBitrate (64–160 kbps) on the active screen-share audio sender. */
 async function setScreenAudioSenderBitrate(activeRoom: Room, maxBitrate: number): Promise<void> {
@@ -502,6 +472,7 @@ function createMediaStore() {
     isScreenSharing: false,
     activeScreenShareTier: 'high',
     selectedNativeSource: null,
+    nativeShareStatus: null,
     connectionQuality: 'unknown',
     viewerDataSaver: initialViewerDataSaver,
     viewerVideoQuality: initialViewerVideoQuality,
@@ -567,6 +538,9 @@ function createMediaStore() {
   let joinSeq = 0;
   let latestVoiceIntent: 'join' | 'leave' = 'leave';
   let pendingLeaveCleanup: Promise<void> | null = null;
+  /** True while the native Rust companion publisher (`screen:<userId>`) is active. */
+  let nativeShareActive = false;
+  let nativeShareStatusPollInFlight = false;
   /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
   let mutedByUser = false;
   let previewStream: MediaStream | null = null;
@@ -612,6 +586,7 @@ function createMediaStore() {
 
   function resolveParticipantVolKey(idOrSid: string, targetRoom: Room | null = room): string {
     if (!idOrSid) return '';
+    const normalizedInput = normalizeVoiceParticipantId(idOrSid);
     if (targetRoom) {
       let p = targetRoom.remoteParticipants.get(idOrSid);
       if (!p) {
@@ -619,14 +594,14 @@ function createMediaStore() {
           (x) =>
             x.identity === idOrSid ||
             x.sid === idOrSid ||
-            x.identity.replace(/^bot-/, '') === idOrSid.replace(/^bot-/, '')
+            normalizeVoiceParticipantId(x.identity, x.metadata) === normalizedInput
         );
       }
       if (p?.identity) {
-        return p.identity.replace(/^bot-/, '');
+        return normalizeVoiceParticipantId(p.identity, p.metadata);
       }
     }
-    return idOrSid.replace(/^bot-/, '');
+    return normalizedInput;
   }
 
   function disconnectRemoteAudioGraph(trackSid: string) {
@@ -1314,7 +1289,7 @@ function createMediaStore() {
     const lp = room.localParticipant;
     const isMicEnabled = lp.isMicrophoneEnabled;
     const isCamEnabled = lp.isCameraEnabled;
-    const isScreenEnabled = lp.isScreenShareEnabled;
+    const isScreenEnabled = nativeShareActive || lp.isScreenShareEnabled;
     update(s => ({
       ...s,
       isMuted: !isMicEnabled || !s.canSpeak || s.isServerMuted || s.isDeafened,
@@ -1718,7 +1693,33 @@ function createMediaStore() {
           }
         }
 
-        // 2. Sender-isolated ScreenShare + Audio adaptation (`adaptive !== false`)
+        // 2. Native companion screen-share health sync (detect closed target window/game)
+        if (nativeShareActive && !nativeShareStatusPollInFlight) {
+          nativeShareStatusPollInFlight = true;
+          void nativeMediaApi
+            .getShareStatus()
+            .then((ns) => {
+              if (!nativeShareActive) return;
+              if (ns && !ns.active) {
+                nativeShareActive = false;
+                update((s) => ({
+                  ...s,
+                  isScreenSharing: Boolean(room?.localParticipant?.isScreenShareEnabled),
+                  nativeShareStatus: null,
+                  selectedNativeSource: null,
+                }));
+                playSfx('streamStop');
+              } else if (ns && ns.active) {
+                update((s) => ({ ...s, nativeShareStatus: ns }));
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              nativeShareStatusPollInFlight = false;
+            });
+        }
+
+        // 3. Sender-isolated WebRTC ScreenShare + Audio adaptation (`adaptive !== false`)
         const screenPub = r.localParticipant?.getTrackPublication(Track.Source.ScreenShare);
         const screenSender = (screenPub?.track as { sender?: RTCRtpSender } | undefined)?.sender;
         if (stNow.isScreenSharing && screenPub?.track && !screenPub.isMuted && screenSender) {
@@ -2221,6 +2222,8 @@ function createMediaStore() {
     e2eeKeyFingerprint = null;
     e2eeRefreshSeq++;
     e2eeScopeLabel = '';
+    nativeShareActive = false;
+    nativeShareStatusPollInFlight = false;
     terminateE2eeWorker(activeE2eeWorker);
     activeE2eeWorker = null;
     if (!preserveDirectCall) {
@@ -2290,6 +2293,7 @@ function createMediaStore() {
       isScreenSharing: false,
       activeScreenShareTier: 'high',
       selectedNativeSource: null,
+      nativeShareStatus: null,
       connectionQuality: 'unknown',
       viewerDataSaver: previous.viewerDataSaver,
       viewerVideoQuality: previous.viewerVideoQuality,
@@ -2593,6 +2597,15 @@ function createMediaStore() {
           if (room !== r) return;
           if (track.kind !== Track.Kind.Audio) return;
           if (typeof document === 'undefined') return;
+          // Defense-in-depth: never play our own companion `screen:<ownUserId>` audio.
+          if (isOwnScreenPublisher(participantId, r.localParticipant?.identity)) return;
+          const matchingRemote = r.remoteParticipants.get(participantId);
+          if (
+            matchingRemote &&
+            isOwnScreenPublisher(matchingRemote.identity, r.localParticipant?.identity, matchingRemote.metadata)
+          ) {
+            return;
+          }
 
           const volKey = resolveParticipantVolKey(participantId, r);
           const trackKey = track.sid || `${volKey}-${track.source}-${track.mediaStreamTrack?.id || 'audio'}`;
@@ -2749,6 +2762,9 @@ function createMediaStore() {
             const sid = sp?.sid || '';
             const ident = sp?.identity || '';
             const name = sp?.name || '';
+            if (isScreenPublisherIdentity(ident)) {
+              continue;
+            }
             if ((localSid && sid === localSid) || (localIdentity && ident === localIdentity)) {
               continue;
             }
@@ -2823,11 +2839,38 @@ function createMediaStore() {
           if (room !== r) return;
           dispatchRoomData(payload, participant, topic);
         });
+        /**
+         * Track-level self-subscription block for our own Rust companion publisher
+         * (`screen:<ownUserId>`). Ensures zero audio echo and zero redundant video decode.
+         */
+        const enforceSelfScreenShareUnsubscribe = (
+          p: RemoteParticipant | undefined,
+          pub?: RemoteTrackPublication,
+        ): boolean => {
+          if (!p) return false;
+          if (!isOwnScreenPublisher(p.identity, r.localParticipant?.identity, p.metadata)) {
+            return false;
+          }
+          const pubs: RemoteTrackPublication[] = pub
+            ? [pub]
+            : [
+                ...Array.from(p.videoTrackPublications?.values?.() ?? []),
+                ...Array.from(p.audioTrackPublications?.values?.() ?? []),
+              ];
+          for (const targetPub of pubs) {
+            try {
+              (targetPub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+            } catch { /* best effort */ }
+          }
+          return true;
+        };
+
         const wireRemoteParticipant = (p: RemoteParticipant) => {
           if (!p) return;
+          if (enforceSelfScreenShareUnsubscribe(p)) return;
           if (p.audioTrackPublications) {
             for (const pub of p.audioTrackPublications.values()) {
-              if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
+              if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.identity || p.sid);
             }
           }
           if (p.videoTrackPublications) {
@@ -2842,6 +2885,7 @@ function createMediaStore() {
           if (typeof p.on === 'function') {
             p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
               if (room !== r) return;
+              if (isScreenPublisherIdentity(p.identity)) return;
               if (speaking) speakingSeenAt.set(p.sid, Date.now());
               // Speaking highlights flow through `mediaSpeakingStore` via
               // ActiveSpeakersChanged — never mutate `mediaStore.participants`
@@ -2874,8 +2918,9 @@ function createMediaStore() {
             updateParticipants();
           }
         });
-        r.on(RoomEvent.TrackPublished, (pub: RemoteTrackPublication) => {
+        r.on(RoomEvent.TrackPublished, (pub: RemoteTrackPublication, participant?: RemoteParticipant) => {
           if (room !== r) return;
+          if (enforceSelfScreenShareUnsubscribe(participant, pub)) return;
           if (pub.kind === Track.Kind.Video && !pub.isSubscribed) {
             try {
               (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
@@ -2897,10 +2942,18 @@ function createMediaStore() {
           if (room !== r) return;
           updateParticipants();
         });
-        r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+        r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
           if (room !== r) return;
+          if (enforceSelfScreenShareUnsubscribe(participant, pub)) {
+            detachAudioTrack(track);
+            return;
+          }
           if (track.source === Track.Source.Camera) {
             console.debug('[camera] published remote', track.sid, track.source);
+          }
+          // Low, steady playout delay hint strictly on remote VIDEO receivers.
+          if (track.kind === Track.Kind.Video) {
+            applyVideoPlayoutDelayHint(track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
           }
           if (get({ subscribe }).connectionState !== 'connected') {
             update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
@@ -2922,7 +2975,7 @@ function createMediaStore() {
               console.warn('[e2ee] bot decryptor bypass failed', err);
             }
           }
-          attachAudioTrack(track, participant?.sid ?? '');
+          attachAudioTrack(track, participant?.identity || participant?.sid || '');
           refresh();
         });
         r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
@@ -2940,6 +2993,14 @@ function createMediaStore() {
             (p as { isLocal?: boolean }).isLocal === true ||
             (localIdentity && p.identity === localIdentity)
           ) {
+            return;
+          }
+          // Companion `screen:<userId>` publishers are silent media sidecars:
+          // enforce subscription policy & refresh owner sharing state, but NEVER
+          // play join SFX or resolve direct-call ringing.
+          if (isScreenPublisherIdentity(p.identity)) {
+            wireRemoteParticipant(p);
+            updateParticipants();
             return;
           }
           const liveState = get({ subscribe });
@@ -2969,6 +3030,11 @@ function createMediaStore() {
             for (const pub of p.audioTrackPublications.values()) {
               if (pub.track) detachAudioTrack(pub.track as RemoteTrack);
             }
+          }
+          // Companion `screen:<userId>` disconnect must NOT play leave SFX.
+          if (isScreenPublisherIdentity(p.identity)) {
+            updateParticipants();
+            return;
           }
           if (room === r) {
             playSfx('userLeave');
@@ -3040,6 +3106,7 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
+            const wasNativeSharing = nativeShareActive;
             const worker = activeE2eeWorker;
             room = null;
             activeE2eeWorker = null;
@@ -3048,6 +3115,9 @@ function createMediaStore() {
             resetState();
             stopRingSfx();
             playSfx('leave');
+            if (wasNativeSharing) {
+              void nativeMediaApi.stopShare().catch(() => {});
+            }
             void disposeRoomSession(r, worker);
             void invoke('leave_voice_channel').catch(() => {});
           }
@@ -3429,6 +3499,7 @@ function createMediaStore() {
       joinSeq++;
       isJoining = false;
       clearDirectCallTimers();
+      const wasNativeSharing = nativeShareActive;
       const r = room;
       const worker = activeE2eeWorker;
       room = null;
@@ -3439,6 +3510,9 @@ function createMediaStore() {
       playSfx('leave');
       void invoke('set_voice_session_active', { active: false }).catch(() => {});
       const cleanup = (async () => {
+        if (wasNativeSharing) {
+          await nativeMediaApi.stopShare().catch(() => {});
+        }
         await disposeRoomSession(r, worker);
         try {
           await invoke('leave_voice_channel');
@@ -3463,6 +3537,7 @@ function createMediaStore() {
       isJoining = false;
       clearDirectCallTimers();
       stopRingSfx();
+      const wasNativeSharing = nativeShareActive;
       const oldRoom = room;
       const oldWorker = activeE2eeWorker;
       room = null;
@@ -3496,6 +3571,9 @@ function createMediaStore() {
       const prevCleanup = pendingLeaveCleanup;
       const cleanup = (async () => {
         if (prevCleanup) await prevCleanup.catch(() => {});
+        if (wasNativeSharing) {
+          await nativeMediaApi.stopShare().catch(() => {});
+        }
         await disposeRoomSession(oldRoom, oldWorker);
         if (shouldBroadcastLeave) {
           try {
@@ -3849,41 +3927,42 @@ function createMediaStore() {
         } catch { /* ignored */ }
       }
       if (!room) return;
-      let p = room.remoteParticipants.get(participantSid);
-      if (!p) {
-        p = Array.from(room.remoteParticipants.values()).find(
-          (x) =>
-            x.identity === participantSid ||
-            x.sid === participantSid ||
-            x.identity.replace(/^bot-/, '') === volKey
-        );
-      }
-      if (p) {
-        if (p.sid !== participantSid) {
-          screenShareVolumeMap[p.sid] = clamped;
-        }
+      // Match BOTH the human participant `<userId>` and their companion `screen:<userId>`
+      // publisher so the owner's stream volume slider always controls `ScreenShareAudio`.
+      const matchedParticipants = Array.from(room.remoteParticipants.values()).filter(
+        (x) =>
+          x.sid === participantSid ||
+          x.identity === participantSid ||
+          normalizeVoiceParticipantId(x.identity, x.metadata) === volKey
+      );
+      if (matchedParticipants.length > 0) {
         const isDeafened = get({ subscribe }).isDeafened;
         const effectiveVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, volKey);
-        try {
-          p.setVolume(Math.min(1, effectiveVol), Track.Source.ScreenShareAudio);
-        } catch { /* ignored */ }
-        for (const pub of p.audioTrackPublications.values()) {
-          if (pub.track && pub.source === Track.Source.ScreenShareAudio) {
-            const trackKey = pub.track.sid || pub.track.mediaStreamTrack?.id || '';
-            const graph = trackKey ? remoteAudioGraphs.get(trackKey) : undefined;
-            if (graph) {
-              graph.participantId = volKey;
-              graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
-            }
-            if (typeof document !== 'undefined' && trackKey) {
-              const el = document.getElementById(`lk-audio-${trackKey}`) as HTMLAudioElement | null;
-              if (el) {
-                if (graph) {
-                  el.muted = true;
-                  el.volume = 0;
-                } else {
-                  el.muted = isDeafened;
-                  el.volume = Math.min(1, effectiveVol);
+        for (const p of matchedParticipants) {
+          if (p.sid !== participantSid) {
+            screenShareVolumeMap[p.sid] = clamped;
+          }
+          try {
+            p.setVolume(Math.min(1, effectiveVol), Track.Source.ScreenShareAudio);
+          } catch { /* ignored */ }
+          for (const pub of p.audioTrackPublications.values()) {
+            if (pub.track && pub.source === Track.Source.ScreenShareAudio) {
+              const trackKey = pub.track.sid || pub.track.mediaStreamTrack?.id || '';
+              const graph = trackKey ? remoteAudioGraphs.get(trackKey) : undefined;
+              if (graph) {
+                graph.participantId = volKey;
+                graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+              }
+              if (typeof document !== 'undefined' && trackKey) {
+                const el = document.getElementById(`lk-audio-${trackKey}`) as HTMLAudioElement | null;
+                if (el) {
+                  if (graph) {
+                    el.muted = true;
+                    el.volume = 0;
+                  } else {
+                    el.muted = isDeafened;
+                    el.volume = Math.min(1, effectiveVol);
+                  }
                 }
               }
             }
@@ -4055,182 +4134,89 @@ function createMediaStore() {
 
     async startScreenShare(options?: ScreenShareOptions) {
       if (!room) return;
+      const activeChannelId = get({ subscribe }).channelId;
+      if (!activeChannelId) return;
       const shareRoom = room;
       const startGen = joinSeq;
-      const lp = room.localParticipant;
-      let createdTracks: Awaited<ReturnType<typeof lp.createScreenTracks>> = [];
-      const stopCreatedTracks = async () => {
-        for (const tr of createdTracks) {
-          try { tr.stop(); } catch { /* best effort */ }
-          try { tr.mediaStreamTrack?.stop(); } catch { /* best effort */ }
-          await lp.unpublishTrack(tr).catch(() => {});
-        }
-        createdTracks = [];
-      };
+      const nativeSource = options?.nativeSource ?? null;
+      if (!nativeSource) {
+        toastStore.warning('Lütfen paylaşılacak pencere veya ekranı seçin.');
+        return;
+      }
       try {
-        // Stop any existing screen share first to prevent duplicate tracks
-        if (lp.isScreenShareEnabled) {
+        // Stop any existing share first so two companion publishers never race.
+        if (nativeShareActive || shareRoom.localParticipant?.isScreenShareEnabled) {
           await this.stopScreenShare();
         }
         if (room !== shareRoom || joinSeq !== startGen) return;
 
         const savedQuality = loadScreenShareQuality();
-        const preset = savedQuality.resolution;
-        const explicitResolution = options?.resolution;
-        const captureResolution = explicitResolution ?? resolutionToCapture(preset);
-        const frameRate = (options?.frameRate ?? savedQuality.fps) as ScreenSharePreset['fps'];
-        const includeAudio = options?.audio ?? savedQuality.audio;
-        if (options?.nativeSource !== undefined) {
-          update((s) => ({ ...s, selectedNativeSource: options.nativeSource ?? null }));
-        }
-        const effectiveQuality: ScreenSharePreset = {
-          resolution: preset,
-          fps: frameRate === 15 || frameRate === 30 || frameRate === 60 ? frameRate : savedQuality.fps,
-          contentHint: effectiveContentHint({ fps: frameRate, contentHint: savedQuality.contentHint }),
-          audio: includeAudio,
-          adaptive: savedQuality.adaptive,
-          codec: savedQuality.codec,
-          simulcast: savedQuality.simulcast === true,
-        };
-        const contentHint = effectiveQuality.contentHint;
-        screenCounters = createAdaptationCounters(Date.now());
-        update((s) => ({ ...s, activeScreenShareTier: 'high' }));
-
-        const captureOpts: ScreenShareCaptureOptions = {
-          audio: includeAudio ? SCREEN_SHARE_AUDIO_CAPTURE_OPTS : false,
-          selfBrowserSurface: 'exclude',
-          surfaceSwitching: 'include',
-          systemAudio: includeAudio ? 'include' : 'exclude',
-          suppressLocalAudioPlayback: false,
-          ...(captureResolution
-            ? { resolution: { ...captureResolution, frameRate } }
-            : {}),
-        };
-
-        try {
-          createdTracks = await lp.createScreenTracks(captureOpts);
-        } catch (constraintErr) {
-          // Only retry with minimal raw audio constraints if a browser/WebView rejected an experimental constraint
-          const errName = (constraintErr as { name?: string })?.name;
-          const isConstraintError = errName === 'OverconstrainedError' || errName === 'TypeError';
-          if (includeAudio && isConstraintError) {
-            createdTracks = await lp.createScreenTracks({
-              audio: {
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-                channelCount: 2,
-              },
-              selfBrowserSurface: 'exclude',
-              surfaceSwitching: 'include',
-              systemAudio: 'include',
-              ...(captureResolution
-                ? { resolution: { ...captureResolution, frameRate } }
-                : {}),
-            });
-          } else {
-            throw constraintErr;
-          }
-        }
-        if (room !== shareRoom || joinSeq !== startGen) {
-          await stopCreatedTracks();
-          return;
-        }
-
-        const hwCaps = await probeHardwareVideoCodecs();
-        const stNow = get({ subscribe });
-        const lowBandwidth = isLowBandwidthUplink({
-          availableOutgoingBitrate: lastAvailableOutgoingBitrate,
-          connectionQuality: stNow.connectionQuality,
-          saveData: getSaveDataPref(),
-          downlinkMbps: getEstimatedDownlinkMbps(),
+        const captureResolution =
+          options?.resolution ?? resolutionToCapture(savedQuality.resolution);
+        const rawFps = options?.frameRate ?? savedQuality.fps;
+        const frameRate = (
+          rawFps === 15 || rawFps === 30 || rawFps === 60 ? rawFps : savedQuality.fps
+        ) as ScreenSharePreset['fps'];
+        const contentMode = effectiveContentHint({
+          fps: frameRate,
+          contentHint: savedQuality.contentHint,
         });
-        const codecOrder = resolveScreenShareCodecOrder(savedQuality.codec, hwCaps);
-        const makeVideoOpts = (codec: VideoCodecId): TrackPublishOptions => {
-          const hwSvc =
-            (codec === 'av1' && hwCaps.av1PowerEfficient) ||
-            (codec === 'vp9' && hwCaps.vp9PowerEfficient);
-          return {
-            source: Track.Source.ScreenShare,
-            ...buildScreenSharePublishOptions(effectiveQuality, codec, {
-              lowBandwidth,
-              useSvc: hwSvc,
-              backupCodec: !lowBandwidth && (codec === 'av1' || codec === 'vp9'),
-            }),
-          };
-        };
-        activeScreenCodec = codecOrder[0];
-        softwareEncoderWarned = false;
+        const includeAudio = options?.audio ?? savedQuality.audio;
+        const audioMode: 'app' | 'system' | 'none' =
+          nativeSource.audioMode ??
+          (includeAudio ? (nativeSource.kind === 'window' ? 'app' : 'system') : 'none');
+        const estimatedUplinkKbps =
+          lastAvailableOutgoingBitrate && Number.isFinite(lastAvailableOutgoingBitrate)
+            ? Math.round(lastAvailableOutgoingBitrate / 1000)
+            : null;
 
-        const publishPromises: Promise<unknown>[] = [];
-        for (const localTrack of createdTracks) {
-          if (localTrack.source === Track.Source.ScreenShareAudio || localTrack.kind === Track.Kind.Audio) {
-            localTrack.source = Track.Source.ScreenShareAudio;
-            const msAudioTrack = localTrack.mediaStreamTrack;
-            // Instruct Chromium's WebRTC Opus encoder to use fullband music (CELT) mode instead of speech (SILK)
-            if ('contentHint' in msAudioTrack) {
-              try {
-                msAudioTrack.contentHint = 'music';
-              } catch { /* unsupported browser */ }
-            }
-            // Defense-in-depth: disable DSP if Chromium/WebView2 enabled any voice processing on the captured stream
-            const audioSettings = typeof msAudioTrack.getSettings === 'function' ? msAudioTrack.getSettings() : {};
-            if (
-              typeof msAudioTrack.applyConstraints === 'function' &&
-              (audioSettings.echoCancellation || audioSettings.noiseSuppression || audioSettings.autoGainControl)
-            ) {
-              await msAudioTrack.applyConstraints({
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-              }).catch(() => {});
-            }
-            publishPromises.push(lp.publishTrack(localTrack, SCREEN_SHARE_AUDIO_PUBLISH_OPTS));
-          } else {
-            localTrack.source = Track.Source.ScreenShare;
-            if ('contentHint' in localTrack.mediaStreamTrack) {
-              try {
-                localTrack.mediaStreamTrack.contentHint = contentHint;
-              } catch { /* unsupported */ }
-            }
-            localTrack.mediaStreamTrack.onended = () => {
-              // A disposed/stale room's track must not stop the current room's
-              // (possibly new) screen share.
-              if (room === shareRoom) void mediaStore.stopScreenShare();
-            };
-            publishPromises.push(
-              (async () => {
-                let lastErr: unknown;
-                for (const candidateCodec of codecOrder) {
-                  try {
-                    activeScreenCodec = candidateCodec;
-                    return await lp.publishTrack(localTrack, makeVideoOpts(candidateCodec));
-                  } catch (err) {
-                    lastErr = err;
-                  }
-                }
-                throw lastErr;
-              })()
-            );
-          }
-        }
+        screenCounters = createAdaptationCounters(Date.now());
+        update((s) => ({
+          ...s,
+          activeScreenShareTier: 'high',
+          selectedNativeSource: nativeSource,
+        }));
 
-        await Promise.all(publishPromises);
+        const status = await nativeMediaApi.startShare({
+          channelId: activeChannelId,
+          sourceId: nativeSource.id,
+          sourceKind: nativeSource.kind,
+          sourcePid: nativeSource.pid ?? null,
+          width: captureResolution?.width ?? null,
+          height: captureResolution?.height ?? null,
+          fps: frameRate,
+          contentMode,
+          codecPref: savedQuality.codec ?? 'auto',
+          audioMode,
+          estimatedUplinkKbps,
+        });
+
+        // Room changed or user left voice while Rust was spinning up the publisher.
         if (room !== shareRoom || joinSeq !== startGen) {
-          await stopCreatedTracks();
+          await nativeMediaApi.stopShare().catch(() => {});
+          nativeShareActive = false;
           return;
         }
-        // Immediately enforce RTCRtpSender degradationPreference + maxBitrate + maxFramerate
-        // so Chromium honors `balanced` / `maintain-framerate` from frame 1.
-        await applyScreenShareTierToActiveSender(room, 'high', effectiveQuality);
-        if (includeAudio) {
-          await setScreenAudioSenderBitrate(room, screenShareAudioBitrateForTier('high'));
-        }
+
+        nativeShareActive = true;
+        update((s) => ({
+          ...s,
+          isScreenSharing: true,
+          nativeShareStatus: status,
+          selectedNativeSource: nativeSource,
+        }));
         syncLocalState();
         playSfx('streamStart');
       } catch (err) {
-        await stopCreatedTracks();
+        nativeShareActive = false;
+        await nativeMediaApi.stopShare().catch(() => {});
         if (room === shareRoom && joinSeq === startGen) {
+          update((s) => ({
+            ...s,
+            isScreenSharing: Boolean(room?.localParticipant?.isScreenShareEnabled),
+            nativeShareStatus: null,
+            selectedNativeSource: null,
+          }));
           toastStore.error(humanizeError(err, 'Ekran paylaşımı başlatılamadı.'));
           syncLocalState();
         }
@@ -4267,20 +4253,33 @@ function createMediaStore() {
     },
 
     async stopScreenShare() {
-      if (!room) return;
+      const hadNative = nativeShareActive;
+      nativeShareActive = false;
       try {
-        await room.localParticipant.setScreenShareEnabled(false);
-        // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
-        const audioPub = room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
-        if (audioPub?.track) {
-          await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
+        if (hadNative) {
+          await nativeMediaApi.stopShare().catch(() => {});
         }
-        syncLocalState();
-        update((s) => ({ ...s, selectedNativeSource: null }));
-        playSfx('streamStop');
+        if (room?.localParticipant?.isScreenShareEnabled) {
+          await room.localParticipant.setScreenShareEnabled(false);
+          // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
+          const audioPub = room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+          if (audioPub?.track) {
+            await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
+          }
+        }
+        update((s) => ({
+          ...s,
+          isScreenSharing: false,
+          nativeShareStatus: null,
+          selectedNativeSource: null,
+        }));
+        if (room) syncLocalState();
+        if (hadNative || room) {
+          playSfx('streamStop');
+        }
       } catch (err) {
         toastStore.error(humanizeError(err, 'Ekran paylaşımı durdurulamadı.'));
-        syncLocalState();
+        if (room) syncLocalState();
       }
     },
 
@@ -4354,6 +4353,10 @@ function createMediaStore() {
           if (superseded()) return;
           e2eeKeyIndex = nextKeyIndex;
           e2eeKeyFingerprint = nextKey;
+          if (nativeShareActive) {
+            await nativeMediaApi.updateE2eeKey(nextKey, nextKeyIndex);
+            if (superseded()) return;
+          }
           const ok = await ensureRoomE2ee(r);
           if (!ok) throw new Error('E2EE room arm check failed');
           return;
@@ -4390,32 +4393,54 @@ function createMediaStore() {
 
   function updateParticipants() {
     if (!room) return;
-    const parts: ParticipantInfo[] = Array.from(room.remoteParticipants.values()).map(p => {
-      let avatarHash: string | null = null;
-      let isBot = p.identity?.startsWith('bot-') ?? false;
-      let metaDeafened = false;
-      try {
-        if (p.metadata) {
-          const meta = JSON.parse(p.metadata);
-          avatarHash = meta.avatarHash || meta.avatar_hash || null;
-          if (meta.isBot === true || meta.is_bot === true) isBot = true;
-          if (meta.isDeafened === true || meta.is_deafened === true) metaDeafened = true;
+    const allRemotes = Array.from(room.remoteParticipants.values());
+    const activeCompanionSharerOwners = new Set<string>();
+    for (const p of allRemotes) {
+      if (!isScreenPublisherIdentity(p.identity)) continue;
+      const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
+      if (!ownerId) continue;
+      let hasActiveScreenTrack = Boolean(p.isScreenShareEnabled);
+      if (!hasActiveScreenTrack && p.videoTrackPublications) {
+        for (const pub of p.videoTrackPublications.values()) {
+          if (pub.source === Track.Source.ScreenShare && !pub.isMuted) {
+            hasActiveScreenTrack = true;
+            break;
+          }
         }
-      } catch { /* ignore */ }
-      const userId = p.identity ? p.identity.replace(/^bot-/, '') : p.sid;
-      return {
-        id: p.sid,
-        userId,
-        name: p.name ?? p.identity,
-        avatarHash,
-        isMuted: !p.isMicrophoneEnabled,
-        isDeafened: remoteDeafenedByUserId.get(userId) ?? metaDeafened,
-        isSpeaking: p.isSpeaking,
-        isVideoOn: p.isCameraEnabled,
-        isScreenSharing: p.isScreenShareEnabled,
-        isBot,
-      };
-    });
+      }
+      if (hasActiveScreenTrack) {
+        activeCompanionSharerOwners.add(ownerId);
+      }
+    }
+
+    const parts: ParticipantInfo[] = allRemotes
+      .filter((p) => !isScreenPublisherIdentity(p.identity))
+      .map(p => {
+        let avatarHash: string | null = null;
+        let isBot = p.identity?.startsWith('bot-') ?? false;
+        let metaDeafened = false;
+        try {
+          if (p.metadata) {
+            const meta = JSON.parse(p.metadata);
+            avatarHash = meta.avatarHash || meta.avatar_hash || null;
+            if (meta.isBot === true || meta.is_bot === true) isBot = true;
+            if (meta.isDeafened === true || meta.is_deafened === true) metaDeafened = true;
+          }
+        } catch { /* ignore */ }
+        const userId = p.identity ? p.identity.replace(/^bot-/, '') : p.sid;
+        return {
+          id: p.sid,
+          userId,
+          name: p.name ?? p.identity,
+          avatarHash,
+          isMuted: !p.isMicrophoneEnabled,
+          isDeafened: remoteDeafenedByUserId.get(userId) ?? metaDeafened,
+          isSpeaking: p.isSpeaking,
+          isVideoOn: p.isCameraEnabled,
+          isScreenSharing: Boolean(p.isScreenShareEnabled || activeCompanionSharerOwners.has(userId)),
+          isBot,
+        };
+      });
     update(s => ({ ...s, participants: parts }));
   }
 }

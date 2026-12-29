@@ -9,6 +9,11 @@
   import { friendsStore } from '$lib/stores/friends';
   import { uiStore } from '$lib/stores/ui';
   import { channelNameFor } from '$lib/utils/channel';
+  import {
+    isOwnScreenPublisher,
+    isScreenPublisherIdentity,
+    screenPublisherOwnerId,
+  } from '$lib/utils/nativeScreenShare';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ParticipantGrid, { type ScreenShareEntry } from './ParticipantGrid.svelte';
@@ -117,7 +122,11 @@
       trackRev = ++trackRevCounter;
       return;
     }
-    remotes = Array.from(r.remoteParticipants.values());
+    // Exclude companion `screen:<userId>` publishers from human participant tiles
+    // and participant counts; their tracks are merged into `activeScreenShares`.
+    remotes = Array.from(r.remoteParticipants.values()).filter(
+      (p) => !isScreenPublisherIdentity(p.identity)
+    );
     trackRev = ++trackRevCounter;
   }
 
@@ -183,25 +192,34 @@
   const activeScreenShares = $derived.by((): ScreenShareEntry[] => {
     void trackRev;
     const list: ScreenShareEntry[] = [];
+    const seenOwners = new Set<string>();
+    const localIdentity = room?.localParticipant?.identity ?? null;
 
     if (media.isScreenSharing && room?.localParticipant) {
       list.push({
         tileId: 's:local',
         participant: room.localParticipant,
         isLocal: true,
-        identity: room.localParticipant.identity || 'local',
+        identity: localIdentity || 'local',
       });
+      if (localIdentity) seenOwners.add(localIdentity);
     }
 
-    for (const p of remotes) {
+    const allRemotes = room ? Array.from(room.remoteParticipants.values()) : [];
+    for (const p of allRemotes) {
+      // Never render our own Rust companion `screen:<ownUserId>` as a remote share.
+      if (isOwnScreenPublisher(p.identity, localIdentity, p.metadata)) continue;
       const pub = p.getTrackPublication(Track.Source.ScreenShare);
       if (pub && pub.isSubscribed && !pub.isMuted && pub.track) {
-        const identity = p.identity || p.sid;
+        const ownerId =
+          screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid;
+        if (seenOwners.has(ownerId)) continue;
+        seenOwners.add(ownerId);
         list.push({
-          tileId: `s:${identity}`,
+          tileId: `s:${ownerId}`,
           participant: p,
           isLocal: false,
-          identity,
+          identity: ownerId,
         });
       }
     }

@@ -16,7 +16,13 @@
   import { mediaStore } from '$lib/stores/media';
   import { mediaSpeakingStore, isRemoteSpeaking } from '$lib/stores/mediaLiveState';
   import { getCachedMembers, setCachedMembers, memberCacheVersion } from '$lib/stores/memberListCache';
-  import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
+  import {
+    applyVideoPlayoutDelayHint,
+    createSubscriberHysteresisState,
+    resolveSubscriberVideoQuality,
+    stepSubscriberVideoQuality,
+    VIDEO_PLAYOUT_DELAY_HINT_SEC,
+  } from '$lib/utils/mediaAdaptation';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
@@ -75,6 +81,16 @@
   let loggedPubSid: string | null = null;
   let subscribeRequestedSid: string | null = null;
   let subscribeRetry: { sid: string; timer: ReturnType<typeof setTimeout> } | null = null;
+  let camHysteresisState = createSubscriberHysteresisState();
+  let camUpgradeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCamAppliedQuality: number | null = null;
+
+  function clearCamUpgradeTimer() {
+    if (camUpgradeTimer) {
+      clearTimeout(camUpgradeTimer);
+      camUpgradeTimer = null;
+    }
+  }
 
   function clearSubscribeRetry() {
     if (subscribeRetry) {
@@ -110,6 +126,7 @@
   onDestroy(() => {
     clearClickTimer();
     clearSubscribeRetry();
+    clearCamUpgradeTimer();
     if (attachedTrack && attachedNode) {
       try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
     }
@@ -403,6 +420,9 @@
           node.srcObject = new MediaStream([track.mediaStreamTrack]);
         }
       }
+      if (!isLocal) {
+        applyVideoPlayoutDelayHint(track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
+      }
       console.debug('[camera] attach', sid, isLocal ? 'local' : p.identity);
     }
 
@@ -425,18 +445,33 @@
   function syncSubscriberQuality(pub: TrackPublication | undefined) {
     if (!pub || isLocal || !pub.isSubscribed || pub.isMuted) return;
     const remotePub = pub as RemoteTrackPublication;
-    if (typeof remotePub.setVideoQuality === 'function') {
+    const desired = resolveSubscriberVideoQuality({
+      focused,
+      compact,
+      isPiP: false,
+      viewerDataSaver: media.viewerDataSaver,
+      connectionQuality: media.connectionQuality,
+      isScreenShare: false,
+    });
+    const stepped = stepSubscriberVideoQuality(
+      camHysteresisState,
+      desired,
+      media.connectionQuality,
+      Date.now(),
+    );
+    camHysteresisState = stepped.state;
+    clearCamUpgradeTimer();
+    if (stepped.pendingUpgradeMs !== null) {
+      const targetPub = pub;
+      camUpgradeTimer = setTimeout(() => {
+        camUpgradeTimer = null;
+        syncSubscriberQuality(targetPub);
+      }, stepped.pendingUpgradeMs + 50);
+    }
+    if (lastCamAppliedQuality !== stepped.quality && typeof remotePub.setVideoQuality === 'function') {
+      lastCamAppliedQuality = stepped.quality;
       try {
-        const desired = resolveSubscriberVideoQuality({
-          focused,
-          compact,
-          isPiP: false,
-          viewerDataSaver: media.viewerDataSaver,
-          viewerQualityPref: media.viewerVideoQuality,
-          connectionQuality: media.connectionQuality,
-          isScreenShare: false,
-        });
-        remotePub.setVideoQuality(desired);
+        remotePub.setVideoQuality(stepped.quality);
       } catch { /* best effort */ }
     }
   }
@@ -446,7 +481,6 @@
     void focused;
     void compact;
     void media.viewerDataSaver;
-    void media.viewerVideoQuality;
     void media.connectionQuality;
     if (isLocal) return;
     syncSubscriberQuality(cameraPublication(participant, room));
