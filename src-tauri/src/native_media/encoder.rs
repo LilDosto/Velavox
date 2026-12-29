@@ -98,17 +98,20 @@ pub struct NativeEncodePlan {
     pub layer_strategy: LayerStrategy,
 }
 
-/// Compute BPP-aware native encode settings matching Velavox's Stage 1/2 rules:
-/// - Weak uplink (`< 2500 kbps`): single stream, `detail` keeps 1080p @ 12–15 FPS,
-///   `motion` scales cleanly to 720p30 / 540p24, low start bitrate (800–1200 kbps).
-/// - Strong uplink (`>= 4500 kbps`): fiber start bitrate (3500–5000 kbps), up to
-///   requested target bitrate (capped at 12 Mbps), HW temporal layers if supported.
+/// Compute native encode settings honoring the user's explicit choice verbatim:
+/// - Resolution (`requested_w` x `requested_h`, even-aligned for NV12) and FPS
+///   (`requested_fps`, clamped to 12..=60) are NEVER downgraded at startup based on
+///   an untrusted / audio-only `availableOutgoingBitrate` estimate.
+/// - Bitrate targets follow the selected resolution/FPS tier (`4K60 -> 18M`,
+///   `1440p60 -> 14M`, `1080p60 -> 8M`, `1080p30 -> 5M`, `720p60 -> 4.2M`,
+///   `720p30 -> 2.5M`, `480p60 -> 1.8M`, `480p30 -> 1.2M`).
+/// - Weak-viewer protection is handled by the on-demand secondary spatial layer.
 pub fn compute_native_encode_plan(
     requested_w: u32,
     requested_h: u32,
     requested_fps: u32,
-    content_mode: ContentMode,
-    estimated_uplink_kbps: Option<u32>,
+    _content_mode: ContentMode,
+    _estimated_uplink_kbps: Option<u32>,
     hw_temporal_supported: bool,
 ) -> NativeEncodePlan {
     let req_w = (requested_w.max(2)) & !1;
@@ -133,52 +136,9 @@ pub fn compute_native_encode_plan(
         _ => 700_000,
     };
 
-    if let Some(uplink_kbps) = estimated_uplink_kbps {
-        if uplink_kbps < 2_500 {
-            let safe_bps = ((uplink_kbps as f64) * 0.72 * 1000.0).round() as u32;
-            let max_bps = safe_bps.clamp(500_000, 1_800_000).min(base_max_bps);
-            let start_bps = (max_bps * 75 / 100).clamp(600_000, 1_200_000).min(max_bps);
-            let (max_width, max_height, fps) = match content_mode {
-                ContentMode::Detail => {
-                    // Keep 1080p text crispness even on weak links by lowering FPS to 12–15.
-                    let w = req_w.min(1920) & !1;
-                    let h = req_h.min(1080) & !1;
-                    let f = if uplink_kbps >= 1_400 { 15 } else { 12 };
-                    (w.max(2), h.max(2), f.min(req_fps))
-                }
-                ContentMode::Motion => {
-                    if uplink_kbps >= 1_400 {
-                        (req_w.min(1280) & !1, req_h.min(720) & !1, req_fps.min(30))
-                    } else {
-                        (req_w.min(960) & !1, req_h.min(540) & !1, req_fps.min(24))
-                    }
-                }
-            };
-            return NativeEncodePlan {
-                max_width: max_width.max(2),
-                max_height: max_height.max(2),
-                fps,
-                start_bitrate_bps: start_bps,
-                max_bitrate_bps: max_bps,
-                min_bitrate_bps: 300_000,
-                temporal_layers: 1,
-                layer_strategy: LayerStrategy::SingleStreamWeakUplink,
-            };
-        }
-    }
-
-    let is_fiber = estimated_uplink_kbps.map(|k| k >= 4_500).unwrap_or(true);
-    let max_bps = if let Some(u) = estimated_uplink_kbps {
-        base_max_bps.min(((u as f64) * 0.80 * 1000.0).round() as u32).max(1_200_000)
-    } else {
-        base_max_bps
-    };
-    let start_bps = if is_fiber {
-        (max_bps * 70 / 100).clamp(3_500_000, 5_000_000).min(max_bps)
-    } else {
-        (max_bps * 60 / 100).clamp(1_200_000, 3_000_000).min(max_bps)
-    };
-    let (temporal_layers, layer_strategy) = if hw_temporal_supported && is_fiber && max_bps >= 3_500_000 {
+    let max_bps = base_max_bps;
+    let start_bps = (base_max_bps * 70 / 100).clamp(1_200_000, 6_000_000).min(base_max_bps);
+    let (temporal_layers, layer_strategy) = if hw_temporal_supported && base_max_bps >= 3_500_000 {
         (3, LayerStrategy::TemporalLayeredHw)
     } else {
         (1, LayerStrategy::SingleStreamAdaptiveGcc)
@@ -1370,22 +1330,25 @@ mod tests {
     }
 
     #[test]
-    fn native_encode_plan_protects_weak_uplink_and_respects_motion_vs_detail() {
-        let weak_detail = compute_native_encode_plan(1920, 1080, 60, ContentMode::Detail, Some(1_800), true);
-        assert_eq!(weak_detail.layer_strategy, LayerStrategy::SingleStreamWeakUplink);
-        assert_eq!(weak_detail.max_width, 1920);
-        assert_eq!(weak_detail.max_height, 1080);
-        assert_eq!(weak_detail.fps, 15);
-        assert!(weak_detail.start_bitrate_bps <= 1_200_000);
+    fn native_encode_plan_never_downgrades_requested_resolution_or_fps() {
+        let p1080 = compute_native_encode_plan(1920, 1080, 60, ContentMode::Motion, Some(1_500), false);
+        assert_eq!((p1080.max_width, p1080.max_height, p1080.fps), (1920, 1080, 60));
+        assert_eq!(p1080.max_bitrate_bps, 8_000_000);
+        assert_eq!(p1080.layer_strategy, LayerStrategy::SingleStreamAdaptiveGcc);
 
-        let weak_motion = compute_native_encode_plan(1920, 1080, 60, ContentMode::Motion, Some(1_200), true);
-        assert_eq!(weak_motion.layer_strategy, LayerStrategy::SingleStreamWeakUplink);
-        assert!(weak_motion.max_width <= 960 && weak_motion.fps <= 24);
+        let p1440 = compute_native_encode_plan(2560, 1440, 60, ContentMode::Motion, Some(900), false);
+        assert_eq!((p1440.max_width, p1440.max_height, p1440.fps), (2560, 1440, 60));
+        assert_eq!(p1440.max_bitrate_bps, 14_000_000);
 
-        let fiber_hw = compute_native_encode_plan(1920, 1080, 60, ContentMode::Motion, Some(50_000), true);
-        assert_eq!(fiber_hw.layer_strategy, LayerStrategy::TemporalLayeredHw);
-        assert_eq!(fiber_hw.temporal_layers, 3);
-        assert!(fiber_hw.start_bitrate_bps >= 3_500_000 && fiber_hw.start_bitrate_bps <= 5_000_000);
+        let p4k = compute_native_encode_plan(3840, 2160, 60, ContentMode::Motion, None, false);
+        assert_eq!((p4k.max_width, p4k.max_height, p4k.fps), (3840, 2160, 60));
+        assert_eq!(p4k.max_bitrate_bps, 18_000_000);
+
+        let p1080_30 = compute_native_encode_plan(1920, 1080, 30, ContentMode::Motion, Some(400), true);
+        assert_eq!((p1080_30.max_width, p1080_30.max_height, p1080_30.fps), (1920, 1080, 30));
+        assert_eq!(p1080_30.max_bitrate_bps, 5_000_000);
+        assert_eq!(p1080_30.layer_strategy, LayerStrategy::TemporalLayeredHw);
+        assert_eq!(p1080_30.temporal_layers, 3);
     }
 
     #[cfg(windows)]

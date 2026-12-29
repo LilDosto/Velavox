@@ -4,6 +4,12 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-29
+
+### Fixed
+- **Selected Screen Share Resolution & FPS Enforcement:** Removed startup clamping driven by untrusted audio-only WebRTC `availableOutgoingBitrate` estimates in `startScreenShare` / `compute_native_encode_plan` and eliminated WGC downscale-reopen in `open_capture_and_plan`, so `Kaynak` (native 1440p/4K), `1080p`, and `60 FPS` always start at the exact user-selected resolution and frame rate instead of silently dropping to `1280×720 @ 30 FPS`.
+- **Explicit `"source"` Preset Forwarding:** Added `resolutionPreset` to `ScreenShareOptions` and `ScreenSharePickerModal` so choosing `Kaynak` never falls back to stale `localStorage` resolution presets.
+
 ## [1.5.1] - 2026-12-29
 
 ### Fixed

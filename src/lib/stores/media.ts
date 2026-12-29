@@ -79,6 +79,7 @@ import {
   saveScreenShareQuality,
   screenShareMaxBitrate,
   type ScreenShareQuality as ScreenSharePreset,
+  type ScreenShareResolution,
 } from '$lib/utils/screenShareQuality';
 import {
   applySimulcastTierToEncodings,
@@ -208,6 +209,7 @@ function initialTierForPreset(preset: CameraQualityPreset): CameraQualityTier {
 
 export interface ScreenShareOptions {
   resolution?: { width: number; height: number };
+  resolutionPreset?: ScreenShareResolution;
   frameRate?: number;
   audio?: boolean;
   nativeSource?: import('$lib/utils/screenShareQuality').NativeCaptureSelection | null;
@@ -4262,17 +4264,17 @@ function createMediaStore() {
 
         const savedQuality = loadScreenShareQuality();
         const captureResolution =
-          options?.resolution ?? resolutionToCapture(savedQuality.resolution);
+          options?.resolutionPreset !== undefined
+            ? resolutionToCapture(options.resolutionPreset)
+            : options && 'resolution' in options
+              ? options.resolution
+              : resolutionToCapture(savedQuality.resolution);
         const rawFps = options?.frameRate ?? savedQuality.fps;
         const frameRate = (rawFps === 60 ? 60 : 30) as ScreenSharePreset['fps'];
         const includeAudio = options?.audio ?? savedQuality.audio;
         const audioMode: 'app' | 'system' | 'none' =
           nativeSource.audioMode ??
           (includeAudio ? (nativeSource.kind === 'window' ? 'app' : 'system') : 'none');
-        const estimatedUplinkKbps =
-          lastAvailableOutgoingBitrate && Number.isFinite(lastAvailableOutgoingBitrate)
-            ? Math.round(lastAvailableOutgoingBitrate / 1000)
-            : null;
 
         screenCounters = createAdaptationCounters(Date.now());
         update((s) => ({
@@ -4292,7 +4294,7 @@ function createMediaStore() {
           contentMode: 'motion',
           codecPref: 'auto',
           audioMode,
-          estimatedUplinkKbps,
+          estimatedUplinkKbps: null,
           e2eeKeyIndex,
         });
 

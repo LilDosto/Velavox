@@ -75,11 +75,11 @@
 | :--- | :--- | :--- | :--- |
 | **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **Native WGC · WASAPI Loopback · HW AV1 · 60 FPS** | **Minisign-Signed OTA · AGPL-3.0** |
 
-### Lightweight Footprint (`v1.5.1`, Windows x64)
+### Lightweight Footprint (`v1.5.2`, Windows x64)
 
 | Metric | Velavox | Discord (`Discord.exe`) |
 | :--- | :--- | :--- |
-| **Installer Size (NSIS)** | **25.04 MB** (`26,252,155` bytes) | ~100 – 150 MB |
+| **Installer Size (NSIS)** | **25.06 MB** (`26,275,321` bytes) | ~100 – 150 MB |
 | **Desktop Runtime** | **Tauri v2 + Rust (WebView2)** | Bundled Chromium (Electron) |
 | **Hardware AV1 Encode (`1080p60`, Arc B580)** | **10.09 ms avg** (`zero_copy_d3d11`, `5.4 KB/frame`) | N/A |
 | **Total RAM (Task Manager Private Working Set)** | **~168.5 MB** open/idle · **~124.8 MB** in tray (`LOW` mode; **~71% lower**, **~79% in tray**) | **~591 MB** (6 processes) |
@@ -197,10 +197,10 @@ winget install LilDosto.Velavox
 ### Verify Installer Integrity (Windows PowerShell)
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.5.1_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.5.2_x64-setup.exe
 ```
 
-Expected SHA-256 (`v1.5.1`): `3cd8c9eb401da6fe0fa7551409dc1478da6f5a2c72cf8fa69ffce8ce92ff07f4`
+Expected SHA-256 (`v1.5.2`): `937b57dab1ca080d1a334f9ca7552e6762cab88d7c33d92e00609d0699ecb02e`
 
 Compare the output against `SHA256SUMS.txt` attached to the release before running setup.
 

@@ -146,6 +146,7 @@
 
     try {
       await mediaStore.startScreenShare({
+        resolutionPreset: savedQuality.resolution,
         resolution: resolutionToCapture(savedQuality.resolution),
         frameRate: savedQuality.fps,
         audio: audioMode !== 'none',

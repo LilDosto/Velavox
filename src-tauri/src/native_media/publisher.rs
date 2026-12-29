@@ -751,7 +751,7 @@ async fn open_capture_and_plan(
     req_height: Option<u32>,
     req_fps: u32,
     content_mode: ContentMode,
-    estimated_uplink_kbps: Option<u32>,
+    _estimated_uplink_kbps: Option<u32>,
 ) -> Result<
     (
         WgcVideoCaptureSession,
@@ -781,7 +781,7 @@ async fn open_capture_and_plan(
         capture_cursor: true,
     })?;
 
-    let mut first_frame = match video_cap.recv_frame_timeout(Duration::from_millis(1200)) {
+    let first_frame = match video_cap.recv_frame_timeout(Duration::from_millis(1200)) {
         FrameRecv::Frame(f) => f,
         FrameRecv::Closed => {
             video_cap.stop();
@@ -793,39 +793,14 @@ async fn open_capture_and_plan(
         }
     };
 
-    let raw_w = first_frame.width;
-    let raw_h = first_frame.height;
     let plan = compute_native_encode_plan(
-        raw_w,
-        raw_h,
+        first_frame.width,
+        first_frame.height,
         clamped_fps,
         content_mode,
-        estimated_uplink_kbps,
+        None,
         false,
     );
-
-    // Only re-open WGC downscaled when a weak uplink forces a ceiling below native dims.
-    if plan.max_width < raw_w || plan.max_height < raw_h {
-        video_cap.stop();
-        video_cap = WgcVideoCaptureSession::start(VideoCaptureConfig {
-            source_id: source_id.to_string(),
-            max_width: Some(plan.max_width),
-            max_height: Some(plan.max_height),
-            max_fps: plan.fps,
-            capture_cursor: true,
-        })?;
-        first_frame = match video_cap.recv_frame_timeout(Duration::from_millis(1200)) {
-            FrameRecv::Frame(f) => f,
-            FrameRecv::Closed => {
-                video_cap.stop();
-                return Err("Seçilen pencere veya ekran kapandı.".to_string());
-            }
-            FrameRecv::Timeout => {
-                video_cap.stop();
-                return Err("İlk video karesi alınamadı (zaman aşımı).".to_string());
-            }
-        };
-    }
 
     Ok((video_cap, first_frame, plan))
 }

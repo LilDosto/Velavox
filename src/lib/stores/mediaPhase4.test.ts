@@ -889,4 +889,124 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     await mediaStore.leaveVoice();
     expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalledTimes(1);
   });
+
+  it('forwards explicit resolutionPreset (source/1080p) and fps without audio-only uplink throttling', async () => {
+    const store = new Map<string, string>([
+      [
+        'ldchat_screen_quality',
+        JSON.stringify({ resolution: '720p', fps: 30, contentHint: 'motion', audio: true, adaptive: true }),
+      ],
+    ]);
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, String(v)),
+      removeItem: (k: string) => void store.delete(k),
+      clear: () => store.clear(),
+    });
+    try {
+      const joinPromise = mediaStore.joinVoice('ch-explicit-res');
+      mocks.resolveJoinVoice({
+        token: 'tok-exp',
+        url: 'wss://lk.test',
+        roomName: 'ch-explicit-res',
+        isE2ee: true,
+        e2eeScope: 'MLS',
+        e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+        mlsEpoch: 1,
+      });
+      expect(await joinPromise).toBe(true);
+
+      // 1. Explicit 'source' @ 60 FPS must send width: null, height: null, fps: 60, estimatedUplinkKbps: null
+      mocks.nativeMediaApi.startShare.mockClear();
+      const srcShare = mediaStore.startScreenShare({
+        resolutionPreset: 'source',
+        resolution: undefined,
+        frameRate: 60,
+        audio: true,
+        nativeSource: {
+          id: 'window:777',
+          kind: 'window',
+          title: 'Netflix — Zen Browser',
+          processName: 'zen.exe',
+          pid: 4242,
+          width: 1920,
+          height: 1080,
+          audioMode: 'app',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(mocks.nativeMediaApi.startShare).toHaveBeenCalledWith(
+        expect.objectContaining({
+          width: null,
+          height: null,
+          fps: 60,
+          estimatedUplinkKbps: null,
+        }),
+      );
+      mocks.resolveNativeStartShare({
+        active: true,
+        channelId: 'ch-explicit-res',
+        sourceId: 'window:777',
+        codec: 'h264',
+        encoderName: 'Intel HW H264',
+        zeroCopyD3d11: true,
+        audioBackend: 'wasapi-process-loopback',
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrateKbps: 8000,
+        framesEncoded: 1,
+        keyframesSent: 1,
+        e2eeEpoch: 1,
+      });
+      await srcShare;
+
+      // 2. Explicit '1080p' @ 60 FPS must send width: 1920, height: 1080, fps: 60, estimatedUplinkKbps: null
+      mocks.nativeMediaApi.startShare.mockClear();
+      const fhdShare = mediaStore.startScreenShare({
+        resolutionPreset: '1080p',
+        resolution: { width: 1920, height: 1080 },
+        frameRate: 60,
+        audio: false,
+        nativeSource: {
+          id: 'window:777',
+          kind: 'window',
+          title: 'Netflix — Zen Browser',
+          processName: 'zen.exe',
+          pid: 4242,
+          width: 2560,
+          height: 1440,
+          audioMode: 'none',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(mocks.nativeMediaApi.startShare).toHaveBeenCalledWith(
+        expect.objectContaining({
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          estimatedUplinkKbps: null,
+        }),
+      );
+      mocks.resolveNativeStartShare({
+        active: true,
+        channelId: 'ch-explicit-res',
+        sourceId: 'window:777',
+        codec: 'h264',
+        encoderName: 'Intel HW H264',
+        zeroCopyD3d11: true,
+        audioBackend: null,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrateKbps: 8000,
+        framesEncoded: 1,
+        keyframesSent: 1,
+        e2eeEpoch: 1,
+      });
+      await fhdShare;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
