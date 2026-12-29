@@ -97,6 +97,28 @@
       {/each}
     </div>
 
+    <div class="ssq-label">İçerik Modu</div>
+    <div class="ssq-seg two">
+      <button
+        type="button"
+        class="ssq-seg-btn"
+        class:active={(quality.contentHint ?? 'motion') === 'motion'}
+        aria-pressed={(quality.contentHint ?? 'motion') === 'motion'}
+        onclick={() => patch({ contentHint: 'motion' })}
+      >
+        Oyun / Akıcı
+      </button>
+      <button
+        type="button"
+        class="ssq-seg-btn"
+        class:active={quality.contentHint === 'detail'}
+        aria-pressed={quality.contentHint === 'detail'}
+        onclick={() => patch({ contentHint: 'detail' })}
+      >
+        Masaüstü / Net Yazı
+      </button>
+    </div>
+
     <button
       type="button"
       class="ssq-audio"
@@ -174,6 +196,9 @@
   }
   .ssq-seg.three {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ssq-seg.two {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ssq-seg-btn {
     height: 2rem;

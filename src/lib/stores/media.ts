@@ -104,6 +104,13 @@ import {
   type WebcamProfileId,
 } from '$lib/utils/cameraQuality';
 import {
+  computeStartBitrateKbps,
+  injectStartBitrateSdp,
+  isLowBandwidthUplink,
+  probeHardwareVideoCodecs,
+  type VideoCodecId,
+} from '$lib/utils/bppEngine';
+import {
   createRttSmoother,
   extractActiveCandidatePairStats,
   extractVideoStreamDiag,
@@ -1355,12 +1362,22 @@ function createMediaStore() {
       if (!params.encodings || params.encodings.length === 0) return false;
 
       const profileSpec = getWebcamProfile(get({ subscribe }).cameraQuality);
+      const msSettings =
+        typeof (pub.track as { mediaStreamTrack?: MediaStreamTrack }).mediaStreamTrack?.getSettings === 'function'
+          ? (pub.track as { mediaStreamTrack?: MediaStreamTrack }).mediaStreamTrack!.getSettings()
+          : {};
       applySimulcastTierToEncodings(
         params.encodings,
         'camera',
         tier,
         profileSpec.maxBitrate,
         profileSpec.fps,
+        {
+          sourceWidth: msSettings.width ?? profileSpec.width,
+          sourceHeight: msSettings.height ?? profileSpec.height,
+          codec: activeCameraCodec,
+          availableOutgoingBitrate: lastAvailableOutgoingBitrate,
+        },
       );
       params.degradationPreference = profileSpec.degradationPreference;
       await sender.setParameters(params);
@@ -1388,7 +1405,17 @@ function createMediaStore() {
       if (!params.encodings || params.encodings.length === 0) return false;
 
       const maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
-      applySimulcastTierToEncodings(params.encodings, 'screen', tier, maxBitrate, quality.fps);
+      const msSettings =
+        typeof (pub.track as { mediaStreamTrack?: MediaStreamTrack }).mediaStreamTrack?.getSettings === 'function'
+          ? (pub.track as { mediaStreamTrack?: MediaStreamTrack }).mediaStreamTrack!.getSettings()
+          : {};
+      applySimulcastTierToEncodings(params.encodings, 'screen', tier, maxBitrate, quality.fps, {
+        contentHint: effectiveContentHint(quality),
+        sourceWidth: msSettings.width ?? (quality.resolution === '720p' ? 1280 : quality.resolution === '480p' ? 854 : 1920),
+        sourceHeight: msSettings.height ?? (quality.resolution === '720p' ? 720 : quality.resolution === '480p' ? 480 : 1080),
+        codec: activeScreenCodec,
+        availableOutgoingBitrate: lastAvailableOutgoingBitrate,
+      });
       params.degradationPreference = effectiveDegradationPreference(quality);
       await sender.setParameters(params);
       if (quality.audio) {
@@ -1450,13 +1477,23 @@ function createMediaStore() {
       camCounters = createAdaptationCounters();
       update(s => ({ ...s, activeCameraTier: tier }));
 
-      const hw = await detectHardwareWebcamCodec();
+      const stCurr = get({ subscribe });
+      const lowBandwidth = isLowBandwidthUplink({
+        availableOutgoingBitrate: lastAvailableOutgoingBitrate,
+        connectionQuality: stCurr.connectionQuality,
+        saveData: getSaveDataPref(),
+        downlinkMbps: getEstimatedDownlinkMbps(),
+      });
+      const hw = await detectHardwareWebcamCodec({ lowBandwidth });
+      activeCameraCodec = hw.codec;
       let pub: LocalTrackPublication | undefined;
       while (true) {
         const capOpts = cameraCaptureOptions(id, profileId);
         const pubOpts = buildWebcamPublishOptions(profileId, hw.codec, {
           useSvc: hw.mode === 'svc',
-          backupCodec: hw.mode === 'svc',
+          scalabilityMode: hw.scalabilityMode,
+          backupCodec: !lowBandwidth && hw.mode === 'svc',
+          lowBandwidth,
         });
         try {
           pub = await lp.setCameraEnabled(true, capOpts, pubOpts);
@@ -1480,8 +1517,13 @@ function createMediaStore() {
             throw primaryErr;
           }
           await dropCameraPublication();
-          const fallbackCodec = hw.codec === 'h264' ? 'vp8' : 'h264';
-          pub = await lp.setCameraEnabled(true, capOpts, buildWebcamPublishOptions(profileId, fallbackCodec));
+          const fallbackCodec: VideoCodecId = hw.codec === 'h264' ? 'vp8' : 'h264';
+          activeCameraCodec = fallbackCodec;
+          pub = await lp.setCameraEnabled(
+            true,
+            capOpts,
+            buildWebcamPublishOptions(profileId, fallbackCodec, { lowBandwidth }),
+          );
           break;
         }
       }
@@ -1531,6 +1573,67 @@ function createMediaStore() {
   let latencyProbeInFlight = false;
   let softwareEncoderWarned = false;
   let rttSmoother: RttSmootherState = createRttSmoother();
+  let lastAvailableOutgoingBitrate: number | null = null;
+  let activeScreenCodec: VideoCodecId = 'h264';
+  let activeCameraCodec: VideoCodecId = 'h264';
+  const wrappedPeerConnections = new WeakSet<object>();
+
+  function getEstimatedDownlinkMbps(): number | null {
+    try {
+      const conn = (navigator as Navigator & { connection?: { downlink?: number; saveData?: boolean } }).connection;
+      return typeof conn?.downlink === 'number' && Number.isFinite(conn.downlink) ? conn.downlink : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getSaveDataPref(): boolean {
+    try {
+      const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+      return conn?.saveData === true;
+    } catch {
+      return false;
+    }
+  }
+
+  function installStartBitrateHook(targetRoom: Room): void {
+    const wrapPc = (pc: RTCPeerConnection | null | undefined) => {
+      if (!pc || typeof pc.setLocalDescription !== 'function' || wrappedPeerConnections.has(pc)) return;
+      wrappedPeerConnections.add(pc);
+      const origSetLocal = pc.setLocalDescription.bind(pc);
+      pc.setLocalDescription = (async (desc?: RTCLocalSessionDescriptionInit) => {
+        if (desc && desc.type === 'offer' && typeof desc.sdp === 'string' && desc.sdp.includes('m=video')) {
+          const stNow = get({ subscribe });
+          const preset = loadScreenShareQuality();
+          const targetMax = stNow.isScreenSharing
+            ? screenShareMaxBitrate(preset.resolution, preset.fps)
+            : getWebcamProfile(stNow.cameraQuality).maxBitrate;
+          const startKbps = computeStartBitrateKbps({
+            estimatedUplinkBps: lastAvailableOutgoingBitrate,
+            connectionQuality: stNow.connectionQuality,
+            saveData: getSaveDataPref(),
+            targetMaxBitrateBps: targetMax,
+          });
+          const patched = injectStartBitrateSdp(desc.sdp, startKbps);
+          return origSetLocal({ ...desc, sdp: patched });
+        }
+        return origSetLocal(desc as RTCLocalSessionDescriptionInit);
+      }) as typeof pc.setLocalDescription;
+    };
+
+    try {
+      const engine = (targetRoom as unknown as {
+        engine?: {
+          pcManager?: { publisher?: { pc?: RTCPeerConnection } };
+          on?: (event: string, cb: (pub?: { pc?: RTCPeerConnection }) => void) => void;
+        };
+      }).engine;
+      wrapPc(engine?.pcManager?.publisher?.pc);
+      engine?.on?.('transportsCreated', (pub) => wrapPc(pub?.pc));
+    } catch {
+      // Optional hook; safe to skip on mock rooms or older engine internals.
+    }
+  }
   let diagBitrateCounters = new Map<string, BitrateCounterSnapshot>();
 
   function startLatencyProbe() {
@@ -1576,6 +1679,9 @@ function createMediaStore() {
         rttSmoother = smoothed.state;
         const verifiedRttMs = smoothed.smoothedMs;
         const availableOutgoingBitrate = activePair.availableOutgoingBitrate;
+        if (availableOutgoingBitrate !== null && Number.isFinite(availableOutgoingBitrate)) {
+          lastAvailableOutgoingBitrate = availableOutgoingBitrate;
+        }
 
         const outboundVideo = extractVideoStreamDiag(pubStats, 'outbound', diagBitrateCounters);
         const inboundVideo = extractVideoStreamDiag(subStats, 'inbound', diagBitrateCounters);
@@ -2469,6 +2575,7 @@ function createMediaStore() {
 
         const r = targetRoom;
         if (!r) throw new Error('Oda oluşturulamadı.');
+        installStartBitrateHook(r);
 
         let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -3972,7 +4079,7 @@ function createMediaStore() {
         const effectiveQuality: ScreenSharePreset = {
           resolution: preset,
           fps: frameRate === 15 || frameRate === 30 || frameRate === 60 ? frameRate : savedQuality.fps,
-          contentHint: effectiveContentHint({ fps: frameRate }),
+          contentHint: effectiveContentHint({ fps: frameRate, contentHint: savedQuality.contentHint }),
           audio: includeAudio,
           adaptive: savedQuality.adaptive,
           codec: savedQuality.codec,
@@ -4023,11 +4130,29 @@ function createMediaStore() {
           return;
         }
 
-        const codecOrder = resolveScreenShareCodecOrder(savedQuality.codec);
-        const videoPublishOpts: TrackPublishOptions = {
-          source: Track.Source.ScreenShare,
-          ...buildScreenSharePublishOptions(effectiveQuality, codecOrder[0]),
+        const hwCaps = await probeHardwareVideoCodecs();
+        const stNow = get({ subscribe });
+        const lowBandwidth = isLowBandwidthUplink({
+          availableOutgoingBitrate: lastAvailableOutgoingBitrate,
+          connectionQuality: stNow.connectionQuality,
+          saveData: getSaveDataPref(),
+          downlinkMbps: getEstimatedDownlinkMbps(),
+        });
+        const codecOrder = resolveScreenShareCodecOrder(savedQuality.codec, hwCaps);
+        const makeVideoOpts = (codec: VideoCodecId): TrackPublishOptions => {
+          const hwSvc =
+            (codec === 'av1' && hwCaps.av1PowerEfficient) ||
+            (codec === 'vp9' && hwCaps.vp9PowerEfficient);
+          return {
+            source: Track.Source.ScreenShare,
+            ...buildScreenSharePublishOptions(effectiveQuality, codec, {
+              lowBandwidth,
+              useSvc: hwSvc,
+              backupCodec: !lowBandwidth && (codec === 'av1' || codec === 'vp9'),
+            }),
+          };
         };
+        activeScreenCodec = codecOrder[0];
         softwareEncoderWarned = false;
 
         const publishPromises: Promise<unknown>[] = [];
@@ -4067,20 +4192,18 @@ function createMediaStore() {
               if (room === shareRoom) void mediaStore.stopScreenShare();
             };
             publishPromises.push(
-              lp.publishTrack(localTrack, videoPublishOpts).catch((codecErr) => {
-                // Fallback through remaining codecs when preferred hardware codec cannot publish.
-                return lp.publishTrack(localTrack, {
-                  source: Track.Source.ScreenShare,
-                  ...buildScreenSharePublishOptions(effectiveQuality, codecOrder[1]),
-                }).catch(() =>
-                  lp.publishTrack(localTrack, {
-                    source: Track.Source.ScreenShare,
-                    ...buildScreenSharePublishOptions(effectiveQuality, codecOrder[2]),
-                  }).catch(() => {
-                    throw codecErr;
-                  })
-                );
-              })
+              (async () => {
+                let lastErr: unknown;
+                for (const candidateCodec of codecOrder) {
+                  try {
+                    activeScreenCodec = candidateCodec;
+                    return await lp.publishTrack(localTrack, makeVideoOpts(candidateCodec));
+                  } catch (err) {
+                    lastErr = err;
+                  }
+                }
+                throw lastErr;
+              })()
             );
           }
         }

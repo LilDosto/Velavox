@@ -52,7 +52,8 @@ describe('mediaAdaptation', () => {
 
     applySimulcastTierToEncodings(camEncodings, 'camera', 'ultraLow', 1_800_000, 30);
     expect(camEncodings[0].active).toBe(true);
-    expect(camEncodings[0].maxBitrate).toBe(220_000);
+    expect(camEncodings[0].maxBitrate).toBe(750_000);
+    expect(camEncodings[0].maxFramerate).toBe(20);
     expect(camEncodings[1].active).toBe(false);
     expect(camEncodings[2].active).toBe(false);
 
@@ -62,7 +63,7 @@ describe('mediaAdaptation', () => {
     ];
     applySimulcastTierToEncodings(screenEncodings, 'screen', 'ultraLow', 2_200_000, 30);
     expect(screenEncodings[0].active).toBe(true);
-    expect(screenEncodings[0].maxFramerate).toBe(15);
+    expect(screenEncodings[0].maxFramerate).toBe(20);
     expect(screenEncodings[1].active).toBe(false);
   });
 

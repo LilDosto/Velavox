@@ -4,6 +4,11 @@ import type {
   VideoCodec,
   VideoPreset,
 } from 'livekit-client';
+import {
+  computeCameraUploadPolicy,
+  probeHardwareVideoCodecs,
+  type VideoCodecId,
+} from './bppEngine';
 
 function makeVideoPreset(
   width: number,
@@ -213,101 +218,118 @@ export function buildWebcamCaptureOptions(
 }
 
 export interface HardwareWebcamCodecResult {
-  codec: 'av1' | 'vp9' | 'h264' | 'vp8';
-  mode: 'svc' | 'simulcast';
-  scalabilityMode?: 'L3T3_KEY';
+  codec: VideoCodecId;
+  mode: 'svc' | 'simulcast' | 'single';
+  scalabilityMode?: 'L3T3_KEY' | 'L1T3';
   powerEfficient: boolean;
 }
 
 /**
  * Probe WebRTC sender capabilities + MediaCapabilities (`powerEfficient: true`)
- * to pick a GPU hardware-accelerated codec:
- * - Priority 1: Hardware-accelerated VP9 or AV1 with 9-layer SVC (`L3T3_KEY`).
- * - Priority 2: Hardware-accelerated H.264 (or VP8 fallback) with dense simulcast.
+ * to pick a GPU hardware-accelerated codec in strict priority order:
+ *   AV1 → VP9 → H.264 → VP8
+ *
+ * CRITICAL: AV1 is NEVER selected without `powerEfficient: true` verification
+ * so older GPUs never fall back to CPU software AV1 encoding.
  */
-export async function detectHardwareWebcamCodec(): Promise<HardwareWebcamCodecResult> {
-  const senderCaps =
-    typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function'
-      ? RTCRtpSender.getCapabilities('video')?.codecs ?? []
-      : [];
-  const supportedMimes = new Set(senderCaps.map((c) => c.mimeType.toLowerCase()));
-  const hasSenderCodec = (mime: string) =>
-    supportedMimes.size === 0 || supportedMimes.has(mime.toLowerCase());
+export async function detectHardwareWebcamCodec(opts?: {
+  lowBandwidth?: boolean;
+}): Promise<HardwareWebcamCodecResult> {
+  const hw = await probeHardwareVideoCodecs();
+  const lowBw = Boolean(opts?.lowBandwidth);
 
-  const probeHwEncode = async (contentType: string): Promise<boolean> => {
-    try {
-      const mc = typeof navigator !== 'undefined' ? navigator.mediaCapabilities : undefined;
-      if (!mc || typeof mc.encodingInfo !== 'function') return false;
-      const res = await mc.encodingInfo({
-        type: 'webrtc',
-        video: {
-          contentType,
-          width: 1920,
-          height: 1080,
-          bitrate: 4_000_000,
-          framerate: 30,
-        },
-      });
-      return Boolean(res.supported && res.powerEfficient);
-    } catch {
-      return false;
-    }
+  if (hw.senderHas.av1 && hw.av1PowerEfficient) {
+    return {
+      codec: 'av1',
+      mode: 'svc',
+      scalabilityMode: lowBw ? 'L1T3' : 'L3T3_KEY',
+      powerEfficient: true,
+    };
+  }
+
+  if (hw.senderHas.vp9 && hw.vp9PowerEfficient) {
+    return {
+      codec: 'vp9',
+      mode: 'svc',
+      scalabilityMode: lowBw ? 'L1T3' : 'L3T3_KEY',
+      powerEfficient: true,
+    };
+  }
+
+  if (hw.senderHas.h264) {
+    return {
+      codec: 'h264',
+      mode: lowBw ? 'single' : 'simulcast',
+      powerEfficient: hw.h264PowerEfficient,
+    };
+  }
+
+  return {
+    codec: 'vp8',
+    mode: lowBw ? 'single' : 'simulcast',
+    powerEfficient: false,
   };
-
-  // Priority 1: Hardware-accelerated VP9 or AV1 SVC (L3T3_KEY: 3 res x 3 FPS = 9 smooth tiers)
-  if (hasSenderCodec('video/vp9') && (await probeHwEncode('video/VP9'))) {
-    return { codec: 'vp9', mode: 'svc', scalabilityMode: 'L3T3_KEY', powerEfficient: true };
-  }
-  if (hasSenderCodec('video/av1') && (await probeHwEncode('video/AV1'))) {
-    return { codec: 'av1', mode: 'svc', scalabilityMode: 'L3T3_KEY', powerEfficient: true };
-  }
-
-  // Priority 2: Hardware-accelerated H.264 simulcast (universal GPU decode + dense layers)
-  if (hasSenderCodec('video/h264')) {
-    const hwH264 = await probeHwEncode('video/H264');
-    return { codec: 'h264', mode: 'simulcast', powerEfficient: hwH264 };
-  }
-
-  return { codec: 'vp8', mode: 'simulcast', powerEfficient: false };
 }
 
 /**
  * Build LiveKit `TrackPublishOptions` for a webcam profile.
- * - SVC mode (hardware VP9 / AV1): `scalabilityMode: 'L3T3_KEY'` (3x3 = 9 tiers)
- *   plus H.264 `backupCodec` so receivers without VP9/AV1 hardware decode seamlessly.
- * - Simulcast mode (H.264 / VP8): dense high-clarity layers (`1080p` top +
- *   `720p @ 2.2 Mbps` + `480p @ 900 kbps`; never drops to blurry 360p mud).
+ * - Low bandwidth (< 2.5 Mbps): single stream (or lightweight `L1T3` temporal SVC
+ *   on HW AV1/VP9), `simulcast: false`, `backupCodec: false`, face kept crisp at
+ *   480p @ 24 FPS (`<= 1.1 Mbps`).
+ * - Healthy SVC (HW AV1 / VP9): `scalabilityMode: 'L3T3_KEY'` (3x3 = 9 tiers)
+ *   plus H.264 `backupCodec` so receivers without AV1/VP9 decode cleanly.
+ * - Healthy simulcast (H.264 / VP8): dense high-clarity layers (`1080p` top +
+ *   `720p @ 2.2 Mbps` + `480p @ 900 kbps`).
  */
 export function buildWebcamPublishOptions(
   profileId: WebcamProfileId,
   codec: VideoCodec = 'h264',
-  opts?: { useSvc?: boolean; backupCodec?: boolean },
+  opts?: {
+    useSvc?: boolean;
+    scalabilityMode?: 'L3T3_KEY' | 'L1T3';
+    backupCodec?: boolean;
+    lowBandwidth?: boolean;
+  },
 ): TrackPublishOptions {
   const spec = WEBCAM_PROFILES[normalizeWebcamProfile(profileId)];
-  const useSvc = Boolean(opts?.useSvc && (codec === 'vp9' || codec === 'av1'));
+  const lowBw = Boolean(opts?.lowBandwidth);
+  const canSvc = Boolean(opts?.useSvc && (codec === 'vp9' || codec === 'av1'));
+  const policy = computeCameraUploadPolicy({
+    lowBandwidth: lowBw,
+    tier: lowBw ? 'low' : 'high',
+    targetHeight: spec.height,
+    targetFps: spec.fps,
+    targetMaxBitrate: spec.maxBitrate,
+    supportsHwSvc: canSvc,
+  });
 
-  if (useSvc) {
+  if (canSvc) {
     return {
       simulcast: false,
       videoCodec: codec,
-      scalabilityMode: 'L3T3_KEY',
-      backupCodec: opts?.backupCodec === false ? false : { codec: 'h264' },
+      scalabilityMode: opts?.scalabilityMode ?? policy.scalabilityMode ?? 'L3T3_KEY',
+      backupCodec:
+        lowBw || opts?.backupCodec === false
+          ? false
+          : policy.backupCodec
+            ? { codec: 'h264' }
+            : false,
       videoEncoding: {
-        maxBitrate: spec.maxBitrate,
-        maxFramerate: spec.fps,
+        maxBitrate: Math.min(spec.maxBitrate, policy.maxBitrate),
+        maxFramerate: Math.min(spec.fps, policy.maxFramerate),
       },
       degradationPreference: 'balanced',
     };
   }
 
-  if (!spec.simulcast) {
+  if (lowBw || !spec.simulcast) {
     return {
       simulcast: false,
       backupCodec: false,
       videoCodec: codec,
       videoEncoding: {
-        maxBitrate: spec.maxBitrate,
-        maxFramerate: spec.fps,
+        maxBitrate: lowBw ? Math.min(spec.maxBitrate, policy.maxBitrate) : spec.maxBitrate,
+        maxFramerate: lowBw ? Math.min(spec.fps, policy.maxFramerate) : spec.fps,
       },
       degradationPreference: 'balanced',
     };

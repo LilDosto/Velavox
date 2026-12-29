@@ -29,14 +29,15 @@ describe('screenShareQuality', () => {
     });
   });
 
-  it('uses motion contentHint and framerate-aware degradation preferences for smooth gaming', () => {
+  it('respects explicit motion and detail contentHint and degradation preferences', () => {
     expect(effectiveContentHint({ fps: 15 })).toBe('motion');
-    expect(effectiveContentHint({ fps: 30 })).toBe('motion');
-    expect(effectiveContentHint({ fps: 60 })).toBe('motion');
+    expect(effectiveContentHint({ fps: 30, contentHint: 'motion' })).toBe('motion');
+    expect(effectiveContentHint({ fps: 60, contentHint: 'detail' })).toBe('detail');
 
     expect(effectiveDegradationPreference({ fps: 15 })).toBe('maintain-resolution');
     expect(effectiveDegradationPreference({ fps: 30 })).toBe('balanced');
     expect(effectiveDegradationPreference({ fps: 60 })).toBe('maintain-framerate');
+    expect(effectiveDegradationPreference({ fps: 60, contentHint: 'detail' })).toBe('maintain-resolution');
   });
 
   it('builds single-stream hardware H.264 publish options with simulcast disabled', () => {
@@ -146,10 +147,11 @@ describe('screenShareQuality', () => {
   });
 
   it('resolves user screen share codec priority and detects software CPU encoder bottlenecks', () => {
-    expect(resolveScreenShareCodecOrder('auto')).toEqual(['h264', 'vp8', 'vp9']);
+    expect(resolveScreenShareCodecOrder('auto')).toEqual(['h264', 'vp9', 'vp8']);
+    expect(resolveScreenShareCodecOrder('av1')).toEqual(['av1', 'vp9', 'h264', 'vp8']);
     expect(resolveScreenShareCodecOrder('vp8')).toEqual(['vp8', 'h264', 'vp9']);
     expect(resolveScreenShareCodecOrder('vp9')).toEqual(['vp9', 'h264', 'vp8']);
-    expect(resolveScreenShareCodecOrder('h264')).toEqual(['h264', 'vp8', 'vp9']);
+    expect(resolveScreenShareCodecOrder('h264')).toEqual(['h264', 'vp9', 'vp8']);
 
     const mockReport = new Map<string, Record<string, unknown>>([
       ['c1', { id: 'c1', type: 'codec', mimeType: 'video/H264' }],

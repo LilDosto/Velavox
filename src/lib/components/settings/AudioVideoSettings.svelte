@@ -486,12 +486,12 @@
   }
 
   function onDefaultScreenCodecChange(val: string) {
-    const codec = (val === 'h264' || val === 'vp8' || val === 'vp9' ? val : 'auto') as ScreenShareCodecPref;
+    const codec = (val === 'av1' || val === 'vp9' || val === 'h264' || val === 'vp8' ? val : 'auto') as ScreenShareCodecPref;
     defaultScreenCodec = codec;
     const prev = loadScreenShareQuality();
     const next = { ...prev, codec };
     saveScreenShareQuality(next);
-    const label = codec === 'auto' ? 'Otomatik' : codec.toUpperCase();
+    const label = codec === 'auto' ? 'Otomatik (AV1 → VP9 → H.264 → VP8)' : codec.toUpperCase();
     toastStore.success(`Ekran paylaşımı codec tercihi ${label} olarak kaydedildi (yeni paylaşımda geçerli olur).`);
   }
 
@@ -514,7 +514,7 @@
       ...prev,
       resolution: picked.resolution,
       fps: picked.fps,
-      contentHint: effectiveContentHint({ fps: picked.fps }),
+      contentHint: effectiveContentHint({ fps: picked.fps, contentHint: prev.contentHint }),
     };
     saveScreenShareQuality(next);
     void mediaStore.applyScreenShareQuality(next);
@@ -955,14 +955,15 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Ekran Paylaşımı Codec'i</div>
-          <div class="veil-settings-row-desc">Otomatik donanım H.264 dener; oyun sırasında donma/CPU kısıtlaması yaşarsan VP8 veya VP9 seçebilirsin.</div>
+          <div class="veil-settings-row-desc">Otomatik mod yalnızca donanım doğrulamalı AV1 seçer; yoksa VP9 → H.264 → VP8 sırasıyla güvenli geçiş yapar.</div>
         </div>
         <VeilSelect
           options={[
-            { value: 'auto', label: 'Otomatik (Önerilen)' },
-            { value: 'h264', label: 'H.264 (Donanım)' },
-            { value: 'vp8', label: 'VP8 (Hafif / Uyumlu)' },
+            { value: 'auto', label: 'Otomatik (AV1 → VP9 → H.264 → VP8)' },
+            { value: 'av1', label: 'AV1 (Donanım — En Verimli)' },
             { value: 'vp9', label: 'VP9 (Yüksek Verimlilik)' },
+            { value: 'h264', label: 'H.264 (Donanım / Uyumlu)' },
+            { value: 'vp8', label: 'VP8 (Hafif / Uyumlu)' },
           ]}
           value={defaultScreenCodec}
           label="Ekran Paylaşımı Codec'i"

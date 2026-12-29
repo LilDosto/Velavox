@@ -1,7 +1,9 @@
+import type { HardwareVideoCodecCaps, VideoCodecId } from './bppEngine';
+
 export type ScreenShareResolution = '480p' | '720p' | '1080p' | 'source';
 export type ScreenShareFps = 15 | 30 | 60;
 export type ScreenShareContentHint = 'motion' | 'detail';
-export type ScreenShareCodecPref = 'auto' | 'h264' | 'vp8' | 'vp9';
+export type ScreenShareCodecPref = 'auto' | 'av1' | 'vp9' | 'h264' | 'vp8';
 
 export interface ScreenShareQuality {
   resolution: ScreenShareResolution;
@@ -17,25 +19,30 @@ export interface ScreenShareQuality {
 const STORAGE_KEY = 'ldchat_screen_quality';
 const HIDE_LOCAL_PREVIEW_KEY = 'velavox_hide_local_screen_preview';
 
+function normalizeContentHint(raw: unknown): ScreenShareContentHint {
+  return raw === 'detail' ? 'detail' : 'motion';
+}
+
 /**
- * Use `motion` for live screen sharing so Chromium's hardware H.264/WebRTC
- * encoder does not collapse game motion into low-FPS / blocky slide coding.
+ * Respect explicit content mode (`motion` for gaming/video fluidity, `detail`
+ * for desktop/code/text sharpness). Defaults to `motion`.
  */
 export function effectiveContentHint(
-  _quality?: Pick<ScreenShareQuality, 'fps'>
+  quality?: Partial<Pick<ScreenShareQuality, 'fps' | 'contentHint'>>
 ): ScreenShareContentHint {
-  return 'motion';
+  return normalizeContentHint(quality?.contentHint);
 }
 
 /**
  * WebRTC degradation preference:
- * - 60 FPS (akıcı oyun/video): kare hızını koru (`maintain-framerate`).
- * - 30 FPS (oyun + genel masaüstü): keskinlik ve akıcılığı dengeli tut (`balanced`).
- * - 15 FPS (statik metin/slayt): çözünürlüğü koru (`maintain-resolution`).
+ * - `detail` mode (masaüstü/yazı keskinliği): çözünürlüğü koru (`maintain-resolution`).
+ * - `motion` mode: 60 FPS'te kare hızını koru (`maintain-framerate`), 30 FPS'te `balanced`,
+ *   15 FPS'te `maintain-resolution`.
  */
 export function effectiveDegradationPreference(
-  quality: Pick<ScreenShareQuality, 'fps'>
+  quality: Pick<ScreenShareQuality, 'fps'> & Partial<Pick<ScreenShareQuality, 'contentHint'>>
 ): RTCDegradationPreference {
+  if (quality.contentHint === 'detail') return 'maintain-resolution';
   if (quality.fps >= 60) return 'maintain-framerate';
   return quality.fps >= 30 ? 'balanced' : 'maintain-resolution';
 }
@@ -51,7 +58,7 @@ export const DEFAULT_SCREEN_SHARE_QUALITY: ScreenShareQuality = {
 };
 
 function normalizeCodec(raw: unknown): ScreenShareCodecPref {
-  if (raw === 'auto' || raw === 'h264' || raw === 'vp8' || raw === 'vp9') {
+  if (raw === 'auto' || raw === 'av1' || raw === 'vp9' || raw === 'h264' || raw === 'vp8') {
     return raw;
   }
   return 'auto';
@@ -59,16 +66,29 @@ function normalizeCodec(raw: unknown): ScreenShareCodecPref {
 
 /**
  * Resolve codec publish priority order for screen sharing.
- * Allows switching away from H.264 on GPUs/drivers where Media Foundation
- * falls back to software OpenH264 under game load.
+ *
+ * In `auto` mode, follows `AV1 → VP9 → H.264 → VP8`, BUT strictly includes
+ * AV1 (and promotes VP9) only when hardware `powerEfficient: true` encoding
+ * was verified via `MediaCapabilities.encodingInfo`. Without HW verification
+ * (older GPUs / unknown environment), safely falls back to `H.264 → VP9 → VP8`.
  */
 export function resolveScreenShareCodecOrder(
   pref?: ScreenShareCodecPref,
-): Array<'h264' | 'vp8' | 'vp9'> {
+  hwCaps?: Partial<HardwareVideoCodecCaps>,
+): VideoCodecId[] {
   const normalized = normalizeCodec(pref);
-  if (normalized === 'vp8') return ['vp8', 'h264', 'vp9'];
+  if (normalized === 'av1') return ['av1', 'vp9', 'h264', 'vp8'];
   if (normalized === 'vp9') return ['vp9', 'h264', 'vp8'];
-  return ['h264', 'vp8', 'vp9'];
+  if (normalized === 'h264') return ['h264', 'vp9', 'vp8'];
+  if (normalized === 'vp8') return ['vp8', 'h264', 'vp9'];
+
+  const order: VideoCodecId[] = [];
+  if (hwCaps?.av1PowerEfficient === true) order.push('av1');
+  if (hwCaps?.vp9PowerEfficient === true) order.push('vp9');
+  order.push('h264');
+  if (!order.includes('vp9')) order.push('vp9');
+  order.push('vp8');
+  return order;
 }
 
 export function loadHideLocalScreenPreview(): boolean {
@@ -111,7 +131,7 @@ export function loadScreenShareQuality(): ScreenShareQuality {
     return {
       resolution: normalizeResolution(parsed.resolution),
       fps,
-      contentHint: effectiveContentHint({ fps }),
+      contentHint: effectiveContentHint({ fps, contentHint: parsed.contentHint }),
       audio: parsed.audio !== false,
       adaptive: parsed.adaptive !== false,
       codec: normalizeCodec(parsed.codec),

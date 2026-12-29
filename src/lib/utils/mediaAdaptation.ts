@@ -37,10 +37,16 @@ function makeVideoPreset(
 import {
   effectiveDegradationPreference,
   screenShareMaxBitrate,
+  type ScreenShareContentHint,
   type ScreenShareFps,
   type ScreenShareQuality,
   type ScreenShareResolution,
 } from './screenShareQuality';
+import {
+  computeBppScreenTarget,
+  computeCameraUploadPolicy,
+  type VideoCodecId,
+} from './bppEngine';
 
 export type UplinkTier = 'ultraLow' | 'low' | 'balanced' | 'high';
 export type LiveConnectionQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
@@ -151,26 +157,41 @@ export function computeScreenShareLowerLayer(
 
 /**
  * Screen share publish options.
- * - Defaults to `simulcast: false` + `backupCodec: false` for minimal GPU/E2EE
- *   overhead and sharpest single-stream clarity.
- * - When `quality.simulcast === true` on 1080p/source shares, adds a 720p30
- *   (~1.8 Mbps) lower layer so weak-connection viewers never stall.
+ * - On weak uplinks (`lowBandwidth: true`, `< 2.5 Mbps`): forces `simulcast: false`
+ *   and `backupCodec: false` so every bit goes into one clean stream (or low-overhead
+ *   `L1T3` temporal SVC on HW AV1/VP9).
+ * - On healthy uplinks with AV1/VP9: enables H.264 `backupCodec` when requested
+ *   so receivers lacking AV1/VP9 hardware never see a black screen.
  * - Sets `screenShareEncoding` (NOT `videoEncoding` — fixing livekit-client ignoring
  *   `videoEncoding` for ScreenShare and defaulting to 15 FPS).
  */
 export function buildScreenSharePublishOptions(
-  quality: Pick<ScreenShareQuality, 'resolution' | 'fps' | 'simulcast'>,
+  quality: Pick<ScreenShareQuality, 'resolution' | 'fps' | 'simulcast'> &
+    Partial<Pick<ScreenShareQuality, 'contentHint'>>,
   codec: VideoCodec = 'h264',
+  opts?: {
+    lowBandwidth?: boolean;
+    useSvc?: boolean;
+    backupCodec?: boolean;
+  },
 ): TrackPublishOptions {
   const maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
+  const lowBw = Boolean(opts?.lowBandwidth);
+  const isAdvancedCodec = codec === 'av1' || codec === 'vp9';
+  const useSvc = Boolean(opts?.useSvc && isAdvancedCodec);
   const enableSimulcast =
+    !lowBw &&
+    !useSvc &&
     quality.simulcast === true &&
     (quality.resolution === '1080p' || quality.resolution === 'source');
+  const backupCodec =
+    !lowBw && opts?.backupCodec === true && isAdvancedCodec ? { codec: 'h264' as const } : false;
 
   return {
     simulcast: enableSimulcast,
-    backupCodec: false,
+    backupCodec,
     videoCodec: codec,
+    ...(useSvc ? { scalabilityMode: 'L1T3' as const } : {}),
     screenShareEncoding: {
       maxBitrate,
       maxFramerate: quality.fps,
@@ -182,9 +203,17 @@ export function buildScreenSharePublishOptions(
   };
 }
 
+export interface EncodingAdaptationOptions {
+  contentHint?: ScreenShareContentHint;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  codec?: VideoCodecId;
+  availableOutgoingBitrate?: number | null;
+}
+
 /**
- * Adjust per-layer `active` / `maxBitrate` / `maxFramerate` safely on an active
- * WebRTC RTCRtpSender without changing `scaleResolutionDownBy` (avoids pipeline resets).
+ * Adjust per-layer `active` / `maxBitrate` / `maxFramerate` / `scaleResolutionDownBy`
+ * safely on an active WebRTC RTCRtpSender.
  */
 export function applySimulcastTierToEncodings(
   encodings: RTCRtpEncodingParameters[],
@@ -192,38 +221,52 @@ export function applySimulcastTierToEncodings(
   tier: UplinkTier,
   targetMaxBitrate: number,
   targetMaxFps: number,
+  opts?: EncodingAdaptationOptions,
 ): RTCRtpEncodingParameters[] {
   if (encodings.length === 0) return encodings;
 
   if (kind === 'camera') {
     if (encodings.length >= 3) {
-      // Ordered [q (180p), h (360p), f (720p)]
+      // Ordered [q (180p/480p), h (360p/720p), f (720p/1080p)]
       const [q, h, f] = [encodings[0], encodings[1], encodings[2]];
       q.active = true;
-      q.maxBitrate = tier === 'ultraLow' ? 220_000 : 160_000;
-      q.maxFramerate = 15;
+      q.maxBitrate = tier === 'ultraLow' ? 750_000 : 160_000;
+      q.maxFramerate = tier === 'ultraLow' ? 20 : 15;
 
       h.active = tier !== 'ultraLow';
-      h.maxBitrate = tier === 'high' ? 500_000 : tier === 'balanced' ? 450_000 : 500_000;
-      h.maxFramerate = 24;
+      h.maxBitrate = tier === 'high' ? 900_000 : tier === 'balanced' ? 750_000 : 1_100_000;
+      h.maxFramerate = tier === 'low' ? 24 : 30;
 
       f.active = tier === 'high' || tier === 'balanced';
-      f.maxBitrate = tier === 'high' ? 1_800_000 : 1_250_000;
-      f.maxFramerate = 30;
+      f.maxBitrate = tier === 'high' ? Math.max(1_800_000, targetMaxBitrate) : 1_250_000;
+      f.maxFramerate = Math.min(targetMaxFps, tier === 'high' ? targetMaxFps : 30);
     } else if (encodings.length === 2) {
       const [low, high] = [encodings[0], encodings[1]];
       low.active = true;
-      low.maxBitrate = tier === 'ultraLow' ? 220_000 : 160_000;
-      low.maxFramerate = 15;
+      low.maxBitrate = tier === 'ultraLow' ? 750_000 : 900_000;
+      low.maxFramerate = tier === 'ultraLow' ? 20 : 24;
 
-      high.active = tier !== 'ultraLow';
-      high.maxBitrate = tier === 'high' ? 600_000 : 480_000;
-      high.maxFramerate = 24;
+      high.active = tier !== 'ultraLow' && tier !== 'low';
+      high.maxBitrate = tier === 'high' ? Math.max(1_800_000, targetMaxBitrate) : 1_250_000;
+      high.maxFramerate = Math.min(targetMaxFps, 30);
     } else {
-      const cfg = CAMERA_TIER_BITRATES[tier];
+      const policy = computeCameraUploadPolicy({
+        lowBandwidth: tier === 'low' || tier === 'ultraLow',
+        tier,
+        targetHeight: opts?.sourceHeight ?? 1080,
+        targetFps: targetMaxFps,
+        targetMaxBitrate,
+        supportsHwSvc: opts?.codec === 'av1' || opts?.codec === 'vp9',
+      });
       encodings[0].active = true;
-      encodings[0].maxBitrate = cfg.maxBitrate;
-      encodings[0].maxFramerate = cfg.maxFramerate;
+      encodings[0].maxBitrate = policy.maxBitrate;
+      encodings[0].maxFramerate = policy.maxFramerate;
+      if (opts?.sourceHeight && opts.sourceHeight > 0 && policy.targetHeight > 0) {
+        encodings[0].scaleResolutionDownBy = Math.max(
+          1,
+          Math.round((opts.sourceHeight / policy.targetHeight) * 100) / 100,
+        );
+      }
     }
     return encodings;
   }
@@ -237,8 +280,7 @@ export function applySimulcastTierToEncodings(
     if (tier === 'ultraLow') {
       base.active = true;
       base.maxBitrate = Math.min(750_000, baseBudget);
-      base.maxFramerate = Math.min(targetMaxFps, 15);
-      // Keep top layer softly disabled only in ultraLow; recovery probes re-enable it.
+      base.maxFramerate = Math.min(targetMaxFps, opts?.contentHint === 'detail' ? 12 : 20);
       for (let i = 1; i < encodings.length; i++) {
         encodings[i].active = false;
       }
@@ -257,29 +299,28 @@ export function applySimulcastTierToEncodings(
       top.maxBitrate = Math.max(1_200_000, Math.round(targetMaxBitrate * 0.75));
       top.maxFramerate = targetMaxFps;
     } else {
-      // 'low': trim top bitrate moderately while preserving 30 FPS smoothness
       top.maxBitrate = Math.max(900_000, Math.round(targetMaxBitrate * 0.5));
-      top.maxFramerate = targetMaxFps >= 60 ? 30 : targetMaxFps;
+      top.maxFramerate = opts?.contentHint === 'detail' ? 15 : Math.min(targetMaxFps, 30);
     }
     return encodings;
   }
 
-  // Single screen-share stream (primary mode)
+  // Single screen-share stream (primary mode) — BPP content-aware scaling.
+  const bpp = computeBppScreenTarget({
+    availableBps: opts?.availableOutgoingBitrate ?? null,
+    maxBudgetBps: targetMaxBitrate,
+    sourceWidth: opts?.sourceWidth ?? 1920,
+    sourceHeight: opts?.sourceHeight ?? 1080,
+    targetFps: (targetMaxFps >= 60 ? 60 : targetMaxFps >= 30 ? 30 : 15) as 15 | 30 | 60,
+    contentHint: opts?.contentHint ?? 'motion',
+    codec: opts?.codec ?? 'h264',
+    tier,
+  });
   const single = encodings[0];
   single.active = true;
-  if (tier === 'high') {
-    single.maxBitrate = targetMaxBitrate;
-    single.maxFramerate = targetMaxFps;
-  } else if (tier === 'balanced') {
-    single.maxBitrate = Math.max(1_200_000, Math.round(targetMaxBitrate * 0.75));
-    single.maxFramerate = targetMaxFps;
-  } else if (tier === 'low') {
-    single.maxBitrate = Math.max(850_000, Math.round(targetMaxBitrate * 0.5));
-    single.maxFramerate = targetMaxFps >= 60 ? 30 : targetMaxFps;
-  } else {
-    single.maxBitrate = Math.max(550_000, Math.round(targetMaxBitrate * 0.3));
-    single.maxFramerate = Math.min(targetMaxFps, 15);
-  }
+  single.maxBitrate = bpp.maxBitrate;
+  single.maxFramerate = bpp.maxFramerate;
+  single.scaleResolutionDownBy = bpp.scaleResolutionDownBy;
   return encodings;
 }
 
