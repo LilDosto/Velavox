@@ -62,7 +62,7 @@ pub async fn native_media_start_share(
     if !is_share_generation_current(my_gen) {
         return Err("Ekran paylaşımı iptal edildi.".to_string());
     }
-    start_native_share(
+    let status = start_native_share(
         livekit_url,
         token,
         e2ee_key,
@@ -71,7 +71,15 @@ pub async fn native_media_start_share(
         Some(app),
         my_gen,
     )
-    .await
+    .await?;
+    // Only re-assert `voice_session_active` after start succeeds AND this generation
+    // was not superseded by a concurrent `leave_voice_channel` / `stop_native_share`.
+    if is_share_generation_current(my_gen) {
+        state
+            .voice_session_active
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(status)
 }
 
 #[tauri::command]

@@ -4,6 +4,11 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.7] - 2026-12-30
+
+### Fixed
+- **Ses Kanalı Geçişi Sonrası Ekran Paylaşımının Kendi Kendine Kapanması Düzeltildi:** `switchVoiceChannel` sırasında eski kanalın gecikmeli `leave_voice_channel` çağrısının yeni oturumun `voice_session_active` bayrağını `false` yapması ve Rust watchdog'un (`VOICE_INACTIVE_GRACE = 2s`) yeni yayını 2–3 saniyede kapatması yarış hatası giderildi; watchdog ve video thread durdurma nedenleri detaylı loglandı.
+
 ## [1.5.6] - 2026-12-30
 
 ### Fixed

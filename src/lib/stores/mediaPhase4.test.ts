@@ -1718,4 +1718,44 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     expect(getPendingTrackDetachCount()).toBe(0);
     expect(el3.srcObject).toBeNull();
   });
+
+  it('v1.5.7: switchVoiceChannel never fires leave_voice_channel after join_voice_channel (no voice_session_active poison)', async () => {
+    const firstJoin = mediaStore.joinVoice('ch-dm-1', false, false, true);
+    mocks.resolveJoinVoice({
+      token: 'tok-dm-1',
+      url: 'wss://lk.test',
+      roomName: 'ch-dm-1',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await firstJoin).toBe(true);
+
+    // Switch from direct_call -> voice_channel (the exact flow that hit the race in v1.5.6 live logs).
+    mocks.invoke.mockClear();
+    const switchPromise = mediaStore.switchVoiceChannel('ch-voice-after-dm', false, false);
+    await new Promise((r) => setTimeout(r, 0));
+    mocks.resolveJoinVoice({
+      token: 'tok-v2',
+      url: 'wss://lk.test',
+      roomName: 'ch-voice-after-dm',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 0,
+    });
+    expect(await switchPromise).toBe(true);
+
+    const cmdOrder = mocks.invoke.mock.calls.map(([cmd]) => cmd);
+    const joinIdx = cmdOrder.indexOf('join_voice_channel');
+    const lastLeaveIdx = cmdOrder.lastIndexOf('leave_voice_channel');
+    expect(joinIdx).toBeGreaterThanOrEqual(0);
+    expect(lastLeaveIdx).toBeLessThan(joinIdx);
+    // set_voice_session_active(true) is also re-asserted after pendingLeaveCleanup.
+    const activeCalls = mocks.invoke.mock.calls.filter(
+      ([cmd, args]) => cmd === 'set_voice_session_active' && (args as { active?: boolean })?.active === true,
+    );
+    expect(activeCalls.length).toBeGreaterThanOrEqual(2);
+  });
 });

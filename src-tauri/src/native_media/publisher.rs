@@ -473,6 +473,11 @@ fn spawn_room_watchdog(
 
         let trigger_stop = |reason: &'static str| {
             if !session_stop.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "[native-media] watchdog triggering stop gen={} reason={}",
+                    my_gen,
+                    reason
+                );
                 if let Some(ref hooks) = runtime_hooks {
                     hooks.emit(
                         "native-media:stopped",
@@ -1376,6 +1381,11 @@ fn spawn_video_publisher_thread(
                 && video_gen_arc.load(Ordering::Acquire) == my_video_gen
             {
                 if let Some(err) = fatal_err {
+                    tracing::warn!(
+                        "[native-media] video thread fatal error gen={}: {}",
+                        my_gen,
+                        err
+                    );
                     session_stop.store(true, Ordering::Release);
                     v_stop.store(true, Ordering::Release);
                     if let Some(ref hooks) = runtime_hooks {
@@ -1388,6 +1398,10 @@ fn spawn_video_publisher_thread(
                         stop_native_share_if_gen(my_gen).await;
                     });
                 } else if closed_organically {
+                    tracing::info!(
+                        "[native-media] video source closed organically gen={}",
+                        my_gen
+                    );
                     session_stop.store(true, Ordering::Release);
                     v_stop.store(true, Ordering::Release);
                     if let Some(ref hooks) = runtime_hooks {

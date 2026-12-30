@@ -4052,6 +4052,9 @@ function createMediaStore() {
           await withTimeout(pendingLeaveCleanup, 3_000, 'Önceki ses oturumu temizliği').catch(() => {});
           if (await abortIfStale()) return false;
         }
+        // Re-assert voice_session_active after any previous teardown completes so
+        // an overlapped leave can never leave the Rust watchdog thinking voice ended.
+        void invoke('set_voice_session_active', { active: true }).catch(() => {});
         // Bind `room` before connect so initial ConnectionStateChanged /
         // ParticipantConnected / TrackSubscribed events are not dropped.
         room = r;
@@ -4505,12 +4508,20 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      // Overlap old room teardown with new token/MLS setup; `joinVoice` awaits
-      // `pendingLeaveCleanup` right before `r.connect()`. When switching between
-      // two server voice channels, skip broadcasting a channel-less `leave_voice_channel`
-      // so a slow disconnect can never scrub the user out of the NEW channel
-      // (peers automatically scrub old channels on `join`/`state`).
-      const shouldBroadcastLeave = !(prevMode === 'voice_channel' && resolvedCallMode === 'voice_channel');
+      // When switching from a server voice channel to a 1:1 DM call, emit
+      // `leave_voice_channel` BEFORE starting `joinVoice` so it can NEVER race
+      // after the new `join_voice_channel` and poison `voice_session_active = false`.
+      // When switching between two server voice channels, skip `leave_voice_channel`
+      // altogether (peers automatically scrub old channels on `join`/`state`).
+      const shouldBroadcastLeave = prevMode === 'voice_channel' && resolvedCallMode !== 'voice_channel';
+      if (shouldBroadcastLeave) {
+        try {
+          await invoke('leave_voice_channel');
+        } catch { /* idempotent */ }
+      }
+
+      // Overlap old room + native share teardown with new token/MLS setup;
+      // `joinVoice` awaits `pendingLeaveCleanup` right before `r.connect()`.
       const prevCleanup = pendingLeaveCleanup;
       const cleanup = (async () => {
         if (prevCleanup) await prevCleanup.catch(() => {});
@@ -4519,11 +4530,6 @@ function createMediaStore() {
         }
         await stopNativeShareBounded();
         await disposeRoomSession(oldRoom, oldWorker);
-        if (shouldBroadcastLeave) {
-          try {
-            await invoke('leave_voice_channel');
-          } catch { /* idempotent */ }
-        }
       })();
       pendingLeaveCleanup = cleanup;
       cleanup.finally(() => {
