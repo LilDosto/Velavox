@@ -16,8 +16,11 @@
 #   The vulnerable code is never compiled into the Velavox binary.
 #
 # RUSTSEC-2026-0724: zbus 4.4.0 / 5.19.0 unknown D-Bus header handling.
+# RUSTSEC-2026-0740: zbus 4.4.0 / 5.19.0 D-Bus message DoS/memory issue (2026-12-29).
+# RUSTSEC-2026-0741: zvariant 4.2.0 / 5.14.0 untrusted D-Bus data memory/panic (2026-12-29).
 #   Linux-only D-Bus chain (keyring/tray); verified not compiled on Windows:
-#   `cargo tree --target x86_64-pc-windows-msvc -i zbus@4.4.0` / `zbus@5.19.0` -> "nothing to print".
+#   `cargo tree --target x86_64-pc-windows-msvc -i zbus@4.4.0` / `zbus@5.19.0` -> "nothing to print",
+#   `cargo tree --target x86_64-pc-windows-msvc -i zvariant@4.2.0` / `zvariant@5.14.0` -> "nothing to print".
 #
 # RUSTSEC-2026-0620: curve25519-dalek 4.1.3 scalar multiplication bug in AVX-512 backend.
 #   Requires nightly Rust + explicit `curve25519_dalek_backend="simd"` cfg; stable builds
@@ -56,6 +59,8 @@ ignore = [
   "RUSTSEC-2026-0330",
   "RUSTSEC-2026-0331",
   "RUSTSEC-2026-0724",
+  "RUSTSEC-2026-0740",
+  "RUSTSEC-2026-0741",
   "RUSTSEC-2026-0620",
   "RUSTSEC-2026-0387",
   "RUSTSEC-2026-0459",
