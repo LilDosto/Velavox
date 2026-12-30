@@ -4,6 +4,12 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.6] - 2026-12-30
+
+### Fixed
+- **3 Katmanlı Ekran Paylaşımı Durdurma Garantisi:** Rust gönderen tarafında `stop_active_share_inner` artık `watchdog` abort + `Arc<Room>` serbest bırakma sonrası tüm yayınlanan track'leri (`screen`, `screen-low`, `screen-audio`) paralel `<= 1s` `unpublish_track` edip ardından `3.5s` timeout ile `room.close()` çağırıyor ve `Room` handle'ını kesin drop ediyor.
+- **Anlık Veri Kanalı & İzleyici Temizliği:** `stopScreenShare()` ana oda üzerinden güvenilir `screen_stopped` sinyali yayınlayıp `stopShare()` hatasında/zaman aşımında 1 kez yeniden deniyor; izleyiciler `TrackUnpublished` / `TrackUnsubscribed` / `ParticipantDisconnected` / `screen_stopped` geldiğinde `videoTrackHandoff` gecikmesini bypass ederek anında `detach()` + `videoEl.srcObject = null` yapıyor ve yalnız-ses/hayalet `screen:<userId>` tile oluşumu engelleniyor.
+
 ## [1.5.5] - 2026-12-30
 
 ### Fixed

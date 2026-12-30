@@ -20,6 +20,32 @@ export interface SecondaryLayerTarget {
   fps: 30 | null;
 }
 
+export function isLiveScreenVideoPublication(
+  pub:
+    | {
+        source?: string;
+        kind?: string;
+        isMuted?: boolean;
+        track?: {
+          kind?: string;
+          mediaStreamTrack?: { readyState?: string } | null;
+        } | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!pub || pub.isMuted) return false;
+  if (pub.source !== 'screen_share') return false;
+  if (pub.kind !== undefined && pub.kind !== 'video') return false;
+  if (pub.track) {
+    if (pub.track.kind !== undefined && pub.track.kind !== 'video') return false;
+    if (pub.track.mediaStreamTrack && pub.track.mediaStreamTrack.readyState === 'ended') {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isLowScreenTrackPublication(
   pub: { trackName?: string; name?: string } | null | undefined,
 ): boolean {

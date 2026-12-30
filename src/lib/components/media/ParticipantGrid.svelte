@@ -16,6 +16,10 @@
   import { mediaStore } from '$lib/stores/media';
   import { mediaSpeakingStore } from '$lib/stores/mediaLiveState';
   import { uiStore } from '$lib/stores/ui';
+  import {
+    findScreenSharePublications,
+    isLiveScreenVideoPublication,
+  } from '$lib/utils/nativeScreenShare';
   import Icon from '../ui/Icon.svelte';
   import ParticipantTile from './ParticipantTile.svelte';
   import ScreenShare from './ScreenShare.svelte';
@@ -82,9 +86,19 @@
   // Unified first-class stage tiles: active screen shares + local participant + remote participants.
   // Stable ordering (no speaking-induced tile jumping) so every tile is equal and predictable to click.
   const stageTiles = $derived.by((): StageTile[] => {
+    void media.screenShareStopRev;
     const list: StageTile[] = [];
 
     for (const share of screenShares) {
+      if (!share.isLocal) {
+        const { primary, low } = findScreenSharePublications(share.participant);
+        const livePub =
+          (primary && isLiveScreenVideoPublication(primary) ? primary : undefined) ??
+          (low && isLiveScreenVideoPublication(low) ? low : undefined);
+        if (!livePub || mediaStore.isScreenPublicationSuppressed(share.identity, livePub.trackSid)) {
+          continue;
+        }
+      }
       list.push({
         kind: 'screen',
         tileId: share.tileId,

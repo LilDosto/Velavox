@@ -75,7 +75,7 @@
 | :--- | :--- | :--- | :--- |
 | **Double Ratchet v3 & OpenMLS (RFC 9420)** | **Tauri v2 + Rust — Zero Electron** | **Native WGC · WASAPI Loopback · HW AV1 · 60 FPS** | **Minisign-Signed OTA · AGPL-3.0** |
 
-### Lightweight Footprint (`v1.5.5`, Windows x64)
+### Lightweight Footprint (`v1.5.6`, Windows x64)
 
 | Metric | Velavox | Discord (`Discord.exe`) |
 | :--- | :--- | :--- |
@@ -197,10 +197,10 @@ winget install LilDosto.Velavox
 ### Verify Installer Integrity (Windows PowerShell)
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Velavox_1.5.5_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\Velavox_1.5.6_x64-setup.exe
 ```
 
-Expected SHA-256 (`v1.5.5`): `d24a79bcb985035cccd50885f933901b0fe68cc59ba5adbc9fcefbe743a3babb`
+Expected SHA-256 (`v1.5.6`): `bf961f28991b3e30d0859b5abb41e46c98b128abb88655db144a4b8de88c8014`
 
 Compare the output against `SHA256SUMS.txt` attached to the release before running setup.
 

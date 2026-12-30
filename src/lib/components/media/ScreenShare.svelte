@@ -12,6 +12,7 @@
   } from '$lib/utils/mediaAdaptation';
   import {
     findScreenSharePublications,
+    isLiveScreenVideoPublication,
     isOwnScreenPublisher,
     isScreenPublisherIdentity,
     resolveScreenPublisherDisplayName,
@@ -22,7 +23,11 @@
     loadHideLocalScreenPreview,
     saveHideLocalScreenPreview,
   } from '$lib/utils/screenShareQuality';
-  import { completeTrackAttach, scheduleTrackDetach } from '$lib/utils/videoTrackHandoff';
+  import {
+    completeTrackAttach,
+    detachVideoElementImmediately,
+    scheduleTrackDetach,
+  } from '$lib/utils/videoTrackHandoff';
   import Icon from '../ui/Icon.svelte';
 
   let {
@@ -364,12 +369,12 @@
     const el = videoEl;
     const p = participant;
     const currentRoom = room;
+    void media.screenShareStopRev;
     const previewHidden = isLocal && localPreviewHidden;
     const nativeLocal = isLocalNativeShare;
     if (nativeLocal) {
       if (attachedTrackRef && el) {
-        try { attachedTrackRef.detach(el); } catch { /* best effort */ }
-        el.srcObject = null;
+        detachVideoElementImmediately(attachedTrackRef, el);
         attachedTrackRef = null;
         attachedSid = null;
       }
@@ -380,6 +385,11 @@
       return;
     }
     if (!el || !p) {
+      if (attachedTrackRef || el) {
+        detachVideoElementImmediately(attachedTrackRef, el);
+        attachedTrackRef = null;
+        attachedSid = null;
+      }
       isSharingActive = false;
       streamPaused = false;
       hasScreenAudio = false;
@@ -387,6 +397,9 @@
       return;
     }
     if (!isLocal && isOwnScreenPublisher(p.identity, currentRoom?.localParticipant?.identity, p.metadata)) {
+      detachVideoElementImmediately(attachedTrackRef, el);
+      attachedTrackRef = null;
+      attachedSid = null;
       isSharingActive = false;
       streamPaused = false;
       hasScreenAudio = false;
@@ -394,7 +407,20 @@
       return;
     }
     const tryAttach = () => {
-      const { primary: primaryPub, low: lowPub } = findScreenSharePublications(p);
+      const ownerId = screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid;
+      const { primary: rawPrimary, low: rawLow } = findScreenSharePublications(p);
+      const primaryPub =
+        rawPrimary &&
+        isLiveScreenVideoPublication(rawPrimary) &&
+        (isLocal || !mediaStore.isScreenPublicationSuppressed(ownerId, rawPrimary.trackSid))
+          ? rawPrimary
+          : undefined;
+      const lowPub =
+        rawLow &&
+        isLiveScreenVideoPublication(rawLow) &&
+        (isLocal || !mediaStore.isScreenPublicationSuppressed(ownerId, rawLow.trackSid))
+          ? rawLow
+          : undefined;
       const wantLow =
         !isLocal &&
         isScreenPublisherIdentity(p.identity) &&
@@ -548,8 +574,7 @@
         }
       } else if (attachedTrackRef) {
         clearFirstFrameFailsafeTimer();
-        try { attachedTrackRef.detach(el); } catch { /* best effort */ }
-        el.srcObject = null;
+        detachVideoElementImmediately(attachedTrackRef, el);
         attachedTrackRef = null;
         attachedSid = null;
       }
@@ -560,6 +585,7 @@
     const pHasEvents = typeof p.on === 'function' && typeof p.off === 'function';
     if (pHasEvents) {
       p.on(ParticipantEvent.TrackPublished, tryAttach);
+      p.on(ParticipantEvent.TrackUnpublished, tryAttach);
       p.on(ParticipantEvent.TrackSubscribed, tryAttach);
       p.on(ParticipantEvent.TrackUnsubscribed, tryAttach);
       p.on(ParticipantEvent.TrackMuted, tryAttach);
@@ -571,8 +597,10 @@
     const rHasEvents = currentRoom && typeof currentRoom.on === 'function' && typeof currentRoom.off === 'function';
     if (rHasEvents) {
       currentRoom.on(RoomEvent.TrackPublished, tryAttach);
+      currentRoom.on(RoomEvent.TrackUnpublished, tryAttach);
       currentRoom.on(RoomEvent.TrackSubscribed, tryAttach);
       currentRoom.on(RoomEvent.TrackUnsubscribed, tryAttach);
+      currentRoom.on(RoomEvent.ParticipantDisconnected, tryAttach);
       currentRoom.on(RoomEvent.LocalTrackPublished, tryAttach);
       currentRoom.on(RoomEvent.LocalTrackUnpublished, tryAttach);
       currentRoom.on(RoomEvent.TrackStreamStateChanged, tryAttach);
@@ -588,6 +616,7 @@
     return () => {
       if (pHasEvents) {
         p.off(ParticipantEvent.TrackPublished, tryAttach);
+        p.off(ParticipantEvent.TrackUnpublished, tryAttach);
         p.off(ParticipantEvent.TrackSubscribed, tryAttach);
         p.off(ParticipantEvent.TrackUnsubscribed, tryAttach);
         p.off(ParticipantEvent.TrackMuted, tryAttach);
@@ -597,8 +626,10 @@
       }
       if (rHasEvents) {
         currentRoom.off(RoomEvent.TrackPublished, tryAttach);
+        currentRoom.off(RoomEvent.TrackUnpublished, tryAttach);
         currentRoom.off(RoomEvent.TrackSubscribed, tryAttach);
         currentRoom.off(RoomEvent.TrackUnsubscribed, tryAttach);
+        currentRoom.off(RoomEvent.ParticipantDisconnected, tryAttach);
         currentRoom.off(RoomEvent.LocalTrackPublished, tryAttach);
         currentRoom.off(RoomEvent.LocalTrackUnpublished, tryAttach);
         currentRoom.off(RoomEvent.TrackStreamStateChanged, tryAttach);
@@ -615,7 +646,22 @@
     clearKeyframeRetryTimers();
     clearFirstFrameFailsafeTimer();
     if (attachedTrackRef && videoEl) {
-      scheduleTrackDetach(attachedTrackRef, videoEl);
+      const p = participant;
+      const ownerId = p ? (screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid) : null;
+      const { primary, low } = findScreenSharePublications(p);
+      const stillPublishedLive = Boolean(
+        !mediaStore.isScreenPublicationSuppressed(ownerId, attachedSid) &&
+        ((primary && isLiveScreenVideoPublication(primary) && (isLocal || primary.isSubscribed)) ||
+          (low && isLiveScreenVideoPublication(low) && (isLocal || low.isSubscribed))) &&
+        (!attachedTrackRef.mediaStreamTrack || attachedTrackRef.mediaStreamTrack.readyState === 'live')
+      );
+      if (stillPublishedLive) {
+        scheduleTrackDetach(attachedTrackRef, videoEl);
+      } else {
+        detachVideoElementImmediately(attachedTrackRef, videoEl);
+      }
+    } else if (videoEl) {
+      detachVideoElementImmediately(null, videoEl);
     }
     attachedTrackRef = null;
     attachedSid = null;

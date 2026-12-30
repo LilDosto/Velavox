@@ -305,6 +305,12 @@ vi.mock('$lib/utils/noiseSuppression', () => ({
 
 import { mediaStore } from './media';
 import { getRegisteredSessionCleanupKeys, runSessionCleanup } from './sessionCleanup';
+import {
+  detachVideoElementImmediately,
+  flushTrackDetachNow,
+  getPendingTrackDetachCount,
+  scheduleTrackDetach,
+} from '$lib/utils/videoTrackHandoff';
 
 describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () => {
   beforeEach(async () => {
@@ -1390,7 +1396,7 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
       expect(get(mediaStore).nativeShareStatus).toBeNull();
       expect(get(mediaStore).selectedNativeSource).toBeNull();
 
-      await vi.advanceTimersByTimeAsync(3600);
+      await vi.advanceTimersByTimeAsync(6200);
       await stopPromise;
       expect(get(mediaStore).isScreenSharing).toBe(false);
     } finally {
@@ -1480,5 +1486,236 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('v1.5.6: stopScreenShare broadcasts screen_stopped, retries failed stopShare, and viewers immediately clear tile & srcObject', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-stop-3layer');
+    mocks.resolveJoinVoice({
+      token: 'tok-stop3',
+      url: 'wss://lk.test',
+      roomName: 'ch-stop-3layer',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const r = mocks.getLastRoom()!;
+    // 1. Sender: start then stop — verify screen_stopped data-channel message + retry on stopShare failure.
+    const sharePromise = mediaStore.startScreenShare({
+      audio: true,
+      nativeSource: {
+        id: 'window:42',
+        kind: 'window',
+        title: 'App',
+        processName: 'app.exe',
+        pid: 42,
+        width: 1920,
+        height: 1080,
+        audioMode: 'app',
+      },
+    });
+    await new Promise((res) => setTimeout(res, 0));
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-stop-3layer',
+      sourceId: 'window:42',
+      codec: 'h264',
+      encoderName: 'Intel HW H264',
+      zeroCopyD3d11: true,
+      audioBackend: 'process_loopback_app',
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 6000,
+      framesEncoded: 10,
+      keyframesSent: 2,
+      e2eeEpoch: 1,
+    });
+    await sharePromise;
+
+    r.localParticipant.publishData.mockClear();
+    mocks.nativeMediaApi.stopShare.mockClear();
+    mocks.nativeMediaApi.stopShare
+      .mockRejectedValueOnce(new Error('transient ipc error'))
+      .mockResolvedValueOnce(undefined);
+
+    await mediaStore.stopScreenShare();
+
+    expect(mocks.nativeMediaApi.stopShare).toHaveBeenCalledTimes(2);
+    expect(r.localParticipant.publishData).toHaveBeenCalledTimes(1);
+    const [sentBytes] = r.localParticipant.publishData.mock.calls[0];
+    const sentMsg = JSON.parse(new TextDecoder().decode(sentBytes));
+    expect(sentMsg.type).toBe('screen_stopped');
+    expect(sentMsg.ownerId).toBe('me-1');
+
+    // 2. Viewer: remote `screen:user-7` is live with a video element + deferred handoff scheduled.
+    const fakeVideoEl = { srcObject: { id: 'stream-1' }, pause: vi.fn() } as unknown as HTMLVideoElement;
+    const remoteVideoTrack = {
+      kind: 'video',
+      sid: 'TR_remote_screen_1',
+      mediaStreamTrack: { readyState: 'live' },
+      detach: vi.fn(() => [fakeVideoEl]),
+    };
+    const remoteVideoPub = {
+      trackSid: 'TR_remote_screen_1',
+      kind: 'video',
+      source: 'screen_share',
+      isMuted: false,
+      isSubscribed: true,
+      track: remoteVideoTrack,
+      setSubscribed: vi.fn(),
+    };
+    const human = {
+      sid: 'sid-u7',
+      identity: 'user-7',
+      name: 'Deniz',
+      metadata: '{}',
+      isMicrophoneEnabled: true,
+      isCameraEnabled: false,
+      isScreenShareEnabled: false,
+      isSpeaking: false,
+      videoTrackPublications: new Map(),
+      audioTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    const companion = {
+      sid: 'sid-screen-u7',
+      identity: 'screen:user-7',
+      name: 'Deniz',
+      metadata: JSON.stringify({ kind: 'screen_publisher', owner_user_id: 'user-7' }),
+      isMicrophoneEnabled: false,
+      isCameraEnabled: false,
+      isScreenShareEnabled: true,
+      isSpeaking: false,
+      videoTrackPublications: new Map([['TR_remote_screen_1', remoteVideoPub]]),
+      audioTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    r.remoteParticipants.set('user-7', human);
+    r.remoteParticipants.set('screen:user-7', companion);
+    mocks.emitRoom('participantConnected', human);
+    mocks.emitRoom('participantConnected', companion);
+    expect(get(mediaStore).participants[0].isScreenSharing).toBe(true);
+    expect(mediaStore.isScreenPublicationSuppressed('user-7', 'TR_remote_screen_1')).toBe(false);
+
+    // Schedule a deferred handoff to prove `screen_stopped` bypasses the 150ms delay immediately.
+    scheduleTrackDetach(remoteVideoTrack, fakeVideoEl, 150);
+    expect(getPendingTrackDetachCount()).toBe(1);
+
+    const enc = (obj: unknown) => new TextEncoder().encode(JSON.stringify(obj));
+
+    // Spoofed `screen_stopped` from another user is ignored.
+    mocks.emitRoom('dataReceived', enc({ type: 'screen_stopped', ownerId: 'user-7' }), {
+      sid: 'sid-attacker',
+      identity: 'attacker-9',
+    });
+    expect(mediaStore.isScreenPublicationSuppressed('user-7', 'TR_remote_screen_1')).toBe(false);
+
+    // Authentic `screen_stopped` from `user-7` clears tile, unsubscribes, flushes handoff, and nulls srcObject immediately.
+    const revBefore = get(mediaStore).screenShareStopRev;
+    mocks.emitRoom('dataReceived', enc({ type: 'screen_stopped', ownerId: 'user-7' }), human);
+    expect(get(mediaStore).screenShareStopRev).toBeGreaterThan(revBefore);
+    expect(remoteVideoPub.setSubscribed).toHaveBeenCalledWith(false);
+    expect(getPendingTrackDetachCount()).toBe(0);
+    expect(fakeVideoEl.srcObject).toBeNull();
+    expect(mediaStore.isScreenPublicationSuppressed('user-7', 'TR_remote_screen_1')).toBe(true);
+    expect(get(mediaStore).participants[0].isScreenSharing).toBe(false);
+
+    // Brand-new trackSid from `user-7` immediately lifts suppression so re-sharing works without delay.
+    expect(mediaStore.isScreenPublicationSuppressed('user-7', 'TR_remote_screen_2')).toBe(false);
+    const newPub = {
+      trackSid: 'TR_remote_screen_2',
+      kind: 'video',
+      source: 'screen_share',
+      isMuted: false,
+      isSubscribed: false,
+      setSubscribed: vi.fn(),
+    };
+    companion.videoTrackPublications.set('TR_remote_screen_2', newPub as unknown as typeof remoteVideoPub);
+    mocks.emitRoom('trackPublished', newPub, companion);
+    expect(newPub.setSubscribed).toHaveBeenCalledWith(true);
+    expect(get(mediaStore).participants[0].isScreenSharing).toBe(true);
+  });
+
+  it('v1.5.6: audio-only screen:<userId> never marks owner as sharing and TrackUnpublished/ParticipantDisconnected flush handoff immediately', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-ghost-guard');
+    mocks.resolveJoinVoice({
+      token: 'tok-ghost',
+      url: 'wss://lk.test',
+      roomName: 'ch-ghost-guard',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+    const r = mocks.getLastRoom()!;
+
+    const human = {
+      sid: 'sid-u8',
+      identity: 'user-8',
+      name: 'Mert',
+      metadata: '{}',
+      isMicrophoneEnabled: true,
+      isCameraEnabled: false,
+      isScreenShareEnabled: false,
+      isSpeaking: false,
+      videoTrackPublications: new Map(),
+      audioTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    const audioOnlyCompanion = {
+      sid: 'sid-screen-u8',
+      identity: 'screen:user-8',
+      name: 'Mert',
+      metadata: JSON.stringify({ kind: 'screen_publisher', owner_user_id: 'user-8' }),
+      isMicrophoneEnabled: false,
+      isCameraEnabled: false,
+      // Stale flag true, but NO live video publication (only audio).
+      isScreenShareEnabled: true,
+      isSpeaking: false,
+      videoTrackPublications: new Map(),
+      audioTrackPublications: new Map([
+        ['a1', { kind: 'audio', source: 'screen_share_audio', isMuted: false, isSubscribed: true, track: null }],
+      ]),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    r.remoteParticipants.set('user-8', human);
+    r.remoteParticipants.set('screen:user-8', audioOnlyCompanion);
+    mocks.emitRoom('participantConnected', human);
+    mocks.emitRoom('participantConnected', audioOnlyCompanion);
+    expect(get(mediaStore).participants[0].isScreenSharing).toBe(false);
+
+    // TrackUnpublished immediately flushes pending deferred detach and nulls srcObject.
+    const el1 = { srcObject: { id: 's1' }, pause: vi.fn() } as unknown as HTMLVideoElement;
+    const t1 = { kind: 'video', sid: 'tv-unpub', detach: vi.fn() };
+    scheduleTrackDetach(t1, el1, 150);
+    expect(getPendingTrackDetachCount()).toBe(1);
+    mocks.emitRoom('trackUnpublished', { kind: 'video', track: t1 });
+    expect(getPendingTrackDetachCount()).toBe(0);
+    expect(el1.srcObject).toBeNull();
+
+    // Direct helper test: detachVideoElementImmediately clears srcObject synchronously.
+    const el2 = { srcObject: { id: 's2' }, pause: vi.fn() } as unknown as HTMLVideoElement;
+    const t2 = { detach: vi.fn() };
+    scheduleTrackDetach(t2, el2, 150);
+    detachVideoElementImmediately(t2, el2);
+    expect(getPendingTrackDetachCount()).toBe(0);
+    expect(el2.srcObject).toBeNull();
+    expect(t2.detach).toHaveBeenCalledWith(el2);
+
+    // flushTrackDetachNow without el flushes all pending elements for that track.
+    const el3 = { srcObject: { id: 's3' }, pause: vi.fn() } as unknown as HTMLVideoElement;
+    const t3 = { detach: vi.fn() };
+    scheduleTrackDetach(t3, el3, 150);
+    flushTrackDetachNow(t3);
+    expect(getPendingTrackDetachCount()).toBe(0);
+    expect(el3.srcObject).toBeNull();
   });
 });

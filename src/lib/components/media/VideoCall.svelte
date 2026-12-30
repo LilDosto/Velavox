@@ -11,6 +11,7 @@
   import { channelNameFor } from '$lib/utils/channel';
   import {
     findScreenSharePublications,
+    isLiveScreenVideoPublication,
     isOwnScreenPublisher,
     isScreenPublisherIdentity,
     screenPublisherOwnerId,
@@ -192,6 +193,7 @@
 
   const activeScreenShares = $derived.by((): ScreenShareEntry[] => {
     void trackRev;
+    void media.screenShareStopRev;
     const list: ScreenShareEntry[] = [];
     const seenOwners = new Set<string>();
     const localIdentity = room?.localParticipant?.identity ?? null;
@@ -210,18 +212,25 @@
     for (const p of allRemotes) {
       // Never render our own Rust companion `screen:<ownUserId>` as a remote share.
       if (isOwnScreenPublisher(p.identity, localIdentity, p.metadata)) continue;
+      const ownerId =
+        screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid;
       const { primary, low } = findScreenSharePublications(p);
-      // Include unmuted screen publications even while subscription is still pending
-      // so ScreenShare mounts immediately and runs its subscribe/retry flow (O3).
-      const activePub =
-        (primary && !primary.isMuted)
+      // Only create a tile for a genuinely live, unmuted, non-suppressed video screen publication.
+      // Audio-only or zombie `screen:<userId>` participants must never open a tile.
+      const primaryLive =
+        primary &&
+        isLiveScreenVideoPublication(primary) &&
+        !mediaStore.isScreenPublicationSuppressed(ownerId, primary.trackSid)
           ? primary
-          : (low && !low.isMuted)
-            ? low
-            : undefined;
+          : undefined;
+      const lowLive =
+        low &&
+        isLiveScreenVideoPublication(low) &&
+        !mediaStore.isScreenPublicationSuppressed(ownerId, low.trackSid)
+          ? low
+          : undefined;
+      const activePub = primaryLive ?? lowLive;
       if (activePub) {
-        const ownerId =
-          screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid;
         if (seenOwners.has(ownerId)) continue;
         seenOwners.add(ownerId);
         list.push({

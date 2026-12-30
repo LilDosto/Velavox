@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   findScreenSharePublications,
+  isLiveScreenVideoPublication,
   isLowScreenTrackPublication,
   isOwnScreenPublisher,
   isScreenPublisherIdentity,
@@ -103,5 +104,34 @@ describe('nativeScreenShare helpers', () => {
     // Stale entry expires at 45 s TTL
     expect(reg.prune(47_000)).toBe(true);
     expect(reg.resolveTarget()).toEqual({ enabled: false, maxHeight: null, fps: null });
+  });
+
+  it('rejects audio-only, muted, and ended tracks in isLiveScreenVideoPublication', () => {
+    expect(isLiveScreenVideoPublication(null)).toBe(false);
+    expect(
+      isLiveScreenVideoPublication({ source: 'screen_share_audio', kind: 'audio', isMuted: false }),
+    ).toBe(false);
+    expect(
+      isLiveScreenVideoPublication({ source: 'screen_share', kind: 'audio', isMuted: false }),
+    ).toBe(false);
+    expect(
+      isLiveScreenVideoPublication({ source: 'screen_share', kind: 'video', isMuted: true }),
+    ).toBe(false);
+    expect(
+      isLiveScreenVideoPublication({
+        source: 'screen_share',
+        kind: 'video',
+        isMuted: false,
+        track: { kind: 'video', mediaStreamTrack: { readyState: 'ended' } },
+      }),
+    ).toBe(false);
+    expect(
+      isLiveScreenVideoPublication({
+        source: 'screen_share',
+        kind: 'video',
+        isMuted: false,
+        track: { kind: 'video', mediaStreamTrack: { readyState: 'live' } },
+      }),
+    ).toBe(true);
   });
 });

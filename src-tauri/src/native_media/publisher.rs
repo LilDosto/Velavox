@@ -245,6 +245,7 @@ struct ActiveNativeShare {
     key_provider: KeyProvider,
     telemetry: Arc<ShareTelemetry>,
     room: Arc<Room>,
+    primary_track_sid: TrackSid,
     primary_video_source: NativeVideoSource,
     secondary_slot: Arc<std::sync::Mutex<Option<SecondaryTrackSlot>>>,
     secondary_track_sid: Option<TrackSid>,
@@ -1504,7 +1505,115 @@ async fn open_capture_and_plan(
     Ok((video_cap, first_frame, plan))
 }
 
+const UNPUBLISH_TRACK_TIMEOUT: Duration = Duration::from_secs(1);
+const ROOM_CLOSE_TIMEOUT: Duration = Duration::from_millis(3500);
+const WATCHDOG_ABORT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Pure, testable teardown orchestrator enforcing the 4-stage stop sequence:
+///   1) stop flags + slot close + watchdog abort
+///   2) parallel `unpublish_track` for all published SIDs (`<= 1s` each)
+///   3) `room.close()` with generous LeaveRequest timeout (`3.5s`)
+///   4) audio/video thread joins
+pub(crate) async fn run_ordered_share_teardown<U, UFut, C, CFut, J, JFut>(
+    track_sids: Vec<String>,
+    unpublish_one: U,
+    close_room: C,
+    join_workers: J,
+) where
+    U: Fn(String) -> UFut,
+    UFut: std::future::Future<Output = Result<(), String>>,
+    C: FnOnce() -> CFut,
+    CFut: std::future::Future<Output = Result<(), String>>,
+    J: FnOnce() -> JFut,
+    JFut: std::future::Future<Output = ()>,
+{
+    if !track_sids.is_empty() {
+        let mut futs = Vec::with_capacity(track_sids.len());
+        for sid in track_sids {
+            futs.push(async {
+                let res = tokio::time::timeout(UNPUBLISH_TRACK_TIMEOUT, unpublish_one(sid.clone())).await;
+                (sid, res)
+            });
+        }
+        let results = futures_util::future::join_all(futs).await;
+        for (sid, res) in results {
+            match res {
+                Ok(Ok(())) => {
+                    tracing::info!("[native-media] unpublish_track ok sid={}", sid);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("[native-media] unpublish_track failed sid={} err={}", sid, e);
+                }
+                Err(_) => {
+                    tracing::warn!("[native-media] unpublish_track timed out sid={}", sid);
+                }
+            }
+        }
+    }
+
+    match tokio::time::timeout(ROOM_CLOSE_TIMEOUT, close_room()).await {
+        Ok(Ok(())) => {
+            tracing::info!("[native-media] room.close() complete");
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("[native-media] room.close() error: {}", e);
+        }
+        Err(_) => {
+            tracing::warn!(
+                "[native-media] room.close() timed out after {}ms",
+                ROOM_CLOSE_TIMEOUT.as_millis()
+            );
+        }
+    }
+
+    join_workers().await;
+}
+
+async fn unpublish_tracks_and_close_room(room: Arc<Room>, track_sids: Vec<TrackSid>) {
+    let strong_before = Arc::strong_count(&room);
+    tracing::info!(
+        "[native-media] teardown room strong_count={} tracks_to_unpublish={}",
+        strong_before,
+        track_sids.len()
+    );
+    let sid_strings: Vec<String> = track_sids.iter().map(|s| s.to_string()).collect();
+    let room_for_unpub = Arc::clone(&room);
+    let room_for_close = Arc::clone(&room);
+    run_ordered_share_teardown(
+        sid_strings,
+        move |sid_str| {
+            let r = Arc::clone(&room_for_unpub);
+            async move {
+                let sid: TrackSid = sid_str
+                    .try_into()
+                    .map_err(|_| "invalid track sid".to_string())?;
+                r.local_participant()
+                    .unpublish_track(&sid)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        },
+        move || async move {
+            room_for_close
+                .close()
+                .await
+                .map_err(|e| e.to_string())
+        },
+        || async {},
+    )
+    .await;
+    let strong_after = Arc::strong_count(&room);
+    tracing::info!(
+        "[native-media] dropping room handle (strong_count={})",
+        strong_after
+    );
+    drop(room);
+}
+
 async fn stop_active_share_inner(mut s: ActiveNativeShare) {
+    // Stage 1: lower stop flags, close WGC frame slot, and abort+drain watchdog so
+    // no background task keeps an Arc<Room> alive during room.close().
     NATIVE_SHARE_ACTIVE_FAST.store(false, Ordering::Release);
     s.session_stop_flag.store(true, Ordering::Release);
     s.video_stop_flag.store(true, Ordering::Release);
@@ -1519,12 +1628,25 @@ async fn stop_active_share_inner(mut s: ActiveNativeShare) {
     s.telemetry.secondary_active.store(false, Ordering::Release);
     if let Some(wd) = s.watchdog_task.take() {
         wd.abort();
+        let _ = tokio::time::timeout(WATCHDOG_ABORT_TIMEOUT, wd).await;
     }
 
-    // K1: Close the LiveKit room FIRST (bounded timeout) so `screen:<userId>`
-    // drops from the SFU immediately even if a capture/encode thread stalls.
-    let _ = tokio::time::timeout(Duration::from_millis(1500), s.room.close()).await;
+    // Collect all published track SIDs (primary video, optional secondary video, optional audio).
+    let mut track_sids: Vec<TrackSid> = Vec::with_capacity(3);
+    track_sids.push(s.primary_track_sid.clone());
+    if let Some(sec_sid) = s.secondary_track_sid.take() {
+        track_sids.push(sec_sid);
+    }
+    if let Some(ref audio) = s.audio_handle {
+        track_sids.push(audio.track_sid.clone());
+    }
 
+    // Stage 2 & 3: explicitly unpublish every track in parallel (<= 1s) so viewers
+    // receive TrackUnpublished immediately, then await room.close() (3.5s) for LeaveRequest
+    // and drop the Room handle cleanly.
+    unpublish_tracks_and_close_room(s.room, track_sids).await;
+
+    // Stage 4: join audio and video worker threads.
     if let Some(audio) = s.audio_handle.take() {
         stop_audio_handle(None, audio).await;
     }
@@ -1841,7 +1963,7 @@ async fn start_native_share_with_hooks(
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
         drop(source_tx);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        unpublish_tracks_and_close_room(room, Vec::new()).await;
         abort_before_room(video_thread).await;
         return Err("Ekran paylaşımı iptal edildi.".to_string());
     }
@@ -1867,7 +1989,7 @@ async fn start_native_share_with_hooks(
         fec: FecProtection::adaptive(),
         ..Default::default()
     };
-    match await_or_cancel(
+    let primary_track_sid = match await_or_cancel(
         my_gen,
         Duration::from_secs(10),
         room.local_participant()
@@ -1875,33 +1997,35 @@ async fn start_native_share_with_hooks(
     )
     .await
     {
-        Ok(Ok(_)) => {
-            tracing::info!("[native-media] video track published gen={}", my_gen);
+        Ok(Ok(pub_res)) => {
+            let sid = pub_res.sid();
+            tracing::info!("[native-media] video track published gen={} sid={}", my_gen, sid);
+            sid
         }
         Ok(Err(e)) => {
             drop(source_tx);
-            let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+            unpublish_tracks_and_close_room(room, Vec::new()).await;
             abort_before_room(video_thread).await;
             return Err(format!("Ekran video track yayınlanamadı: {e}"));
         }
         Err("cancelled") => {
             drop(source_tx);
-            let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+            unpublish_tracks_and_close_room(room, Vec::new()).await;
             abort_before_room(video_thread).await;
             return Err("Ekran paylaşımı iptal edildi.".to_string());
         }
         Err(_) => {
             drop(source_tx);
-            let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+            unpublish_tracks_and_close_room(room, Vec::new()).await;
             abort_before_room(video_thread).await;
             return Err("Ekran video track yayını zaman aşımına uğradı.".to_string());
         }
-    }
+    };
     apply_e2ee_key_index(&room, key_idx);
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
         drop(source_tx);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        unpublish_tracks_and_close_room(room, vec![primary_track_sid]).await;
         abort_before_room(video_thread).await;
         return Err("Ekran paylaşımı iptal edildi.".to_string());
     }
@@ -1931,7 +2055,11 @@ async fn start_native_share_with_hooks(
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
         drop(source_tx);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        let mut sids = vec![primary_track_sid];
+        if let Some(ref ah) = audio_handle {
+            sids.push(ah.track_sid.clone());
+        }
+        unpublish_tracks_and_close_room(room, sids).await;
         if let Some(ah) = audio_handle {
             stop_audio_handle(None, ah).await;
         }
@@ -1941,7 +2069,11 @@ async fn start_native_share_with_hooks(
 
     // 6. Release the video thread to pump encoded frames into the live track.
     if source_tx.send(video_source.clone()).is_err() {
-        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+        let mut sids = vec![primary_track_sid];
+        if let Some(ref ah) = audio_handle {
+            sids.push(ah.track_sid.clone());
+        }
+        unpublish_tracks_and_close_room(room, sids).await;
         if let Some(ah) = audio_handle {
             stop_audio_handle(None, ah).await;
         }
@@ -2013,6 +2145,7 @@ async fn start_native_share_with_hooks(
         key_provider,
         telemetry,
         room,
+        primary_track_sid,
         primary_video_source: video_source,
         secondary_slot,
         secondary_track_sid: None,
@@ -2159,6 +2292,10 @@ pub async fn update_native_share_settings(
             }
         }
     }
+
+    // Release our local Arc<Room> clone before video reconfigure / fail_and_teardown
+    // so stop_active_share_inner observes strong_count == 1 when closing the room.
+    drop(room);
 
     if video_changed {
         if let Some(handle) = old_video {
@@ -2913,5 +3050,72 @@ mod tests {
         let mut wd_voice = OwnerWatchdogState::new(false);
         assert_eq!(wd_voice.evaluate(t0, false, false), None);
         assert_eq!(wd_voice.evaluate(t0 + Duration::from_millis(2100), false, false), Some("voice_ended"));
+    }
+
+    #[tokio::test]
+    async fn stop_teardown_unpublishes_all_tracks_before_room_close_and_drops_room() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fake_room = Arc::new(());
+        assert_eq!(Arc::strong_count(&fake_room), 1);
+
+        let ev_unpub = Arc::clone(&events);
+        let ev_close = Arc::clone(&events);
+        let ev_join = Arc::clone(&events);
+        let room_for_close = Arc::clone(&fake_room);
+
+        run_ordered_share_teardown(
+            vec![
+                "TR_video_primary".to_string(),
+                "TR_video_low".to_string(),
+                "TR_audio".to_string(),
+            ],
+            move |sid| {
+                let ev = Arc::clone(&ev_unpub);
+                async move {
+                    ev.lock().unwrap().push(format!("unpublish:{sid}"));
+                    Ok(())
+                }
+            },
+            move || async move {
+                ev_close.lock().unwrap().push("room.close".to_string());
+                drop(room_for_close);
+                Ok(())
+            },
+            move || async move {
+                ev_join.lock().unwrap().push("join_workers".to_string());
+            },
+        )
+        .await;
+
+        assert_eq!(
+            Arc::strong_count(&fake_room),
+            1,
+            "all cloned room handles must be dropped after teardown"
+        );
+        let log = events.lock().unwrap().clone();
+        assert_eq!(log.len(), 5);
+        assert!(log[0..3].iter().all(|e| e.starts_with("unpublish:")));
+        assert!(log.contains(&"unpublish:TR_video_primary".to_string()));
+        assert!(log.contains(&"unpublish:TR_video_low".to_string()));
+        assert!(log.contains(&"unpublish:TR_audio".to_string()));
+        assert_eq!(log[3], "room.close");
+        assert_eq!(log[4], "join_workers");
+    }
+
+    #[tokio::test]
+    async fn stop_teardown_still_closes_room_when_unpublish_errors() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_clone = Arc::clone(&closed);
+        run_ordered_share_teardown(
+            vec!["TR_broken".to_string()],
+            |_sid| async { Err("sfu rejected unpublish".to_string()) },
+            move || async move {
+                closed_clone.store(true, Ordering::Release);
+                Ok(())
+            },
+            || async {},
+        )
+        .await;
+        assert!(closed.load(Ordering::Acquire), "room.close() must still execute after unpublish error");
     }
 }

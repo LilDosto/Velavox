@@ -10,9 +10,14 @@
     resolveSubscriberVideoQuality,
     VIDEO_PLAYOUT_DELAY_HINT_SEC,
   } from '$lib/utils/mediaAdaptation';
-  import { completeTrackAttach, scheduleTrackDetach } from '$lib/utils/videoTrackHandoff';
+  import {
+    completeTrackAttach,
+    detachVideoElementImmediately,
+    scheduleTrackDetach,
+  } from '$lib/utils/videoTrackHandoff';
   import {
     findScreenSharePublications,
+    isLiveScreenVideoPublication,
     isOwnScreenPublisher,
     isScreenPublisherIdentity,
     resolveScreenPublisherDisplayName,
@@ -133,6 +138,7 @@
   // Canlı oda akışlarını keşfet ve Discord öncelik sırasına göre diz
   const streams = $derived.by<PiPStream[]>(() => {
     void trackRev;
+    void media.screenShareStopRev;
     void media.participants;
     void media.isCameraOn;
     void media.isScreenSharing;
@@ -171,23 +177,27 @@
         (screenLow?.isSubscribed && resolveLiveTrack(screenLow) ? screenLow : screenPrimary) ??
         screenLow;
       const screenTrack = resolveLiveTrack(screenPub);
-      if (screenTrack) {
+      if (screenTrack && isLiveScreenVideoPublication(screenPub)) {
         const ownerId = isCompanion
           ? (screenPublisherOwnerId(p.identity, p.metadata) ?? p.identity ?? p.sid)
           : (p.identity || p.sid);
-        found.push({
-          id: `s:${ownerId}`,
-          label: name,
-          kind: 'screen',
-          isLocal,
-          isCompanionScreen: isCompanion,
-          ownerId: isCompanion ? ownerId : null,
-          isSpeaking: speaking,
-          // Ekran paylaşımı en yüksek öncelik (uzak > yerel)
-          priority: isLocal ? 2 : 1,
-          track: screenTrack,
-          publication: screenPub,
-        });
+        if (!isLocal && mediaStore.isScreenPublicationSuppressed(ownerId, screenPub?.trackSid)) {
+          // Suppressed by `screen_stopped` data-channel signal; do not render in PiP.
+        } else {
+          found.push({
+            id: `s:${ownerId}`,
+            label: name,
+            kind: 'screen',
+            isLocal,
+            isCompanionScreen: isCompanion,
+            ownerId: isCompanion ? ownerId : null,
+            isSpeaking: speaking,
+            // Ekran paylaşımı en yüksek öncelik (uzak > yerel)
+            priority: isLocal ? 2 : 1,
+            track: screenTrack,
+            publication: screenPub,
+          });
+        }
       }
 
       if (isCompanion) return;
@@ -533,7 +543,21 @@
     releasePipLowLayer();
     cleanupDrag();
     if (attachedTrack && attachedNode) {
-      scheduleTrackDetach(attachedTrack, attachedNode);
+      const stillLive = Boolean(
+        activeStream &&
+        activeStream.track === attachedTrack &&
+        (!attachedTrack.mediaStreamTrack || attachedTrack.mediaStreamTrack.readyState === 'live') &&
+        (activeStream.isLocal ||
+          activeStream.kind !== 'screen' ||
+          !mediaStore.isScreenPublicationSuppressed(activeStream.ownerId ?? activeStream.id.replace(/^s:/, ''), activeStream.publication?.trackSid))
+      );
+      if (stillLive) {
+        scheduleTrackDetach(attachedTrack, attachedNode);
+      } else {
+        detachVideoElementImmediately(attachedTrack, attachedNode);
+      }
+    } else if (attachedNode) {
+      detachVideoElementImmediately(null, attachedNode);
     }
     attachedTrack = null;
     attachedNode = null;

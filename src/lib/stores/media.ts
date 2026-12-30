@@ -63,6 +63,7 @@ import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
 import { settingsPrefs } from '$lib/stores/settingsPrefs';
 import {
+  isLiveScreenVideoPublication,
   isLowScreenTrackPublication,
   isOwnScreenPublisher,
   isScreenPublisherIdentity,
@@ -72,6 +73,7 @@ import {
   type LowLayerProfile,
   type SecondaryLayerTarget,
 } from '$lib/utils/nativeScreenShare';
+import { flushTrackDetachNow } from '$lib/utils/videoTrackHandoff';
 import {
   effectiveContentHint,
   effectiveDegradationPreference,
@@ -259,6 +261,8 @@ export interface VoiceState {
   activeScreenShareTier: UplinkTier;
   selectedNativeSource: import('$lib/utils/screenShareQuality').NativeCaptureSelection | null;
   nativeShareStatus: NativeShareStatus | null;
+  /** Monotonic revision bumped whenever a remote `screen_stopped` signal suppresses or releases a tile. */
+  screenShareStopRev: number;
   connectionQuality: LiveConnectionQuality;
   viewerDataSaver: boolean;
   viewerVideoQuality: ViewerVideoQualityPref;
@@ -483,6 +487,7 @@ function createMediaStore() {
     activeScreenShareTier: 'high',
     selectedNativeSource: null,
     nativeShareStatus: null,
+    screenShareStopRev: 0,
     connectionQuality: 'unknown',
     viewerDataSaver: initialViewerDataSaver,
     viewerVideoQuality: initialViewerVideoQuality,
@@ -561,9 +566,65 @@ function createMediaStore() {
   let nativeMediaEventsWired = false;
   const secondaryLayerRequesters = new SecondaryLayerRequesterRegistry();
   let lastSecondaryTargetKey = 'off';
+  /** Remote screen share owners suppressed immediately upon `screen_stopped` data-channel signal. */
+  const suppressedScreenOwners = new Map<
+    string,
+    { stoppedAt: number; suppressedTrackSids: Set<string> }
+  >();
+  let screenShareStopRevCounter = 0;
+
+  function bumpScreenShareStopRev() {
+    screenShareStopRevCounter++;
+    update((s) => ({ ...s, screenShareStopRev: screenShareStopRevCounter }));
+  }
+
+  function isScreenPublicationSuppressedInternal(
+    ownerId: string | null | undefined,
+    trackSid?: string | null,
+  ): boolean {
+    if (!ownerId) return false;
+    const entry = suppressedScreenOwners.get(ownerId);
+    if (!entry) return false;
+    if (trackSid && entry.suppressedTrackSids.size > 0 && !entry.suppressedTrackSids.has(trackSid)) {
+      return false;
+    }
+    return true;
+  }
+
+  function clearSuppressedScreenOwner(ownerId: string | null | undefined): boolean {
+    if (!ownerId || !suppressedScreenOwners.has(ownerId)) return false;
+    suppressedScreenOwners.delete(ownerId);
+    bumpScreenShareStopRev();
+    return true;
+  }
+
+  function broadcastScreenStopped(targetRoom: Room | null): Promise<boolean> {
+    const localId = targetRoom?.localParticipant?.identity;
+    if (!targetRoom || !localId || typeof targetRoom.localParticipant?.publishData !== 'function') {
+      return Promise.resolve(false);
+    }
+    try {
+      const bytes = new TextEncoder().encode(
+        JSON.stringify({
+          type: 'screen_stopped',
+          ownerId: localId,
+          ts: Date.now(),
+        }),
+      );
+      return Promise.race([
+        targetRoom.localParticipant.publishData(bytes, { reliable: true }).then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 300)),
+      ]).catch(() => false);
+    } catch {
+      return Promise.resolve(false);
+    }
+  }
 
   function clearNativeShareLocalState(emitStopSfx = false) {
     const hadNative = nativeShareActive;
+    if (hadNative && room) {
+      void broadcastScreenStopped(room);
+    }
     screenShareGen++;
     nativeShareActive = false;
     nativeShareStarting = false;
@@ -770,6 +831,14 @@ function createMediaStore() {
           pendingKeyframeOnStart = true;
         }
         void nativeMediaApi.requestKeyframe().catch(() => {});
+      }
+      return;
+    }
+    if (msg.type === 'screen_stopped' && room) {
+      const senderId = participant?.identity;
+      const ownerId = typeof msg.ownerId === 'string' ? msg.ownerId : senderId;
+      if (senderId && ownerId && ownerId === senderId && !isScreenPublisherIdentity(senderId)) {
+        handleRemoteScreenStopped(room, ownerId);
       }
       return;
     }
@@ -2858,6 +2927,8 @@ function createMediaStore() {
     nativeShareStatusPollInFlight = false;
     secondaryLayerRequesters.clear();
     lastSecondaryTargetKey = 'off';
+    suppressedScreenOwners.clear();
+    screenShareStopRevCounter = 0;
     updateNativeShareStats(null);
     terminateE2eeWorker(activeE2eeWorker);
     activeE2eeWorker = null;
@@ -2930,6 +3001,7 @@ function createMediaStore() {
       activeScreenShareTier: 'high',
       selectedNativeSource: null,
       nativeShareStatus: null,
+      screenShareStopRev: 0,
       connectionQuality: 'unknown',
       viewerDataSaver: previous.viewerDataSaver,
       viewerVideoQuality: previous.viewerVideoQuality,
@@ -2956,18 +3028,85 @@ function createMediaStore() {
     }
   }
 
-  async function stopNativeShareBounded(timeoutMs = 3500): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await Promise.race([
-        nativeMediaApi.stopShare().catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+  async function stopNativeShareBounded(timeoutMs = 6000): Promise<void> {
+    const attemptOnce = async (limitMs: number): Promise<'ok' | 'error' | 'timeout'> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          nativeMediaApi.stopShare().then(
+            () => 'ok' as const,
+            (err) => {
+              console.warn('[media] nativeMediaApi.stopShare() failed:', err);
+              return 'error' as const;
+            },
+          ),
+          new Promise<'timeout'>((resolve) => {
+            timer = setTimeout(() => {
+              console.warn(`[media] nativeMediaApi.stopShare() timed out after ${limitMs}ms`);
+              resolve('timeout');
+            }, limitMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const first = await attemptOnce(timeoutMs);
+    if (first !== 'ok') {
+      console.warn(`[media] retrying nativeMediaApi.stopShare() after ${first}`);
+      await attemptOnce(3000);
     }
+  }
+
+  function handleRemoteScreenStopped(targetRoom: Room, ownerId: string) {
+    const suppressedTrackSids = new Set<string>();
+    const matchingParticipants = Array.from(targetRoom.remoteParticipants.values()).filter(
+      (p) =>
+        p.identity === ownerId ||
+        screenPublisherOwnerId(p.identity, p.metadata) === ownerId,
+    );
+    for (const p of matchingParticipants) {
+      for (const pub of p.videoTrackPublications?.values?.() ?? []) {
+        if (pub.source !== Track.Source.ScreenShare) continue;
+        if (pub.trackSid) suppressedTrackSids.add(pub.trackSid);
+        try {
+          (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+        } catch { /* best effort */ }
+        if (pub.track) {
+          flushTrackDetachNow(pub.track);
+          try {
+            pub.track.detach().forEach((el) => {
+              try { (el as HTMLMediaElement).pause?.(); } catch { /* ignore */ }
+              try { (el as HTMLMediaElement).srcObject = null; } catch { /* ignore */ }
+            });
+          } catch { /* best effort */ }
+        }
+      }
+      for (const pub of p.audioTrackPublications?.values?.() ?? []) {
+        if (pub.source !== Track.Source.ScreenShareAudio) continue;
+        try {
+          (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+        } catch { /* best effort */ }
+        const track = pub.track as RemoteTrack | undefined;
+        if (track) {
+          const trackKey = track.sid || track.mediaStreamTrack?.id || '';
+          if (trackKey) disconnectRemoteAudioGraph(trackKey);
+          try {
+            track.detach().forEach((el) => {
+              try { el.pause(); el.srcObject = null; } catch { /* ignore */ }
+              el.remove();
+            });
+          } catch { /* best effort */ }
+        }
+      }
+    }
+    suppressedScreenOwners.set(ownerId, {
+      stoppedAt: Date.now(),
+      suppressedTrackSids,
+    });
+    bumpScreenShareStopRev();
+    updateParticipants();
   }
 
   return {
@@ -2975,6 +3114,13 @@ function createMediaStore() {
 
     getRoom() {
       return room;
+    },
+
+    isScreenPublicationSuppressed(
+      ownerId: string | null | undefined,
+      trackSid?: string | null,
+    ): boolean {
+      return isScreenPublicationSuppressedInternal(ownerId, trackSid);
     },
 
     /** Subscribe to JSON payloads from the LiveKit data channel. Returns an unsubscribe fn. */
@@ -3599,6 +3745,20 @@ function createMediaStore() {
         r.on(RoomEvent.TrackPublished, (pub: RemoteTrackPublication, participant?: RemoteParticipant) => {
           if (room !== r) return;
           if (enforceSelfScreenShareUnsubscribe(participant, pub)) return;
+          if (pub.source === Track.Source.ScreenShare && participant) {
+            const ownerId =
+              screenPublisherOwnerId(participant.identity, participant.metadata) ??
+              participant.identity;
+            if (ownerId && suppressedScreenOwners.has(ownerId)) {
+              if (isScreenPublicationSuppressedInternal(ownerId, pub.trackSid)) {
+                try {
+                  (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+                } catch { /* best effort */ }
+                return;
+              }
+              clearSuppressedScreenOwner(ownerId);
+            }
+          }
           // On-demand secondary spatial layer (`screen-low`) is opt-in only.
           if (isLowScreenTrackPublication(pub)) {
             try {
@@ -3614,8 +3774,13 @@ function createMediaStore() {
           }
           refresh();
         });
-        r.on(RoomEvent.TrackUnpublished, () => {
+        r.on(RoomEvent.TrackUnpublished, (pub: RemoteTrackPublication) => {
           if (room !== r) return;
+          if (pub?.track && pub.kind === Track.Kind.Video) {
+            flushTrackDetachNow(pub.track);
+          } else if (pub?.track && pub.kind === Track.Kind.Audio) {
+            detachAudioTrack(pub.track as RemoteTrack);
+          }
           refresh();
         });
         r.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
@@ -3633,6 +3798,21 @@ function createMediaStore() {
           if (enforceSelfScreenShareUnsubscribe(participant, pub)) {
             detachAudioTrack(track);
             return;
+          }
+          if (pub.source === Track.Source.ScreenShare && participant) {
+            const ownerId =
+              screenPublisherOwnerId(participant.identity, participant.metadata) ??
+              participant.identity;
+            if (ownerId && suppressedScreenOwners.has(ownerId)) {
+              if (isScreenPublicationSuppressedInternal(ownerId, pub.trackSid)) {
+                try {
+                  (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(false);
+                } catch { /* best effort */ }
+                flushTrackDetachNow(track);
+                return;
+              }
+              clearSuppressedScreenOwner(ownerId);
+            }
           }
           if (track.source === Track.Source.Camera) {
             console.debug('[camera] published remote', track.sid, track.source);
@@ -3678,7 +3858,11 @@ function createMediaStore() {
         });
         r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
           if (room !== r) return;
-          detachAudioTrack(track);
+          if (track.kind === Track.Kind.Video) {
+            flushTrackDetachNow(track);
+          } else {
+            detachAudioTrack(track);
+          }
           refresh();
         });
         r.on(RoomEvent.ParticipantConnected, (p) => {
@@ -3697,6 +3881,10 @@ function createMediaStore() {
           // enforce subscription policy & refresh owner sharing state, but NEVER
           // play join SFX or resolve direct-call ringing.
           if (isScreenPublisherIdentity(p.identity)) {
+            const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
+            if (ownerId) {
+              clearSuppressedScreenOwner(ownerId);
+            }
             wireRemoteParticipant(p);
             updateParticipants();
             return;
@@ -3729,8 +3917,17 @@ function createMediaStore() {
               if (pub.track) detachAudioTrack(pub.track as RemoteTrack);
             }
           }
+          if (p.videoTrackPublications) {
+            for (const pub of p.videoTrackPublications.values()) {
+              if (pub.track) flushTrackDetachNow(pub.track);
+            }
+          }
           // Companion `screen:<userId>` disconnect must NOT play leave SFX.
           if (isScreenPublisherIdentity(p.identity)) {
+            const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
+            if (ownerId) {
+              clearSuppressedScreenOwner(ownerId);
+            }
             updateParticipants();
             return;
           }
@@ -4237,6 +4434,8 @@ function createMediaStore() {
       teardownCameraHotplug();
       clearDirectCallTimers();
       const r = room;
+      const hadActiveShare =
+        nativeShareActive || nativeShareStarting || get({ subscribe }).isScreenSharing;
       const worker = activeE2eeWorker;
       room = null;
       activeE2eeWorker = null;
@@ -4246,7 +4445,10 @@ function createMediaStore() {
       playSfx('leave');
       void invoke('set_voice_session_active', { active: false }).catch(() => {});
       const cleanup = (async () => {
-        await nativeMediaApi.stopShare().catch(() => {});
+        if (hadActiveShare && r) {
+          await broadcastScreenStopped(r);
+        }
+        await stopNativeShareBounded();
         await disposeRoomSession(r, worker);
         try {
           await invoke('leave_voice_channel');
@@ -4278,6 +4480,8 @@ function createMediaStore() {
       clearDirectCallTimers();
       stopRingSfx();
       const oldRoom = room;
+      const hadActiveShare =
+        nativeShareActive || nativeShareStarting || get({ subscribe }).isScreenSharing;
       const oldWorker = activeE2eeWorker;
       room = null;
       activeE2eeWorker = null;
@@ -4310,7 +4514,10 @@ function createMediaStore() {
       const prevCleanup = pendingLeaveCleanup;
       const cleanup = (async () => {
         if (prevCleanup) await prevCleanup.catch(() => {});
-        await nativeMediaApi.stopShare().catch(() => {});
+        if (hadActiveShare && oldRoom) {
+          await broadcastScreenStopped(oldRoom);
+        }
+        await stopNativeShareBounded();
         await disposeRoomSession(oldRoom, oldWorker);
         if (shouldBroadcastLeave) {
           try {
@@ -5093,7 +5300,8 @@ function createMediaStore() {
     },
 
     async stopScreenShare() {
-      const hadNative = nativeShareActive;
+      const hadNative = nativeShareActive || nativeShareStarting;
+      const activeRoom = room;
       screenShareGen++;
       nativeShareActive = false;
       nativeShareStarting = false;
@@ -5109,7 +5317,12 @@ function createMediaStore() {
         selectedNativeSource: null,
       }));
       try {
-        await stopNativeShareBounded();
+        // Layer C + A in parallel: notify viewers immediately over the main room data channel
+        // while Rust unpublishes all tracks and closes the companion LiveKit room.
+        await Promise.all([
+          broadcastScreenStopped(activeRoom),
+          stopNativeShareBounded(),
+        ]);
         if (room?.localParticipant?.isScreenShareEnabled) {
           await room.localParticipant.setScreenShareEnabled(false);
           // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
@@ -5275,10 +5488,13 @@ function createMediaStore() {
       if (!isScreenPublisherIdentity(p.identity)) continue;
       const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
       if (!ownerId) continue;
-      let hasActiveScreenTrack = Boolean(p.isScreenShareEnabled);
-      if (!hasActiveScreenTrack && p.videoTrackPublications) {
+      let hasActiveScreenTrack = false;
+      if (p.videoTrackPublications) {
         for (const pub of p.videoTrackPublications.values()) {
-          if (pub.source === Track.Source.ScreenShare && !pub.isMuted) {
+          if (
+            isLiveScreenVideoPublication(pub) &&
+            !isScreenPublicationSuppressedInternal(ownerId, pub.trackSid)
+          ) {
             hasActiveScreenTrack = true;
             break;
           }
@@ -5313,7 +5529,10 @@ function createMediaStore() {
           isDeafened: remoteDeafenedByUserId.get(userId) ?? metaDeafened,
           isSpeaking: p.isSpeaking,
           isVideoOn: p.isCameraEnabled,
-          isScreenSharing: Boolean(p.isScreenShareEnabled || activeCompanionSharerOwners.has(userId)),
+          isScreenSharing: Boolean(
+            activeCompanionSharerOwners.has(userId) ||
+            (p.isScreenShareEnabled && !isScreenPublicationSuppressedInternal(userId))
+          ),
           isBot,
         };
       });
