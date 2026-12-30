@@ -4,6 +4,12 @@ All notable changes to **Velavox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.5] - 2026-12-30
+
+### Fixed
+- **Ekran Paylaşımı Başlatma & SDP Düzeltmesi:** `webrtc-sys` Constrained Baseline SDP (`42e01f`) ile çakışan H.264 High Profile (`100`) zorlaması ve `SetInputType` sonrası MFT `ICodecAPI` tekrar yazımı kaldırıldı; `TrackSubscribed` içindeki `this.` çağrı hatası giderildi ve izleyici yükleme perdesine `2.5 sn` failsafe eklendi.
+- **Kilitlenmeyen Kapatma & Önizleme Yarış Koruması:** `LIFECYCLE_LOCK` içindeki yakalama/bağlantı/yayın adımları `CANCEL_NOTIFY` + timeout ile iptal edilebilir yapıldı, `stopScreenShare()` anında iyimser UI temizliğine alındı; geç gelen Faz 2 önizleme IPC'lerinin aktif yayınla WGC çakışması ve WASAPI Process Loopback başlatma regresyonu giderildi.
+
 ## [1.5.4] - 2026-12-29
 
 ### Improved

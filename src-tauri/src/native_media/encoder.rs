@@ -98,6 +98,14 @@ pub struct NativeEncodePlan {
     pub layer_strategy: LayerStrategy,
 }
 
+/// Returns the explicit `MF_MT_MPEG2_PROFILE` override for H.264 output types.
+/// Kept as `None` because `webrtc-sys 0.4.2` hardcodes `profile-level-id=42e01f`
+/// (Constrained Baseline) in SDP for `VideoEncoderBackend::PreEncoded` H.264;
+/// forcing High Profile (100) causes Chromium/WebView2 receivers to drop frames.
+pub fn h264_output_mpeg2_profile() -> Option<u32> {
+    None
+}
+
 /// Compute native encode settings honoring the user's explicit choice verbatim:
 /// - Resolution (`requested_w` x `requested_h`, even-aligned for NV12) and FPS
 ///   (`requested_fps`, clamped to 12..=60) are NEVER downgraded at startup based on
@@ -646,7 +654,7 @@ mod win_impl {
         MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_AV1,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_VP90,
-        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoTemporalLayerCount,
         CODECAPI_AVLowLatencyMode, METransformHaveOutput, METransformNeedInput, MFSTARTUP_NOSOCKET,
@@ -656,7 +664,7 @@ mod win_impl {
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
         MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
         MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
         MF_VERSION,
@@ -832,7 +840,6 @@ mod win_impl {
             is_sw: bool,
         ) -> u32 {
             let mean = bitrate_bps.max(300_000);
-            let max = ((mean as u64) * 125 / 100).min(u32::MAX as u64) as u32;
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &make_variant_bool(true));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &make_variant_u32(0));
             if api
@@ -848,7 +855,6 @@ mod win_impl {
                 );
             }
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &make_variant_u32(mean));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &make_variant_u32(max));
             let mut active_layers = 1u32;
             if !is_sw
                 && temporal_layers > 1
@@ -1047,10 +1053,8 @@ mod win_impl {
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(out_w, out_h)).map_err(|e| e.to_string())?;
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).map_err(|e| e.to_string())?;
             out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE).map_err(|e| e.to_string())?;
-            if codec == HardwareCodec::H264 {
-                // H.264 High Profile (100); best-effort for sharper screen text.
-                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
-            }
+            // Do NOT force H.264 High Profile (100): webrtc-sys 0.4.2 hardcodes
+            // `profile-level-id=42e01f` (Constrained Baseline) in SDP for PreEncoded H.264.
             let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MF_VIDEO_PRIMARIES_BT709);
             let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MF_VIDEO_TRANS_FUNC_709);
             let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MF_VIDEO_TRANSFER_MATRIX_BT709);
@@ -1072,15 +1076,6 @@ mod win_impl {
             let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MF_NOMINAL_RANGE_16_235);
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| format!("SetInputType(NV12) failed: {e}"))?;
-
-            // Re-apply critical ICodecAPI properties AFTER SetInputType (AMD AMF ignores pre-negotiation values).
-            if let Some(ref api) = codec_api {
-                let post_layers =
-                    Self::apply_codec_api_props(api, config.bitrate_bps, config.temporal_layers, false);
-                if post_layers > temporal_layers_active {
-                    temporal_layers_active = post_layers;
-                }
-            }
 
             let stream_info: MFT_OUTPUT_STREAM_INFO = mft
                 .GetOutputStreamInfo(0)
@@ -1207,7 +1202,6 @@ mod win_impl {
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(out_w, out_h)).map_err(|e| e.to_string())?;
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).map_err(|e| e.to_string())?;
             out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE).map_err(|e| e.to_string())?;
-            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
             let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MF_VIDEO_PRIMARIES_BT709);
             let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MF_VIDEO_TRANS_FUNC_709);
             let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MF_VIDEO_TRANSFER_MATRIX_BT709);
@@ -1228,10 +1222,6 @@ mod win_impl {
             let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MF_NOMINAL_RANGE_16_235);
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| format!("SW SetInputType(NV12) failed: {e}"))?;
-
-            if let Some(ref api) = codec_api {
-                let _ = Self::apply_codec_api_props(api, bitrate, 1, true);
-            }
 
             let stream_info: MFT_OUTPUT_STREAM_INFO = mft.GetOutputStreamInfo(0).unwrap_or_default();
             let mft_provides_output_samples = (stream_info.dwFlags & 0x100) != 0;
@@ -1285,11 +1275,9 @@ mod win_impl {
                 return;
             }
             self.bitrate_bps = clamped;
-            let max_bps = ((clamped as u64) * 125 / 100).min(u32::MAX as u64) as u32;
             if let Some(ref api) = self.codec_api {
                 unsafe {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &make_variant_u32(clamped));
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &make_variant_u32(max_bps));
                 }
             }
         }
@@ -2087,6 +2075,22 @@ mod tests {
             p95_ms,
             max_ms,
             avg_kb
+        );
+    }
+
+    #[test]
+    fn h264_sdp_compatibility_does_not_force_high_profile() {
+        assert_eq!(h264_output_mpeg2_profile(), None);
+        let src = include_str!("encoder.rs");
+        let high_profile_call = concat!("SetUINT32(&", "MF_MT_MPEG2_PROFILE, 100)");
+        let max_bitrate_prop = concat!("CODECAPI_AVEncCommon", "MaxBitRate");
+        assert!(
+            !src.contains(high_profile_call),
+            "encoder.rs must not force H.264 High Profile (100) against webrtc-sys 42e01f SDP"
+        );
+        assert!(
+            !src.contains(max_bitrate_prop),
+            "encoder.rs must not set max bitrate ICodecAPI prop (v1.5.3 MFT regression guard)"
         );
     }
 

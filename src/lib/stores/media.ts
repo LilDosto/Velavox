@@ -2942,6 +2942,34 @@ function createMediaStore() {
     });
   }
 
+  async function sendRoomDataInternal(payload: unknown): Promise<boolean> {
+    const r = room;
+    const local = r?.localParticipant;
+    if (!r || !local || typeof local.publishData !== 'function') return false;
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      await local.publishData(bytes, { reliable: true });
+      return true;
+    } catch (err) {
+      console.warn('[media] data-channel publish failed:', err);
+      return false;
+    }
+  }
+
+  async function stopNativeShareBounded(timeoutMs = 3500): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        nativeMediaApi.stopShare().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   return {
     subscribe,
 
@@ -2963,17 +2991,7 @@ function createMediaStore() {
      * Safe when not connected or when the data API is unavailable — returns false.
      */
     async sendRoomData(payload: unknown): Promise<boolean> {
-      const r = room;
-      const local = r?.localParticipant;
-      if (!r || !local || typeof local.publishData !== 'function') return false;
-      try {
-        const bytes = new TextEncoder().encode(JSON.stringify(payload));
-        await local.publishData(bytes, { reliable: true });
-        return true;
-      } catch (err) {
-        console.warn('[media] data-channel publish failed:', err);
-        return false;
-      }
+      return await sendRoomDataInternal(payload);
     },
 
     async joinVoice(
@@ -3628,7 +3646,10 @@ function createMediaStore() {
             ) {
               const ownerId = screenPublisherOwnerId(participant?.identity, participant?.metadata);
               if (ownerId) {
-                void this.requestScreenKeyframe(ownerId).catch(() => {});
+                void sendRoomDataInternal({
+                  type: 'screen_keyframe_req',
+                  targetOwnerId: ownerId,
+                }).catch(() => {});
               }
             }
           }
@@ -4889,7 +4910,7 @@ function createMediaStore() {
         room !== shareRoom || joinSeq !== startGen || screenShareGen !== myShareGen;
       try {
         // Always stop any lingering native companion session unconditionally before starting.
-        await nativeMediaApi.stopShare().catch(() => {});
+        await stopNativeShareBounded();
         if (isStale()) return;
         if (shareRoom.localParticipant?.isScreenShareEnabled) {
           await shareRoom.localParticipant.setScreenShareEnabled(false).catch(() => {});
@@ -5080,8 +5101,15 @@ function createMediaStore() {
       nativeShareUpdating = false;
       pendingScreenQuality = null;
       updateNativeShareStats(null);
+      // Optimistically clear UI immediately so a slow/stalled IPC never locks the Stop button.
+      update((s) => ({
+        ...s,
+        isScreenSharing: false,
+        nativeShareStatus: null,
+        selectedNativeSource: null,
+      }));
       try {
-        await nativeMediaApi.stopShare().catch(() => {});
+        await stopNativeShareBounded();
         if (room?.localParticipant?.isScreenShareEnabled) {
           await room.localParticipant.setScreenShareEnabled(false);
           // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
@@ -5090,12 +5118,6 @@ function createMediaStore() {
             await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
           }
         }
-        update((s) => ({
-          ...s,
-          isScreenSharing: false,
-          nativeShareStatus: null,
-          selectedNativeSource: null,
-        }));
         if (room) syncLocalState();
         if (hadNative || room) {
           playSfx('streamStop');
@@ -5217,7 +5239,7 @@ function createMediaStore() {
     /** Request or keep alive the sharer's on-demand `screen-low` spatial layer. */
     async requestScreenLowLayer(targetOwnerId: string, profile: LowLayerProfile): Promise<boolean> {
       if (!targetOwnerId) return false;
-      return await this.sendRoomData({
+      return await sendRoomDataInternal({
         type: 'screen_low_layer',
         action: 'request',
         targetOwnerId,
@@ -5228,7 +5250,7 @@ function createMediaStore() {
     /** Release the viewer's demand for the sharer's `screen-low` spatial layer. */
     async releaseScreenLowLayer(targetOwnerId: string): Promise<boolean> {
       if (!targetOwnerId) return false;
-      return await this.sendRoomData({
+      return await sendRoomDataInternal({
         type: 'screen_low_layer',
         action: 'release',
         targetOwnerId,
@@ -5238,7 +5260,7 @@ function createMediaStore() {
     /** Ask a native companion sharer to emit an immediate forced IDR keyframe. */
     async requestScreenKeyframe(targetOwnerId: string): Promise<boolean> {
       if (!targetOwnerId) return false;
-      return await this.sendRoomData({
+      return await sendRoomDataInternal({
         type: 'screen_keyframe_req',
         targetOwnerId,
       });

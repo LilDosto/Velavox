@@ -212,17 +212,38 @@ pub fn list_capture_sources_filtered(
     include_thumbnails: bool,
     only_kind: Option<CaptureSourceKind>,
 ) -> NativeCaptureSourceList {
-    let my_gen = PREVIEW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    PREVIEW_CANCELLED.store(false, Ordering::SeqCst);
+    let share_busy = crate::native_media::publisher::is_native_share_busy_fast();
+    let is_phase2_thumb = include_thumbnails && only_kind.is_some();
+    let already_cancelled = PREVIEW_CANCELLED.load(Ordering::SeqCst);
+
+    let (my_gen, effective_thumbnails) = if share_busy {
+        // Never open WGC thumbnail sessions while a native share is starting or active.
+        (PREVIEW_GENERATION.load(Ordering::SeqCst), false)
+    } else if is_phase2_thumb && already_cancelled {
+        // Late Phase 2 IPC after release_preview_resources(): preserve cancel flag and skip WGC.
+        (PREVIEW_GENERATION.load(Ordering::SeqCst), false)
+    } else if !include_thumbnails {
+        // Phase 1 picker open/refresh: start a fresh preview generation.
+        let g = PREVIEW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        PREVIEW_CANCELLED.store(false, Ordering::SeqCst);
+        (g, false)
+    } else {
+        let g = PREVIEW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        if !is_phase2_thumb {
+            PREVIEW_CANCELLED.store(false, Ordering::SeqCst);
+        }
+        let still_ok = !is_phase2_thumb || !PREVIEW_CANCELLED.load(Ordering::SeqCst);
+        (g, still_ok)
+    };
 
     #[cfg(windows)]
     {
-        win_impl::list_capture_sources_win(include_thumbnails, only_kind, my_gen)
+        win_impl::list_capture_sources_win(effective_thumbnails, only_kind, my_gen)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (include_thumbnails, only_kind, my_gen);
+        let _ = (effective_thumbnails, only_kind, my_gen);
         NativeCaptureSourceList {
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -1122,6 +1143,32 @@ mod tests {
         assert!(
             list.windows.iter().all(|w| w.pid != Some(self_pid)),
             "must never include own process in window list"
+        );
+        release_preview_resources();
+    }
+
+    #[test]
+    fn late_phase2_thumbnail_ipc_preserves_cancel_and_skips_thumbnails() {
+        release_preview_resources();
+        assert!(PREVIEW_CANCELLED.load(Ordering::SeqCst));
+        let list = list_capture_sources_filtered(true, Some(CaptureSourceKind::Window));
+        assert!(
+            PREVIEW_CANCELLED.load(Ordering::SeqCst),
+            "late Phase 2 IPC must not clear PREVIEW_CANCELLED"
+        );
+        assert!(
+            list.windows.iter().all(|w| w.thumbnail_data_url.is_none()),
+            "cancelled Phase 2 IPC must never capture WGC thumbnails"
+        );
+    }
+
+    #[test]
+    fn thumbnail_capture_skipped_while_share_start_guard_held() {
+        let _guard = crate::native_media::publisher::begin_share_start_guard();
+        let list = list_capture_sources_filtered(true, Some(CaptureSourceKind::Monitor));
+        assert!(
+            list.monitors.iter().all(|m| m.thumbnail_data_url.is_none()),
+            "must never capture WGC thumbnails while a native share is starting or active"
         );
         release_preview_resources();
     }

@@ -81,11 +81,27 @@
   let prevCompact = false;
   let lastSharerKey = '';
   let keyframeRetryTimers: Array<ReturnType<typeof setTimeout>> = [];
+  let firstFrameFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
   // Make-before-break spatial layer state (`screen` vs on-demand `screen-low`).
   let activeLayer = $state<'primary' | 'low'>('primary');
   let requestedLowProfile: LowLayerProfile | null = null;
   let lowLayerKeepalive: ReturnType<typeof setInterval> | null = null;
   let pendingSwapTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearFirstFrameFailsafeTimer() {
+    if (firstFrameFailsafeTimer) {
+      clearTimeout(firstFrameFailsafeTimer);
+      firstFrameFailsafeTimer = null;
+    }
+  }
+
+  function armFirstFrameFailsafeTimer() {
+    if (firstFrameFailsafeTimer || hasFirstFrame || isLocal) return;
+    firstFrameFailsafeTimer = setTimeout(() => {
+      firstFrameFailsafeTimer = null;
+      hasFirstFrame = true;
+    }, 2500);
+  }
 
   function clearKeyframeRetryTimers() {
     for (const t of keyframeRetryTimers) {
@@ -437,6 +453,7 @@
         if (!canAttach || lastSharerKey !== sharerKey) {
           hasFirstFrame = false;
           clearKeyframeRetryTimers();
+          clearFirstFrameFailsafeTimer();
         }
         lastSharerKey = sharerKey;
       }
@@ -495,6 +512,13 @@
           }
           if (!isLocal) {
             applyVideoPlayoutDelayHint(track, VIDEO_PLAYOUT_DELAY_HINT_SEC);
+            if (el.videoWidth > 0) {
+              hasFirstFrame = true;
+              clearKeyframeRetryTimers();
+              clearFirstFrameFailsafeTimer();
+            } else {
+              armFirstFrameFailsafeTimer();
+            }
             if (isScreenPublisherIdentity(p.identity)) {
               const ownerId = screenPublisherOwnerId(p.identity, p.metadata);
               if (ownerId) {
@@ -504,6 +528,14 @@
                 }
               }
             }
+          }
+        } else if (!isLocal && !hasFirstFrame) {
+          if (el.videoWidth > 0) {
+            hasFirstFrame = true;
+            clearKeyframeRetryTimers();
+            clearFirstFrameFailsafeTimer();
+          } else {
+            armFirstFrameFailsafeTimer();
           }
         }
         // Video-only element: keep muted unconditionally so autoplay never blocks;
@@ -515,6 +547,7 @@
           void el.play().catch(() => {});
         }
       } else if (attachedTrackRef) {
+        clearFirstFrameFailsafeTimer();
         try { attachedTrackRef.detach(el); } catch { /* best effort */ }
         el.srcObject = null;
         attachedTrackRef = null;
@@ -580,6 +613,7 @@
 
   onDestroy(() => {
     clearKeyframeRetryTimers();
+    clearFirstFrameFailsafeTimer();
     if (attachedTrackRef && videoEl) {
       scheduleTrackDetach(attachedTrackRef, videoEl);
     }
@@ -691,18 +725,21 @@
       if (videoEl && videoEl.videoWidth > 0) {
         hasFirstFrame = true;
         clearKeyframeRetryTimers();
+        clearFirstFrameFailsafeTimer();
       }
     }}
     onplaying={() => {
       if (videoEl && videoEl.videoWidth > 0) {
         hasFirstFrame = true;
         clearKeyframeRetryTimers();
+        clearFirstFrameFailsafeTimer();
       }
     }}
     onresize={() => {
       if (videoEl && videoEl.videoWidth > 0) {
         hasFirstFrame = true;
         clearKeyframeRetryTimers();
+        clearFirstFrameFailsafeTimer();
       }
     }}
   ></video>

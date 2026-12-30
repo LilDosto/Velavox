@@ -123,6 +123,7 @@ const mocks = vi.hoisted(() => {
       ),
       publishTrack: vi.fn(async () => undefined),
       unpublishTrack: vi.fn(async () => undefined),
+      publishData: vi.fn(async (_bytes: Uint8Array, _opts?: { reliable?: boolean }) => undefined),
     };
     on = vi.fn((ev: string, fn: (...args: unknown[]) => void) => {
       const list = roomHandlers.get(ev) ?? [];
@@ -1290,5 +1291,194 @@ describe('Phase 4 — P1-6 LiveKit cancellation & hardware track cleanup', () =>
     await startPromise;
 
     expect(mocks.nativeMediaApi.requestKeyframe).toHaveBeenCalledTimes(1);
+  });
+
+  it('v1.5.5: TrackSubscribed requests screen keyframe without relying on `this` binding', async () => {
+    const { joinVoice } = mediaStore;
+    const joinPromise = joinVoice('ch-unbound-kf');
+    mocks.resolveJoinVoice({
+      token: 'tok-unbound',
+      url: 'wss://lk.test',
+      roomName: 'ch-unbound-kf',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const room = mocks.getLastRoom()!;
+    room.localParticipant.publishData.mockClear();
+    const companion = {
+      sid: 'sid-comp',
+      identity: 'screen:peer-owner',
+      metadata: JSON.stringify({ ownerId: 'peer-owner' }),
+      audioTrackPublications: new Map(),
+      videoTrackPublications: new Map(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    const track = { kind: 'video', source: 'screen_share', sid: 'tv-comp' };
+    const pub = { kind: 'video', source: 'screen_share', isSubscribed: true, isMuted: false, setSubscribed: vi.fn() };
+
+    expect(() => mocks.emitRoom('trackSubscribed', track, pub, companion)).not.toThrow();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(room.localParticipant.publishData).toHaveBeenCalledTimes(1);
+    const [encoded] = room.localParticipant.publishData.mock.calls[0];
+    expect(JSON.parse(new TextDecoder().decode(encoded))).toEqual({
+      type: 'screen_keyframe_req',
+      targetOwnerId: 'peer-owner',
+    });
+  });
+
+  it('v1.5.5: stopScreenShare clears UI optimistically before slow/stalled stopShare IPC resolves', async () => {
+    const joinPromise = mediaStore.joinVoice('ch-opt-stop');
+    mocks.resolveJoinVoice({
+      token: 'tok-opt-stop',
+      url: 'wss://lk.test',
+      roomName: 'ch-opt-stop',
+      isE2ee: true,
+      e2eeScope: 'MLS',
+      e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      mlsEpoch: 1,
+    });
+    expect(await joinPromise).toBe(true);
+
+    const startPromise = mediaStore.startScreenShare({
+      resolutionPreset: '1080p',
+      frameRate: 60,
+      audio: false,
+      nativeSource: {
+        id: 'monitor:1',
+        kind: 'monitor',
+        title: 'Primary',
+        processName: null,
+        pid: null,
+        width: 1920,
+        height: 1080,
+        audioMode: 'none',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    mocks.resolveNativeStartShare({
+      active: true,
+      channelId: 'ch-opt-stop',
+      sourceId: 'monitor:1',
+      codec: 'h264',
+      encoderName: 'Intel HW H264',
+      zeroCopyD3d11: true,
+      audioBackend: null,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrateKbps: 8000,
+      framesEncoded: 1,
+      keyframesSent: 1,
+      e2eeEpoch: 1,
+    });
+    await startPromise;
+    expect(get(mediaStore).isScreenSharing).toBe(true);
+
+    vi.useFakeTimers();
+    try {
+      mocks.nativeMediaApi.stopShare.mockImplementationOnce(() => new Promise(() => {}));
+      const stopPromise = mediaStore.stopScreenShare();
+
+      // Must clear immediately BEFORE the IPC promise resolves or times out.
+      expect(get(mediaStore).isScreenSharing).toBe(false);
+      expect(get(mediaStore).nativeShareStatus).toBeNull();
+      expect(get(mediaStore).selectedNativeSource).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(3600);
+      await stopPromise;
+      expect(get(mediaStore).isScreenSharing).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('v1.5.5: K1 structural status check never suppresses startScreenShare, stopScreenShare, or ns.active=false teardown', async () => {
+    vi.useFakeTimers();
+    try {
+      const joinPromise = mediaStore.joinVoice('ch-k1-teardown');
+      await Promise.resolve();
+      await Promise.resolve();
+      mocks.resolveJoinVoice({
+        token: 'tok-k1-td',
+        url: 'wss://lk.test',
+        roomName: 'ch-k1-td',
+        isE2ee: true,
+        e2eeScope: 'MLS',
+        e2eeKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+        mlsEpoch: 1,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await joinPromise).toBe(true);
+
+      const room = mocks.getLastRoom() as unknown as {
+        state: string;
+        engine?: { pcManager?: { publisher?: { getStats: () => Promise<Map<string, unknown>> } } };
+      };
+      room.state = 'connected';
+      room.engine = { pcManager: { publisher: { getStats: async () => new Map() } } };
+
+      const startPromise = mediaStore.startScreenShare({
+        resolutionPreset: '720p',
+        frameRate: 30,
+        audio: false,
+        nativeSource: {
+          id: 'monitor:1',
+          kind: 'monitor',
+          title: 'Primary',
+          processName: null,
+          pid: null,
+          width: 1280,
+          height: 720,
+          audioMode: 'none',
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      mocks.resolveNativeStartShare({
+        active: true,
+        channelId: 'ch-k1-teardown',
+        sourceId: 'monitor:1',
+        codec: 'h264',
+        encoderName: 'Intel HW H264',
+        zeroCopyD3d11: true,
+        audioBackend: null,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrateKbps: 2500,
+        framesEncoded: 5,
+        keyframesSent: 1,
+        e2eeEpoch: 1,
+      });
+      await startPromise;
+      expect(get(mediaStore).isScreenSharing).toBe(true);
+
+      mocks.nativeMediaApi.getShareStatus.mockResolvedValue({
+        active: false,
+        channelId: null,
+        sourceId: null,
+        codec: null,
+        encoderName: null,
+        zeroCopyD3d11: false,
+        audioBackend: null,
+        width: 0,
+        height: 0,
+        fps: 0,
+        bitrateKbps: 0,
+        framesEncoded: 0,
+        keyframesSent: 0,
+        e2eeEpoch: 0,
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(get(mediaStore).isScreenSharing).toBe(false);
+      expect(get(mediaStore).nativeShareStatus).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

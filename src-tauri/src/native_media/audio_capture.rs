@@ -918,38 +918,22 @@ mod win_impl {
                 | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            let wf_f32 = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+            let wf_i16 = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: AUDIO_CHANNELS,
                 nSamplesPerSec: AUDIO_SAMPLE_RATE,
-                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * (AUDIO_CHANNELS as u32) * 4,
-                nBlockAlign: AUDIO_CHANNELS * 4,
-                wBitsPerSample: 32,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * (AUDIO_CHANNELS as u32) * 2,
+                nBlockAlign: AUDIO_CHANNELS * 2,
+                wBitsPerSample: 16,
                 cbSize: 0,
             };
-            if client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, REFTIMES_20MS, 0, &wf_f32, None)
-                .is_ok()
-            {
-                (AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, SampleFormat::F32)
-            } else {
-                let wf_i16 = WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_PCM as u16,
-                    nChannels: AUDIO_CHANNELS,
-                    nSamplesPerSec: AUDIO_SAMPLE_RATE,
-                    nAvgBytesPerSec: AUDIO_SAMPLE_RATE * (AUDIO_CHANNELS as u32) * 2,
-                    nBlockAlign: AUDIO_CHANNELS * 2,
-                    wBitsPerSample: 16,
-                    cbSize: 0,
-                };
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, REFTIMES_20MS, 0, &wf_i16, None)
-                    .map_err(|e| {
-                        let _ = CloseHandle(event_handle);
-                        format!("IAudioClient::Initialize (process loopback) failed: {e}")
-                    })?;
-                (AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, SampleFormat::I16)
-            }
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, REFTIMES_20MS, 0, &wf_i16, None)
+                .map_err(|e| {
+                    let _ = CloseHandle(event_handle);
+                    format!("IAudioClient::Initialize (process loopback) failed: {e}")
+                })?;
+            (AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, SampleFormat::I16)
         } else {
             let mix_ptr = client.GetMixFormat().map_err(|e| {
                 let _ = CloseHandle(event_handle);

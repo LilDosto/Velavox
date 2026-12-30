@@ -3,7 +3,7 @@
 //! Loopback (`48 kHz` stereo Opus), and `HKDF` SFrame E2EE.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -267,6 +267,8 @@ static LIFECYCLE_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static ACTIVE_STOP_HOOKS: OnceLock<std::sync::Mutex<ActiveStopHooks>> = OnceLock::new();
 static SHARE_GEN: AtomicU64 = AtomicU64::new(0);
 static NATIVE_SHARE_ACTIVE_FAST: AtomicBool = AtomicBool::new(false);
+static NATIVE_SHARE_STARTING_COUNT: AtomicUsize = AtomicUsize::new(0);
+static CANCEL_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
 fn manager() -> &'static AsyncMutex<Option<ActiveNativeShare>> {
     MANAGER.get_or_init(|| AsyncMutex::new(None))
@@ -274,6 +276,67 @@ fn manager() -> &'static AsyncMutex<Option<ActiveNativeShare>> {
 
 fn lifecycle_lock() -> &'static AsyncMutex<()> {
     LIFECYCLE_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn cancel_notify() -> &'static tokio::sync::Notify {
+    CANCEL_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// RAII guard marking a native share start attempt as in flight (including HTTP
+/// token/E2EE lookup) so preview thumbnail capture never overlaps startup.
+pub struct ShareStartGuard;
+
+impl Drop for ShareStartGuard {
+    fn drop(&mut self) {
+        NATIVE_SHARE_STARTING_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn begin_share_start_guard() -> ShareStartGuard {
+    NATIVE_SHARE_STARTING_COUNT.fetch_add(1, Ordering::AcqRel);
+    ShareStartGuard
+}
+
+/// Lock-free check covering both active sessions and in-flight starts.
+pub fn is_native_share_busy_fast() -> bool {
+    NATIVE_SHARE_ACTIVE_FAST.load(Ordering::Acquire)
+        || NATIVE_SHARE_STARTING_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Race-free await bounded by both `SHARE_GEN` cancellation and `timeout`.
+pub(crate) async fn await_or_cancel<F, T>(
+    my_gen: u64,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, &'static str>
+where
+    F: std::future::Future<Output = T>,
+{
+    let notified = cancel_notify().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+        return Err("cancelled");
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+                    return Err("cancelled");
+                }
+                notified.set(cancel_notify().notified());
+                notified.as_mut().enable();
+                if SHARE_GEN.load(Ordering::Acquire) != my_gen {
+                    return Err("cancelled");
+                }
+            }
+            res = &mut fut => return Ok(res),
+            _ = tokio::time::sleep_until(deadline) => return Err("timeout"),
+        }
+    }
 }
 
 fn active_stop_hooks() -> &'static std::sync::Mutex<ActiveStopHooks> {
@@ -308,6 +371,7 @@ pub fn is_native_share_active_fast() -> bool {
 pub fn reserve_share_generation() -> u64 {
     let g = SHARE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     signal_active_stop_immediately();
+    cancel_notify().notify_waiters();
     g
 }
 
@@ -537,6 +601,7 @@ async fn start_audio_capture_and_publish(
     audio_mode: &str,
     key_idx: i32,
     session_stop: Arc<AtomicBool>,
+    my_gen: u64,
 ) -> Option<ActiveAudioHandle> {
     if audio_mode == "none" {
         return None;
@@ -575,13 +640,22 @@ async fn start_audio_capture_and_publish(
         }),
         ..Default::default()
     };
-    let pub_res = match room
-        .local_participant()
-        .publish_track(LocalTrack::Audio(audio_track), audio_pub_opts)
-        .await
+    let pub_res = match await_or_cancel(
+        my_gen,
+        Duration::from_secs(8),
+        room.local_participant()
+            .publish_track(LocalTrack::Audio(audio_track), audio_pub_opts),
+    )
+    .await
     {
-        Ok(p) => p,
-        Err(_) => {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            tracing::warn!("[native-media] audio publish failed: {e}");
+            wasapi.stop();
+            return None;
+        }
+        Err(reason) => {
+            tracing::warn!("[native-media] audio publish aborted: {reason}");
             wasapi.stop();
             return None;
         }
@@ -1497,6 +1571,16 @@ async fn start_native_share_with_hooks(
     runtime_hooks: Option<ShareRuntimeHooks>,
     my_gen: u64,
 ) -> Result<NativeShareStatus, String> {
+    let _start_guard = begin_share_start_guard();
+    tracing::info!(
+        "[native-media] start_native_share enter gen={} kind={} req={:?}x{:?}@{} audio={}",
+        my_gen,
+        req.source_kind,
+        req.width,
+        req.height,
+        req.fps,
+        req.audio_mode
+    );
     let _lifecycle = lifecycle_lock().lock().await;
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
         return Err("Ekran paylaşımı iptal edildi.".to_string());
@@ -1522,15 +1606,32 @@ async fn start_native_share_with_hooks(
     let content_mode = ContentMode::from_str_lossy(&req.content_mode);
 
     // 1. Start WGC capture at true native size when `req.width/height` are None ("source").
-    let (mut video_cap, first_frame, plan) = open_capture_and_plan(
-        &req.source_id,
-        req.width,
-        req.height,
-        req.fps,
-        content_mode,
-        req.estimated_uplink_kbps,
+    let (mut video_cap, first_frame, plan) = match await_or_cancel(
+        my_gen,
+        Duration::from_secs(8),
+        open_capture_and_plan(
+            &req.source_id,
+            req.width,
+            req.height,
+            req.fps,
+            content_mode,
+            req.estimated_uplink_kbps,
+        ),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res?,
+        Err("cancelled") => return Err("Ekran paylaşımı iptal edildi.".to_string()),
+        Err(_) => return Err("Ekran yakalama başlatma zaman aşımına uğradı.".to_string()),
+    };
+    tracing::info!(
+        "[native-media] WGC opened gen={} {}x{}@{} hdr={}",
+        my_gen,
+        first_frame.width,
+        first_frame.height,
+        plan.fps,
+        video_cap.stats().hdr_active
+    );
 
     if SHARE_GEN.load(Ordering::Acquire) != my_gen {
         video_cap.stop();
@@ -1670,6 +1771,13 @@ async fn start_native_share_with_hooks(
     let chosen_codec = init_meta.codec;
     let encoder_name = init_meta.encoder_name;
     let zero_copy_d3d11 = init_meta.zero_copy_d3d11;
+    tracing::info!(
+        "[native-media] MFT initialized gen={} codec={} encoder=\"{}\" zero_copy_d3d11={}",
+        my_gen,
+        chosen_codec.as_str(),
+        encoder_name,
+        zero_copy_d3d11
+    );
 
     let abort_before_room = |video_thread: std::thread::JoinHandle<()>| async {
         session_stop_flag.store(true, Ordering::Release);
@@ -1703,14 +1811,31 @@ async fn start_native_share_with_hooks(
         key_provider: key_provider.clone(),
     });
 
-    let (room, events) = match Room::connect(&livekit_url, &token, room_opts).await {
-        Ok(pair) => pair,
-        Err(e) => {
+    let (room, events) = match await_or_cancel(
+        my_gen,
+        Duration::from_secs(12),
+        Room::connect(&livekit_url, &token, room_opts),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
             drop(source_tx);
             abort_before_room(video_thread).await;
             return Err(format!("Native LiveKit bağlantısı kurulamadı: {e}"));
         }
+        Err("cancelled") => {
+            drop(source_tx);
+            abort_before_room(video_thread).await;
+            return Err("Ekran paylaşımı iptal edildi.".to_string());
+        }
+        Err(_) => {
+            drop(source_tx);
+            abort_before_room(video_thread).await;
+            return Err("Native LiveKit bağlantısı zaman aşımına uğradı.".to_string());
+        }
     };
+    tracing::info!("[native-media] companion room connected gen={}", my_gen);
     room.e2ee_manager().set_enabled(true);
     let room = Arc::new(room);
 
@@ -1742,15 +1867,35 @@ async fn start_native_share_with_hooks(
         fec: FecProtection::adaptive(),
         ..Default::default()
     };
-    if let Err(e) = room
-        .local_participant()
-        .publish_track(LocalTrack::Video(video_track), video_pub_opts)
-        .await
+    match await_or_cancel(
+        my_gen,
+        Duration::from_secs(10),
+        room.local_participant()
+            .publish_track(LocalTrack::Video(video_track), video_pub_opts),
+    )
+    .await
     {
-        drop(source_tx);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
-        abort_before_room(video_thread).await;
-        return Err(format!("Ekran video track yayınlanamadı: {e}"));
+        Ok(Ok(_)) => {
+            tracing::info!("[native-media] video track published gen={}", my_gen);
+        }
+        Ok(Err(e)) => {
+            drop(source_tx);
+            let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+            abort_before_room(video_thread).await;
+            return Err(format!("Ekran video track yayınlanamadı: {e}"));
+        }
+        Err("cancelled") => {
+            drop(source_tx);
+            let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+            abort_before_room(video_thread).await;
+            return Err("Ekran paylaşımı iptal edildi.".to_string());
+        }
+        Err(_) => {
+            drop(source_tx);
+            let _ = tokio::time::timeout(Duration::from_millis(1500), room.close()).await;
+            abort_before_room(video_thread).await;
+            return Err("Ekran video track yayını zaman aşımına uğradı.".to_string());
+        }
     }
     apply_e2ee_key_index(&room, key_idx);
 
@@ -1769,8 +1914,14 @@ async fn start_native_share_with_hooks(
         &req.audio_mode,
         key_idx,
         Arc::clone(&session_stop_flag),
+        my_gen,
     )
     .await;
+    tracing::info!(
+        "[native-media] audio stage done gen={} active={}",
+        my_gen,
+        audio_handle.is_some()
+    );
     if let Some(ref ah) = audio_handle {
         if let Ok(mut g) = active_stop_hooks().lock() {
             g.audio_stop = Some(Arc::clone(&ah.stop_flag));
@@ -1982,6 +2133,7 @@ pub async fn update_native_share_settings(
                 mode,
                 key_idx,
                 Arc::clone(&session_stop_flag),
+                my_gen,
             )
             .await;
             if SHARE_GEN.load(Ordering::Acquire) != my_gen {
@@ -2383,8 +2535,10 @@ pub async fn get_native_share_status() -> NativeShareStatus {
 }
 
 pub async fn stop_native_share() {
-    SHARE_GEN.fetch_add(1, Ordering::AcqRel);
+    let next_gen = SHARE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    tracing::info!("[native-media] stop_native_share enter gen={}", next_gen);
     signal_active_stop_immediately();
+    cancel_notify().notify_waiters();
     let _lifecycle = lifecycle_lock().lock().await;
     let active = {
         let mut guard = manager().lock().await;
@@ -2396,6 +2550,7 @@ pub async fn stop_native_share() {
     if let Some(s) = active {
         stop_active_share_inner(s).await;
     }
+    tracing::info!("[native-media] stop_native_share complete gen={}", next_gen);
 }
 
 async fn stop_native_share_if_gen(expected_gen: u64) {
@@ -2676,6 +2831,42 @@ mod tests {
             "queue_size_ms=0 fast path must succeed synchronously without blocking, got {res:?}"
         );
         src.clear_buffer();
+    }
+
+    #[test]
+    fn share_start_guard_tracks_busy_state_and_clears_on_drop() {
+        NATIVE_SHARE_ACTIVE_FAST.store(false, Ordering::Release);
+        assert!(!is_native_share_busy_fast());
+        {
+            let _g = begin_share_start_guard();
+            assert!(is_native_share_busy_fast());
+        }
+        assert!(!is_native_share_busy_fast());
+    }
+
+    #[tokio::test]
+    async fn stop_native_share_preempts_stalled_start_holding_lifecycle_lock() {
+        let my_gen = reserve_share_generation();
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let entered_clone = Arc::clone(&start_entered);
+
+        let start_task = tokio::spawn(async move {
+            let _lifecycle = lifecycle_lock().lock().await;
+            entered_clone.notify_one();
+            await_or_cancel(my_gen, Duration::from_secs(30), std::future::pending::<()>()).await
+        });
+
+        start_entered.notified().await;
+        let stop_res = tokio::time::timeout(Duration::from_millis(500), stop_native_share()).await;
+        assert!(
+            stop_res.is_ok(),
+            "stop_native_share must preempt a stalled await_or_cancel holding LIFECYCLE_LOCK"
+        );
+        let start_res = tokio::time::timeout(Duration::from_millis(500), start_task)
+            .await
+            .expect("start_task should exit promptly")
+            .expect("start_task join ok");
+        assert_eq!(start_res, Err("cancelled"));
     }
 
     #[test]

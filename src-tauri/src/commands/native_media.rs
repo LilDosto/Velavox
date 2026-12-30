@@ -4,10 +4,11 @@ use tauri::State;
 
 use crate::commands::media::fetch_screen_publisher_token_and_key;
 use crate::native_media::publisher::{
-    get_native_share_status, is_share_generation_current, request_native_share_keyframe,
-    reserve_share_generation, set_native_share_secondary_layer, start_native_share,
-    stop_native_share, update_native_share_e2ee_key, update_native_share_settings,
-    NativeShareRequest, NativeShareSettingsUpdate, NativeShareStatus, SecondaryLayerRequest,
+    begin_share_start_guard, get_native_share_status, is_share_generation_current,
+    request_native_share_keyframe, reserve_share_generation, set_native_share_secondary_layer,
+    start_native_share, stop_native_share, update_native_share_e2ee_key,
+    update_native_share_settings, NativeShareRequest, NativeShareSettingsUpdate,
+    NativeShareStatus, SecondaryLayerRequest,
 };
 use crate::native_media::sources::{
     list_capture_sources_filtered, release_preview_resources, CaptureSourceKind,
@@ -51,6 +52,8 @@ pub async fn native_media_start_share(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<NativeShareStatus, String> {
+    // Mark start busy BEFORE HTTP token/E2EE lookup so picker thumbnails never overlap.
+    let _start_guard = begin_share_start_guard();
     // K5: Reserve generation BEFORE awaiting token/E2EE HTTP calls so any stop/leave
     // arriving while HTTP is in flight permanently cancels this start attempt.
     let my_gen = reserve_share_generation();

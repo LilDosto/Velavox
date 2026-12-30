@@ -37,6 +37,7 @@
   let quality = $state<ScreenShareQuality>(loadScreenShareQuality());
   let starting = $state(false);
   let cleanedUp = false;
+  let releasePromise: Promise<void> | null = null;
   let fetchGen = 0;
 
   const currentList = $derived(activeTab === 'window' ? windows : monitors);
@@ -57,17 +58,19 @@
       : 'Sistem sesi (Velavox hariç)'
   );
 
-  function releasePreviews() {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    fetchGen++;
-    monitors = [];
-    windows = [];
-    void nativeMediaApi.releasePreviewResources().catch(() => {});
+  function releasePreviews(): Promise<void> {
+    if (!cleanedUp) {
+      cleanedUp = true;
+      fetchGen++;
+      monitors = [];
+      windows = [];
+      releasePromise = nativeMediaApi.releasePreviewResources().catch(() => {});
+    }
+    return releasePromise ?? Promise.resolve();
   }
 
   function closeModal() {
-    releasePreviews();
+    void releasePreviews();
     uiStore.closeModal();
   }
 
@@ -181,7 +184,7 @@
       audioMode,
     };
 
-    releasePreviews();
+    await releasePreviews();
     uiStore.closeModal();
 
     try {
@@ -224,7 +227,7 @@
     document.removeEventListener('fullscreenchange', mountToPortalTarget);
     window.removeEventListener('keydown', onKeyDown, true);
     overlayEl?.remove();
-    releasePreviews();
+    void releasePreviews();
   });
 </script>
 
